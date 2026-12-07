@@ -3,6 +3,8 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -24,6 +26,7 @@ import (
 
 	"v6node/internal/model"
 	"v6node/internal/netmgr"
+	"v6node/internal/tunnel"
 )
 
 // DefaultSocketPath returns the platform-appropriate CLI control socket path.
@@ -86,6 +89,8 @@ func RunCLI(args []string) int {
 		err = cmdEnroll(subArgs)
 	case "restore":
 		err = cmdRestore(subArgs)
+	case "update":
+		err = cmdUpdate(subArgs)
 	case "version":
 		fmt.Printf("v6node %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
 		return 0
@@ -126,6 +131,7 @@ Lệnh chính:
   sync           Xem trạng thái (db_epoch, rev) đồng bộ về Hub
   enroll         Ghi danh node vào Central Hub (--hub-url, --token)
   restore        Khôi phục node sau khi rebuild VPS (--hub-url, --node-id, --restore-token)
+  update         Tự cập nhật binary v6node từ GitHub Releases có verify SHA-256 (sudo v6node update)
   version        In phiên bản binary
 
 Biến môi trường:
@@ -789,6 +795,155 @@ func cmdRestore(args []string) error {
 	}
 	fmt.Printf("✅ Khôi phục thành công Node %s (%s): %d proxies (regenerate_ipv6=%v)\n",
 		res.NodeID, res.Name, len(res.Proxies), res.RegenerateIPv6)
+	return nil
+}
+
+// cmdUpdate self-updates the v6node binary from GitHub Releases over tcp4, verifying SHA256SUMS.txt,
+// atomically swapping the binary, and restarting v6node.service without touching node.db/sysctl/UFW.
+func cmdUpdate(args []string) error {
+	fs := flag.NewFlagSet("update", flag.ExitOnError)
+	repo := fs.String("repo", "v6nodego/v6node", "GitHub repository (owner/name)")
+	ver := fs.String("version", "latest", "Phiên bản cần cập nhật (latest hoặc v1.x.y)")
+	force := fs.Bool("force", false, "Tải và ghi đè ngay cả khi trùng phiên bản hiện tại")
+	noRestart := fs.Bool("no-restart", false, "Không tự động restart v6node.service")
+	skipVerify := fs.Bool("skip-verify", false, "Bỏ qua kiểm tra SHA256SUMS.txt (không khuyến nghị)")
+	_ = fs.Parse(args)
+
+	if runtime.GOOS != "linux" {
+		return fmt.Errorf("v6node update hiện chỉ hỗ trợ Linux (OS hiện tại: %s)", runtime.GOOS)
+	}
+	if os.Geteuid() != 0 {
+		return fmt.Errorf("cần quyền root để cập nhật binary & restart service (chạy: sudo v6node update)")
+	}
+	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+		return fmt.Errorf("kiến trúc chưa hỗ trợ: %s", runtime.GOARCH)
+	}
+
+	cli := tunnel.NewTCP4HTTPClient(60*time.Second, false)
+	targetTag := strings.TrimSpace(*ver)
+	if targetTag == "" || targetTag == "latest" {
+		fmt.Printf("🔍 Đang kiểm tra bản phát hành mới nhất từ %s...\n", *repo)
+		req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", *repo), nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("User-Agent", "v6node/"+Version)
+		resp, err := cli.Do(req)
+		if err != nil {
+			return fmt.Errorf("không kiểm tra được GitHub Releases: %w", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 300 {
+			return fmt.Errorf("GitHub API trả về HTTP %d", resp.StatusCode)
+		}
+		var rel struct {
+			TagName string `json:"tag_name"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil || rel.TagName == "" {
+			return fmt.Errorf("không đọc được tag_name từ GitHub Releases")
+		}
+		targetTag = rel.TagName
+	}
+
+	curNorm := strings.TrimPrefix(Version, "v")
+	targetNorm := strings.TrimPrefix(targetTag, "v")
+	if !*force && curNorm == targetNorm {
+		fmt.Printf("✅ v6node đã ở phiên bản mới nhất (%s). Dùng --force nếu muốn tải lại.\n", Version)
+		return nil
+	}
+
+	assetName := fmt.Sprintf("v6node-linux-%s", runtime.GOARCH)
+	baseURL := fmt.Sprintf("https://github.com/%s/releases/download/%s", *repo, targetTag)
+
+	// Step 1: Fetch SHA256SUMS.txt for integrity verification
+	expectedHash := ""
+	if !*skipVerify {
+		sumURL := baseURL + "/SHA256SUMS.txt"
+		resp, err := cli.Get(sumURL)
+		if err == nil && resp.StatusCode == http.StatusOK {
+			rawSum, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+			_ = resp.Body.Close()
+			for _, line := range strings.Split(string(rawSum), "\n") {
+				fields := strings.Fields(line)
+				if len(fields) >= 2 && strings.TrimPrefix(fields[1], "*") == assetName {
+					expectedHash = strings.ToLower(fields[0])
+					break
+				}
+			}
+		} else if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if expectedHash == "" {
+			return fmt.Errorf("không tìm thấy checksum cho %s trong %s (truyền --skip-verify để bỏ qua)", assetName, sumURL)
+		}
+	}
+
+	// Step 2: Resolve current executable path & write temp file in the SAME directory for atomic rename
+	exePath, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("không xác định được đường dẫn binary hiện tại: %w", err)
+	}
+	if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
+		exePath = resolved
+	}
+	tmpPath := filepath.Join(filepath.Dir(exePath), fmt.Sprintf(".v6node.update.%d", os.Getpid()))
+	defer os.Remove(tmpPath)
+
+	binURL := baseURL + "/" + assetName
+	fmt.Printf("📥 Đang tải %s (%s -> %s)...\n", assetName, Version, targetTag)
+	resp, err := cli.Get(binURL)
+	if err != nil {
+		return fmt.Errorf("tải binary thất bại: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("tải %s thất bại (HTTP %d)", binURL, resp.StatusCode)
+	}
+
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return fmt.Errorf("tạo file tạm %s thất bại: %w", tmpPath, err)
+	}
+	hasher := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(f, hasher), resp.Body); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("lỗi khi lưu binary: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+
+	gotHash := hex.EncodeToString(hasher.Sum(nil))
+	if expectedHash != "" && gotHash != expectedHash {
+		return fmt.Errorf("SHA-256 không khớp! kỳ vọng=%s thực tế=%s", expectedHash, gotHash)
+	}
+	if expectedHash != "" {
+		fmt.Printf("🔐 Đã xác thực SHA-256 khớp (%s...)\n", gotHash[:16])
+	}
+
+	if err := os.Chmod(tmpPath, 0o755); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, exePath); err != nil {
+		return fmt.Errorf("thay binary %s thất bại: %w", exePath, err)
+	}
+	fmt.Printf("✅ Đã cài binary mới vào %s\n", exePath)
+
+	if !*noRestart {
+		fmt.Println("🔄 Đang khởi động lại v6node.service...")
+		if out, err := exec.Command("systemctl", "restart", "v6node.service").CombinedOutput(); err != nil {
+			return fmt.Errorf("systemctl restart thất bại: %v (%s)", err, strings.TrimSpace(string(out)))
+		}
+		for i := 0; i < 25; i++ {
+			if _, err := os.Stat(DefaultSocketPath("")); err == nil {
+				break
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+
+	fmt.Printf("🎉 Nâng cấp hoàn tất: %s -> %s (giữ nguyên toàn bộ proxy, quota & cấu hình mạng)\n", Version, targetTag)
 	return nil
 }
 

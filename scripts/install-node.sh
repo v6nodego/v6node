@@ -14,17 +14,19 @@ HUB_URL="${HUB_URL:-}"
 ENROLL_TOKEN="${ENROLL_TOKEN:-}"
 RESTORE_FROM_HUB="${RESTORE_FROM_HUB:-}"
 RESTORE_TOKEN="${RESTORE_TOKEN:-}"
-PORT_START="${PORT_START:-60000}"
-MAX_PROXIES="${MAX_PROXIES:-1000}"
-DRIVER="${DRIVER:-auto}"
+PORT_START="${PORT_START:-}"
+MAX_PROXIES="${MAX_PROXIES:-}"
+DRIVER="${DRIVER:-}"
 IFACE="${IFACE:-}"
 SUBNET="${SUBNET:-}"
 ZERO_COPY="${ZERO_COPY:-false}"
 NON_INTERACTIVE="${NON_INTERACTIVE:-false}"
+UPGRADE_MODE=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --non-interactive) NON_INTERACTIVE=true; shift ;;
+    --upgrade) UPGRADE_MODE=true; NON_INTERACTIVE=true; shift ;;
     --repo) GITHUB_REPO="${2:-$GITHUB_REPO}"; shift 2 ;;
     --version) VERSION="${2:-latest}"; shift 2 ;;
     --bin) BIN_LOCAL="${2:-}"; shift 2 ;;
@@ -53,6 +55,33 @@ done
 if [[ -n "$ENROLL_TOKEN" || -n "$RESTORE_TOKEN" ]]; then
   NON_INTERACTIVE=true
 fi
+
+# Nếu VPS đã cài v6node trước đó và không truyền đè PORT_START/MAX_PROXIES/DRIVER,
+# tự đọc giữ nguyên cấu hình đang chạy của Node này để tránh ghi đè sai sysctl/UFW!
+if command -v v6node >/dev/null 2>&1 && [[ -S /run/v6node/agent.sock ]]; then
+  EXISTING_JSON=$(v6node status --json 2>/dev/null || true)
+  if [[ -n "$EXISTING_JSON" ]]; then
+    read -r EX_PS EX_MP EX_DRV < <(python3 - "$EXISTING_JSON" <<'PY'
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+    print(d.get("port_start", ""), d.get("max_proxies", ""), d.get("driver", ""))
+except Exception:
+    print("", "", "")
+PY
+    )
+    [[ -z "$PORT_START" && -n "$EX_PS" ]] && PORT_START="$EX_PS"
+    [[ -z "$MAX_PROXIES" && -n "$EX_MP" ]] && MAX_PROXIES="$EX_MP"
+    [[ -z "$DRIVER" && -n "$EX_DRV" && "$EX_DRV" != "mock" ]] && DRIVER="$EX_DRV"
+    if [[ "$UPGRADE_MODE" == true ]]; then
+      echo "🔄 Chế độ nâng cấp: giữ nguyên PORT_START=${PORT_START}, MAX_PROXIES=${MAX_PROXIES}, DRIVER=${DRIVER}"
+    fi
+  fi
+fi
+
+PORT_START="${PORT_START:-60000}"
+MAX_PROXIES="${MAX_PROXIES:-1000}"
+DRIVER="${DRIVER:-auto}"
 
 echo "======================================================================"
 echo "  v6node — Headless VPS Node Installer (${GITHUB_REPO} @ ${VERSION})"

@@ -32,7 +32,8 @@ import (
 	"v6node/internal/tunnel"
 )
 
-const Version = "1.0.0"
+// Version is stamped at build time via -ldflags "-X v6node/internal/agent.Version=v1.x.y".
+var Version = "1.0.0"
 
 // Config configures the VPS Node daemon.
 type Config struct {

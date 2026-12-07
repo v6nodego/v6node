@@ -46,7 +46,7 @@ Mở Web UI → nhấn **Thêm VPS Node** → copy lệnh 1-liner và chạy tr�
 ```bash
 curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo HUB_URL=https://hub.domain.com ENROLL_TOKEN=<ENROLL_TOKEN> PORT_START=60000 MAX_PROXIES=1000 bash
 ```
-*(Chạy lại lệnh cài để nâng cấp binary sẽ tự động giữ nguyên danh tính Node, không enroll lại.)*
+*(Để nâng cấp `v6node` sau này trên bất kỳ VPS nào mà giữ nguyên 100% port, quota & cấu hình mạng: chỉ cần chạy `sudo v6node update`.)*
 
 ### Cách khác — Chạy Hub + `cloudflared` bằng Docker / Kiri (trên máy tính cá nhân hoặc VPS)
 ```bash
