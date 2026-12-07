@@ -521,6 +521,7 @@ func cmdEdit(args []string) error {
 	sock := fs.String("socket", "", "Socket path")
 	port := fs.Int("port", 0, "Port cần sửa")
 	proto := fs.String("proto", "", "Giao thức mới")
+	egressMode := fs.String("egress-mode", "", "Chế độ egress: 64 | 6 | 4 | 46")
 	user := fs.String("user", "", "Username mới")
 	pass := fs.String("pass", "", "Password mới")
 	autoRot := fs.Int("auto-rotate", -1, "Chu kỳ tự xoay (phút)")
@@ -535,6 +536,9 @@ func cmdEdit(args []string) error {
 	req := model.EditProxyRequest{}
 	if *proto != "" {
 		req.Protocol = proto
+	}
+	if *egressMode != "" {
+		req.EgressMode = egressMode
 	}
 	if *user != "" {
 		req.Username = user

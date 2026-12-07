@@ -539,6 +539,31 @@ func (s *Service) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, mut)
 	}))
 
+	mux.HandleFunc("POST /api/v1/nodes/{id}/proxies/egress-mode", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		var req model.BulkEgressModeRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		var mut model.MutationResponse
+		code, err := s.CallNodeJSON(r.Context(), node.ID, http.MethodPost, "/agent/v1/proxies/egress-mode", req, &mut)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		_ = s.WaitForAppliedRev(r.Context(), node.ID, mut.Rev)
+		if !p.canReadSecrets() {
+			for _, pr := range mut.Proxies {
+				pr.Password = ""
+			}
+		}
+		writeJSON(w, http.StatusOK, mut)
+	}))
+
 	mux.HandleFunc("PATCH /api/v1/nodes/{id}/proxies/{port}", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
 		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
 		if !ok {

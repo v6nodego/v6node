@@ -185,6 +185,7 @@ type BulkCreateRequest struct {
 	RandomPassword bool   `json:"random_password,omitempty"`
 	ReuseCreds     bool   `json:"reuse_creds,omitempty"`
 	IPv6Mode       string `json:"ipv6_mode,omitempty"` // random | sequential
+	EgressMode     string `json:"egress_mode,omitempty"` // "64" | "6" | "4" | "46"
 	IPv4Fallback   *bool  `json:"ipv4_fallback,omitempty"`
 	AutoRotateMin  int    `json:"auto_rotate_min,omitempty"`
 	IncludeIPv4    bool   `json:"include_ipv4,omitempty"` // if true, first port is IPv4 egress
@@ -195,10 +196,17 @@ type EditProxyRequest struct {
 	Protocol      *string `json:"protocol,omitempty"`
 	Username      *string `json:"username,omitempty"`
 	Password      *string `json:"password,omitempty"`
+	EgressMode    *string `json:"egress_mode,omitempty"` // "64" | "6" | "4" | "46"
 	IPv4Fallback  *bool   `json:"ipv4_fallback,omitempty"`
 	Enabled       *bool   `json:"enabled,omitempty"`
 	AutoRotateMin *int    `json:"auto_rotate_min,omitempty"`
 	Note          *string `json:"note,omitempty"`
+}
+
+// BulkEgressModeRequest switches egress mode (-64, -6, -4, -46) for one or more ports.
+type BulkEgressModeRequest struct {
+	Ports      []int  `json:"ports"`
+	EgressMode string `json:"egress_mode"` // "64" | "6" | "4" | "46"
 }
 
 // RotateRequest rotates egress IPv6 for specified ports (or all if All=true).

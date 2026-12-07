@@ -56,6 +56,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   const [bulkPass, setBulkPass] = useState('');
   const [bulkRandPass, setBulkRandPass] = useState(false);
   const [bulkMode, setBulkMode] = useState('random');
+  const [bulkEgressMode, setBulkEgressMode] = useState<'64' | '6' | '4' | '46'>('64');
   const [bulkAutoRot, setBulkAutoRot] = useState(0);
 
   // DNS assignment
@@ -113,6 +114,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
           same_password: bulkPass,
           random_password: bulkRandPass,
           ipv6_mode: bulkMode,
+          egress_mode: bulkEgressMode,
           auto_rotate_min: Number(bulkAutoRot),
         },
       });
@@ -157,6 +159,46 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
       await loadAll();
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Xóa thất bại');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const getProxyEgressMode = (p: HubMirrorProxy): '64' | '6' | '4' | '46' => {
+    if (p.egress_family === 'ipv4') {
+      return p.ipv4_fallback ? '46' : '4';
+    }
+    return p.ipv4_fallback ? '64' : '6';
+  };
+
+  const handleChangeProxyEgressMode = async (port: number, mode: string) => {
+    setBusy(true);
+    try {
+      await apiFetch(`/api/v1/nodes/${nodeId}/proxies/${port}`, {
+        method: 'PATCH',
+        body: { egress_mode: mode },
+      });
+      notify('ok', `Đã đổi port ${port} sang chế độ -${mode}`);
+      await loadAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Đổi chế độ thất bại');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleBulkEgressMode = async (ports: number[], mode: string) => {
+    if (!mode || ports.length === 0) return;
+    setBusy(true);
+    try {
+      await apiFetch(`/api/v1/nodes/${nodeId}/proxies/egress-mode`, {
+        method: 'POST',
+        body: { ports, egress_mode: mode },
+      });
+      notify('ok', `Đã đổi ${ports.length} port sang chế độ -${mode}`);
+      await loadAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Đổi chế độ hàng loạt thất bại');
     } finally {
       setBusy(false);
     }
@@ -548,6 +590,20 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
               >
                 <RotateCw className="h-3.5 w-3.5" /> Xoay {selectedPorts.length} port
               </button>
+              <select
+                value=""
+                disabled={!node.online || busy}
+                onChange={(e) => {
+                  if (e.target.value) void handleBulkEgressMode(selectedPorts, e.target.value);
+                }}
+                className="rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-2 text-xs font-semibold text-indigo-200 disabled:opacity-40 cursor-pointer"
+              >
+                <option value="">Đổi mode ({selectedPorts.length})...</option>
+                <option value="64">-64 (IPv6 → IPv4)</option>
+                <option value="6">-6 (IPv6 thuần)</option>
+                <option value="4">-4 (IPv4 thuần)</option>
+                <option value="46">-46 (IPv4 → IPv6)</option>
+              </select>
               <button
                 onClick={() => void handleDeletePorts(selectedPorts)}
                 disabled={!node.online || busy}
@@ -644,9 +700,23 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                     </td>
                     <td className="px-3 py-2.5 font-mono text-emerald-300">
                       <div>{p.egress_ip}</div>
-                      <span className="text-[10px] text-slate-500">
-                        {p.egress_family} · gen #{p.generation} {p.ipv4_fallback ? '· -64' : '· v6-only'}
-                      </span>
+                      <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-500">
+                        <select
+                          value={getProxyEgressMode(p)}
+                          disabled={!node.online || busy}
+                          onChange={(e) => void handleChangeProxyEgressMode(p.port, e.target.value)}
+                          title="Đổi chế độ egress (-64, -6, -4, -46)"
+                          className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-300 disabled:opacity-50 cursor-pointer"
+                        >
+                          <option value="64">-64</option>
+                          <option value="6">-6</option>
+                          <option value="4">-4</option>
+                          <option value="46">-46</option>
+                        </select>
+                        <span>
+                          {p.egress_family} · gen #{p.generation}
+                        </span>
+                      </div>
                     </td>
                     <td className="px-3 py-2.5 text-slate-300">
                       {p.active_conns} conn · ↓{formatBytes(p.bytes_out)} ↑{formatBytes(p.bytes_in)}
@@ -796,6 +866,19 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                     <option value="sequential">Sequential</option>
                   </select>
                 </div>
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Chế độ Egress (-64 / -6 / -4 / -46)</label>
+                <select
+                  value={bulkEgressMode}
+                  onChange={(e) => setBulkEgressMode(e.target.value as '64' | '6' | '4' | '46')}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                >
+                  <option value="64">-64 — Ưu tiên IPv6, fallback IPv4 (mặc định)</option>
+                  <option value="6">-6 — IPv6 thuần (từ chối đích chỉ có IPv4)</option>
+                  <option value="4">-4 — IPv4 thuần (dùng IPv4 VPS)</option>
+                  <option value="46">-46 — Ưu tiên IPv4, fallback IPv6</option>
+                </select>
               </div>
               <div>
                 <label className="block text-xs text-slate-400 mb-1">Mật khẩu chung (để trống nếu tự sinh)</label>

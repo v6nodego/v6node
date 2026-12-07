@@ -201,6 +201,20 @@ func (s *Service) buildMux() *http.ServeMux {
 		writeJSON(w, http.StatusOK, res)
 	})
 
+	mux.HandleFunc("POST /agent/v1/proxies/egress-mode", func(w http.ResponseWriter, r *http.Request) {
+		var req model.BulkEgressModeRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		res, err := s.SetEgressModeBatch(r.Context(), req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
 	mux.HandleFunc("PATCH /agent/v1/proxies/{port}", func(w http.ResponseWriter, r *http.Request) {
 		port, err := strconv.Atoi(r.PathValue("port"))
 		if err != nil {

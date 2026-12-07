@@ -220,6 +220,37 @@ func TestHubNodeE2EFullLifecycle(t *testing.T) {
 		t.Fatalf("expected node outbox pruned to 0 after ack(rev), got %d", outboxCount)
 	}
 
+	// 4b. Test egress mode switching (-64 -> -6 -> -4 -> -46) via Hub API
+	modePort := mirrored[1].Port
+	resp, raw = doJSON(t, cli, http.MethodPatch, fmt.Sprintf("%s/api/v1/nodes/%s/proxies/%d", ts.URL, nodeID, modePort), "", sessCookie, loginOut.CSRFToken, map[string]string{
+		"egress_mode": "6",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("switch to -6 failed: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+nodeID+"/proxies/egress-mode", "", sessCookie, loginOut.CSRFToken, map[string]any{
+		"ports":       []int{modePort},
+		"egress_mode": "4",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("bulk switch to -4 failed: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doJSON(t, cli, http.MethodPatch, fmt.Sprintf("%s/api/v1/nodes/%s/proxies/%d", ts.URL, nodeID, modePort), "", sessCookie, loginOut.CSRFToken, map[string]string{
+		"egress_mode": "46",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("switch to -46 failed: %d %s", resp.StatusCode, string(raw))
+	}
+	var modeMut model.MutationResponse
+	_ = json.Unmarshal(raw, &modeMut)
+	if modeMut.Proxy == nil || modeMut.Proxy.EgressFamily != model.FamilyIPv4 || !modeMut.Proxy.IPv4Fallback || !strings.Contains(modeMut.Proxy.EgressIP, ":") {
+		t.Fatalf("expected -46 proxy to have family=ipv4, fallback=true, and newly allocated IPv6, got %+v", modeMut.Proxy)
+	}
+	// Restore back to -64 for remaining tests
+	_, _ = doJSON(t, cli, http.MethodPatch, fmt.Sprintf("%s/api/v1/nodes/%s/proxies/%d", ts.URL, nodeID, modePort), "", sessCookie, loginOut.CSRFToken, map[string]string{
+		"egress_mode": "64",
+	})
+
 	// 5. Scoped API keys: readonly hides passwords, secrets:read reveals them
 	_, rawRO := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/api-keys", "", sessCookie, loginOut.CSRFToken, map[string]any{
 		"name":   "ro-key",

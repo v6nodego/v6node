@@ -88,16 +88,19 @@ func Parse3ProxyConfig(r io.Reader, ipv6Base netip.Addr) ([]model.Import3ProxyEn
 			}
 
 			var (
-				port         int
-				egressIPStr  string
-				flagV4       bool
-				flagV64      bool
-				flagV6       bool
+				port        int
+				egressIPStr string
+				flagV4      bool
+				flagV46     bool
+				flagV64     bool
+				flagV6      bool
 			)
 			for _, tok := range fields[1:] {
 				switch {
 				case tok == "-4":
 					flagV4 = true
+				case tok == "-46":
+					flagV46 = true
 				case tok == "-64":
 					flagV64 = true
 				case tok == "-6":
@@ -146,9 +149,12 @@ func Parse3ProxyConfig(r io.Reader, ipv6Base netip.Addr) ([]model.Import3ProxyEn
 				}
 			}
 
-			if flagV4 {
+			if flagV46 {
 				family = model.FamilyIPv4
 				ipv4Fallback = true
+			} else if flagV4 {
+				family = model.FamilyIPv4
+				ipv4Fallback = false
 			} else if flagV6 && !flagV64 {
 				family = model.FamilyIPv6
 				ipv4Fallback = false

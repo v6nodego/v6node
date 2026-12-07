@@ -233,9 +233,9 @@ func (s *Service) Start(ctx context.Context) error {
 		if !p.Enabled {
 			continue
 		}
-		if p.EgressFamily == model.FamilyIPv6 && p.EgressIP != "" && !p.SharedBase {
-			if ip, err := netip.ParseAddr(p.EgressIP); err == nil {
-				_ = s.reconciler.AcquireIP(ctx, p.Port, ip)
+		if p.EgressIP != "" && !p.SharedBase {
+			if ip, err := netip.ParseAddr(p.EgressIP); err == nil && ip.Unmap().Is6() {
+				_ = s.reconciler.AcquireIP(ctx, p.Port, ip.Unmap())
 			}
 		}
 		if err := s.engine.UpsertProxy(p); err != nil {
@@ -851,10 +851,26 @@ func (s *Service) BulkCreate(ctx context.Context, req model.BulkCreateRequest) (
 	}
 
 	now := time.Now().UTC()
+	defaultFamily := model.FamilyIPv6
+	defaultNeedsV6 := true
+	if req.EgressMode != "" {
+		fam, fb, needsV6, err := parseEgressMode(req.EgressMode)
+		if err != nil {
+			return nil, err
+		}
+		defaultFamily = fam
+		ipv4Fallback = fb
+		defaultNeedsV6 = needsV6
+	}
+
 	for i, port := range freePorts {
-		family := model.FamilyIPv6
+		family := defaultFamily
+		needsV6 := defaultNeedsV6
+		portFallback := ipv4Fallback
 		if req.IncludeIPv4 && i == 0 {
 			family = model.FamilyIPv4
+			portFallback = false
+			needsV6 = false
 		}
 		var user, pass string
 		if req.ReuseCreds {
@@ -877,7 +893,7 @@ func (s *Service) BulkCreate(ctx context.Context, req model.BulkCreateRequest) (
 		}
 
 		egressIP := info.IPv4LAN
-		if family == model.FamilyIPv6 {
+		if needsV6 {
 			var chosen netip.Addr
 			if isSeq {
 				var nextOff uint64
@@ -910,7 +926,7 @@ func (s *Service) BulkCreate(ctx context.Context, req model.BulkCreateRequest) (
 			Password:      pass,
 			EgressIP:      egressIP,
 			EgressFamily:  family,
-			IPv4Fallback:  ipv4Fallback,
+			IPv4Fallback:  portFallback,
 			Enabled:       true,
 			AutoRotateMin: req.AutoRotateMin,
 			Generation:    1,
@@ -947,6 +963,64 @@ func (s *Service) BulkCreate(ctx context.Context, req model.BulkCreateRequest) (
 	}, nil
 }
 
+func parseEgressMode(mode string) (family string, fallback bool, needsV6 bool, err error) {
+	switch strings.TrimPrefix(strings.TrimSpace(mode), "-") {
+	case "64":
+		return model.FamilyIPv6, true, true, nil
+	case "6":
+		return model.FamilyIPv6, false, true, nil
+	case "4":
+		return model.FamilyIPv4, false, false, nil
+	case "46":
+		return model.FamilyIPv4, true, true, nil
+	default:
+		return "", false, false, fmt.Errorf("chế độ egress không hợp lệ %q (chỉ hỗ trợ 64, 6, 4, 46)", mode)
+	}
+}
+
+func proxyUsesIPv6(p model.Proxy) bool {
+	return p.EgressFamily == model.FamilyIPv6 || (p.EgressFamily == model.FamilyIPv4 && p.IPv4Fallback)
+}
+
+// applyEgressModeLocked mutates p's egress mode, acquiring or scheduling release of IPv6 when crossing -4 boundary.
+func (s *Service) applyEgressModeLocked(ctx context.Context, p *model.Proxy, mode string, excl map[netip.Addr]struct{}) (releaseOldV6 *netip.Addr, err error) {
+	fam, fb, needsV6, err := parseEgressMode(mode)
+	if err != nil {
+		return nil, err
+	}
+	info := s.driver.Info()
+	var curV6 netip.Addr
+	if a, perr := netip.ParseAddr(p.EgressIP); perr == nil && a.Unmap().Is6() {
+		curV6 = a.Unmap()
+	}
+
+	if needsV6 {
+		if !curV6.IsValid() {
+			chosen, err := netmgr.GenerateRandom(info.IPv6Subnet, excl)
+			if err != nil {
+				return nil, err
+			}
+			excl[chosen] = struct{}{}
+			if err := s.reconciler.AcquireIP(ctx, p.Port, chosen); err != nil {
+				return nil, err
+			}
+			p.EgressIP = chosen.String()
+			p.SharedBase = false
+		}
+	} else {
+		// Switching to pure IPv4 (-4): release dedicated IPv6 after engine swap
+		if curV6.IsValid() && !p.SharedBase {
+			cp := curV6
+			releaseOldV6 = &cp
+		}
+		p.EgressIP = info.IPv4LAN
+		p.SharedBase = false
+	}
+	p.EgressFamily = fam
+	p.IPv4Fallback = fb
+	return releaseOldV6, nil
+}
+
 // EditProxy updates mutable settings on a port without downtime.
 func (s *Service) EditProxy(ctx context.Context, port int, req model.EditProxyRequest) (*model.MutationResponse, error) {
 	s.applyMu.Lock()
@@ -972,7 +1046,14 @@ func (s *Service) EditProxy(ctx context.Context, port int, req model.EditProxyRe
 	if req.Password != nil {
 		p.Password = *req.Password
 	}
-	if req.IPv4Fallback != nil {
+	var releaseOldV6 *netip.Addr
+	if req.EgressMode != nil && *req.EgressMode != "" {
+		excl := s.buildExcludeSet(ctx)
+		releaseOldV6, err = s.applyEgressModeLocked(ctx, p, *req.EgressMode, excl)
+		if err != nil {
+			return nil, err
+		}
+	} else if req.IPv4Fallback != nil {
 		p.IPv4Fallback = *req.IPv4Fallback
 	}
 	if req.Enabled != nil {
@@ -997,11 +1078,79 @@ func (s *Service) EditProxy(ctx context.Context, port int, req model.EditProxyRe
 	if err != nil {
 		return nil, err
 	}
+	if releaseOldV6 != nil {
+		_ = s.reconciler.ReleaseIP(ctx, *releaseOldV6)
+	}
+	s.refreshSSRFLocalIPs()
 	s.notifyHubOutbox()
 	return &model.MutationResponse{
 		Rev:     rev,
 		DBEpoch: s.repo.DBEpoch(),
 		Proxy:   p,
+	}, nil
+}
+
+// SetEgressModeBatch updates egress mode (-64, -6, -4, -46) for multiple ports in one atomic DB batch TX.
+func (s *Service) SetEgressModeBatch(ctx context.Context, req model.BulkEgressModeRequest) (*model.MutationResponse, error) {
+	if len(req.Ports) == 0 {
+		return nil, errors.New("ports must not be empty")
+	}
+	if _, _, _, err := parseEgressMode(req.EgressMode); err != nil {
+		return nil, err
+	}
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	excl := s.buildExcludeSet(ctx)
+	var (
+		updated      []model.Proxy
+		toReleaseV6  []netip.Addr
+	)
+	for _, port := range req.Ports {
+		p, err := s.repo.GetProxy(ctx, port)
+		if err != nil {
+			return nil, err
+		}
+		if p == nil {
+			continue
+		}
+		rel, err := s.applyEgressModeLocked(ctx, p, req.EgressMode, excl)
+		if err != nil {
+			return nil, err
+		}
+		if p.Enabled {
+			if err := s.engine.UpsertProxy(*p); err != nil {
+				return nil, err
+			}
+		}
+		if rel != nil {
+			toReleaseV6 = append(toReleaseV6, *rel)
+		}
+		updated = append(updated, *p)
+	}
+	if len(updated) == 0 {
+		curRev, _ := s.repo.CurrentRev(ctx)
+		return &model.MutationResponse{Rev: curRev, DBEpoch: s.repo.DBEpoch()}, nil
+	}
+	rev, err := s.repo.UpsertProxiesBatch(ctx, updated)
+	if err != nil {
+		return nil, err
+	}
+	for _, ip := range toReleaseV6 {
+		_ = s.reconciler.ReleaseIP(ctx, ip)
+	}
+	s.refreshSSRFLocalIPs()
+	s.notifyHubOutbox()
+
+	ptrs := make([]*model.Proxy, len(updated))
+	for i := range updated {
+		cp := updated[i]
+		ptrs[i] = &cp
+	}
+	return &model.MutationResponse{
+		Rev:     rev,
+		DBEpoch: s.repo.DBEpoch(),
+		Proxies: ptrs,
 	}, nil
 }
 
@@ -1020,9 +1169,9 @@ func (s *Service) DeleteProxies(ctx context.Context, ports []int, force bool) (*
 			continue
 		}
 		s.engine.RemoveProxy(port, force)
-		if p.EgressFamily == model.FamilyIPv6 && p.EgressIP != "" && !p.SharedBase {
-			if ip, err := netip.ParseAddr(p.EgressIP); err == nil {
-				_ = s.reconciler.ReleaseIP(ctx, ip)
+		if p.EgressIP != "" && !p.SharedBase {
+			if ip, err := netip.ParseAddr(p.EgressIP); err == nil && ip.Unmap().Is6() {
+				_ = s.reconciler.ReleaseIP(ctx, ip.Unmap())
 			}
 		}
 		rev, err := s.repo.DeleteProxy(ctx, port)
@@ -1058,7 +1207,7 @@ func (s *Service) RotateProxies(ctx context.Context, req model.RotateRequest) (*
 			return nil, err
 		}
 		for _, p := range all {
-			if p.EgressFamily == model.FamilyIPv6 && p.Enabled {
+			if proxyUsesIPv6(p) && p.Enabled {
 				targets = append(targets, p)
 			}
 		}
@@ -1090,7 +1239,7 @@ func (s *Service) RotateProxies(ctx context.Context, req model.RotateRequest) (*
 	var lastRev int64
 
 	for _, p := range targets {
-		if p.EgressFamily != model.FamilyIPv6 {
+		if !proxyUsesIPv6(p) {
 			results = append(results, model.RotateResult{
 				Port:  p.Port,
 				OldIP: p.EgressIP,

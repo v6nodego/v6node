@@ -62,15 +62,17 @@ func (d *EgressDialer) DialTarget(ctx context.Context, host string, port int, fa
 	}
 
 	var srcV6 netip.Addr
-	if family == model.FamilyIPv6 && egressIP != "" {
+	if egressIP != "" {
 		if a, parseErr := netip.ParseAddr(egressIP); parseErr == nil && a.Unmap().Is6() {
 			srcV6 = a.Unmap()
 		}
 	}
 
-	// Build candidate list in priority order:
-	// - family == ipv4: IPv4 only, LocalAddr = nil
-	// - family == ipv6: IPv6 first (bound to egressIP), then IPv4 fallback (LocalAddr = nil) if ipv4Fallback == true
+	// Build candidate list in priority order for all 4 modes:
+	// - -64 (family=ipv6, ipv4Fallback=true):  IPv6 (bound to egressIP) -> fallback IPv4 (LocalAddr=nil)
+	// - -6  (family=ipv6, ipv4Fallback=false): IPv6 only (bound to egressIP)
+	// - -4  (family=ipv4, ipv4Fallback=false): IPv4 only (LocalAddr=nil)
+	// - -46 (family=ipv4, ipv4Fallback=true):  IPv4 (LocalAddr=nil) -> fallback IPv6 (bound to egressIP if set)
 	type attempt struct {
 		network   string
 		dst       netip.Addr
@@ -79,14 +81,7 @@ func (d *EgressDialer) DialTarget(ctx context.Context, host string, port int, fa
 	}
 	var attempts []attempt
 
-	if family == model.FamilyIPv4 {
-		for _, ip := range v4Addrs {
-			attempts = append(attempts, attempt{network: "tcp4", dst: ip, localAddr: nil})
-		}
-		if len(attempts) == 0 {
-			return nil, fmt.Errorf("destination %q has no IPv4 address for IPv4-only proxy", host)
-		}
-	} else {
+	appendV6 := func() {
 		for _, ip := range v6Addrs {
 			var la net.Addr
 			fb := false
@@ -96,12 +91,28 @@ func (d *EgressDialer) DialTarget(ctx context.Context, host string, port int, fa
 			}
 			attempts = append(attempts, attempt{network: "tcp6", dst: ip, localAddr: la, freebind: fb})
 		}
-		if ipv4Fallback {
-			for _, ip := range v4Addrs {
-				attempts = append(attempts, attempt{network: "tcp4", dst: ip, localAddr: nil})
-			}
-		} else if len(attempts) == 0 {
-			return nil, fmt.Errorf("destination %q is IPv4-only and ipv6_only mode is enabled", host)
+	}
+	appendV4 := func() {
+		for _, ip := range v4Addrs {
+			attempts = append(attempts, attempt{network: "tcp4", dst: ip, localAddr: nil})
+		}
+	}
+
+	if family == model.FamilyIPv4 {
+		appendV4()
+		if ipv4Fallback { // -46: IPv4 preferred, IPv6 fallback
+			appendV6()
+		}
+		if len(attempts) == 0 {
+			return nil, fmt.Errorf("destination %q has no IPv4 address for IPv4-only (-4) proxy", host)
+		}
+	} else {
+		appendV6()
+		if ipv4Fallback { // -64: IPv6 preferred, IPv4 fallback
+			appendV4()
+		}
+		if len(attempts) == 0 {
+			return nil, fmt.Errorf("destination %q is IPv4-only and IPv6-only (-6) mode is enabled", host)
 		}
 	}
 
