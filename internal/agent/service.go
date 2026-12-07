@@ -1,0 +1,1563 @@
+package agent
+
+import (
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"v6node/internal/auth"
+	"v6node/internal/db"
+	"v6node/internal/model"
+	"v6node/internal/netmgr"
+	"v6node/internal/proxyengine"
+	"v6node/internal/tunnel"
+)
+
+const Version = "1.0.0"
+
+// Config configures the VPS Node daemon.
+type Config struct {
+	DataDir            string
+	SocketPath         string
+	DriverMode         string // auto | routed | onlink | mock
+	Iface              string
+	IPv6Subnet         string
+	IPv4Public         string
+	ListenHost         string
+	PortStart          int
+	MaxProxies         int
+	HubURL             string
+	InsecureSkipVerify bool
+	ZeroCopy           bool
+	BlockPort25        bool
+	IdleTimeoutSec     int
+	GraceDrainSec      int
+	MaxConnsGlobal     int
+	MaxConnsPerPort    int
+	ClientAllowlist    []string
+	Logger             *slog.Logger
+}
+
+// Service coordinates SQLite state, Linux NetMgr + Reconciler, Native Proxy Engine, and Hub tunnel.
+type Service struct {
+	cfg        Config
+	logger     *slog.Logger
+	repo       *db.NodeRepo
+	driver     netmgr.NetDriver
+	reconciler *netmgr.Reconciler
+	ssrf       *proxyengine.SSRFGuard
+	dialer     *proxyengine.EgressDialer
+	engine     *proxyengine.Engine
+
+	pubKey    ed25519.PublicKey
+	privKey   ed25519.PrivateKey
+	machineID string
+	bootID    string
+	startedAt time.Time
+
+	applyMu    sync.Mutex
+	ipv4Mu     sync.RWMutex
+	ipv4Public string
+	pendingV4  string
+	pendingHit int
+
+	tunnelMu    sync.RWMutex
+	tunnelCli   *tunnel.AgentClient
+	tunnelCancel context.CancelFunc
+}
+
+// NewService initializes all components for a VPS Node.
+func NewService(ctx context.Context, cfg Config) (*Service, error) {
+	if cfg.DataDir == "" {
+		cfg.DataDir = "/var/lib/v6node"
+	}
+	if cfg.PortStart <= 0 {
+		cfg.PortStart = 60000
+	}
+	if cfg.MaxProxies <= 0 {
+		cfg.MaxProxies = 1000
+	}
+	if cfg.ListenHost == "" {
+		cfg.ListenHost = "0.0.0.0"
+	}
+	if cfg.IdleTimeoutSec <= 0 {
+		cfg.IdleTimeoutSec = 300
+	}
+	if cfg.GraceDrainSec <= 0 {
+		cfg.GraceDrainSec = 10
+	}
+	if cfg.MaxConnsGlobal <= 0 {
+		cfg.MaxConnsGlobal = 10000
+	}
+	if cfg.MaxConnsPerPort <= 0 {
+		cfg.MaxConnsPerPort = 1000
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create data dir: %w", err)
+	}
+
+	repo, err := db.OpenNodeRepo(filepath.Join(cfg.DataDir, "node.db"))
+	if err != nil {
+		return nil, err
+	}
+
+	// Load or generate Ed25519 identity key (0600)
+	pub, priv, err := auth.LoadOrCreateEd25519Key(filepath.Join(cfg.DataDir, "identity.key"))
+	if err != nil {
+		_ = repo.Close()
+		return nil, fmt.Errorf("identity key: %w", err)
+	}
+
+	// Initialize NetDriver (mock or linux netlink)
+	var driver netmgr.NetDriver
+	if cfg.DriverMode == model.DriverMock {
+		driver, err = netmgr.NewMockNetDriver(cfg.IPv6Subnet, "", "127.0.0.1")
+	} else {
+		driver, err = netmgr.NewLinuxDriver(ctx, cfg.DriverMode, cfg.Iface, cfg.IPv6Subnet)
+	}
+	if err != nil {
+		_ = repo.Close()
+		return nil, fmt.Errorf("init net driver (%s): %w", cfg.DriverMode, err)
+	}
+
+	// Initialize persisted quota defaults if not already stored
+	if v, _ := repo.GetMeta(ctx, "port_start"); v == "" {
+		if err := netmgr.ValidatePortRange(cfg.PortStart, cfg.MaxProxies); err != nil {
+			_ = driver.Close()
+			_ = repo.Close()
+			return nil, err
+		}
+		_ = repo.SetMeta(ctx, "port_start", strconv.Itoa(cfg.PortStart))
+		_ = repo.SetMeta(ctx, "max_proxies", strconv.Itoa(cfg.MaxProxies))
+	}
+	if cfg.HubURL != "" {
+		_ = repo.SetMeta(ctx, "hub_url", strings.TrimRight(cfg.HubURL, "/"))
+	}
+
+	ssrf := proxyengine.NewSSRFGuard(cfg.BlockPort25)
+	if cfg.DriverMode == model.DriverMock {
+		// Allow local testing in mock mode only when explicitly opted-in via env
+		if os.Getenv("V6NODE_ALLOW_LOOPBACK_TEST") == "1" {
+			ssrf.SetAllowLoopbackForTests(true)
+		}
+	}
+	dialer := proxyengine.NewEgressDialer(ssrf, nil, driver.UsesFreebind())
+	if cfg.DriverMode == model.DriverMock {
+		dialer.MockLocalBypass = true
+	}
+
+	eng := proxyengine.NewEngine(dialer, proxyengine.EngineConfig{
+		ListenHost:       cfg.ListenHost,
+		HandshakeTimeout: 10 * time.Second,
+		IdleTimeout:      time.Duration(cfg.IdleTimeoutSec) * time.Second,
+		GraceDrain:       time.Duration(cfg.GraceDrainSec) * time.Second,
+		MaxConnsGlobal:   cfg.MaxConnsGlobal,
+		MaxConnsPerPort:  cfg.MaxConnsPerPort,
+		ZeroCopy:         cfg.ZeroCopy,
+		ClientAllowlist:  cfg.ClientAllowlist,
+	})
+
+	rec := netmgr.NewReconciler(driver, repo, cfg.Logger)
+
+	ipv4Pub := cfg.IPv4Public
+	if ipv4Pub == "" {
+		ipv4Pub, _ = repo.GetMeta(ctx, "ipv4_public")
+	}
+	if ipv4Pub == "" {
+		ipv4Pub = driver.Info().IPv4LAN
+	}
+
+	return &Service{
+		cfg:        cfg,
+		logger:     cfg.Logger,
+		repo:       repo,
+		driver:     driver,
+		reconciler: rec,
+		ssrf:       ssrf,
+		dialer:     dialer,
+		engine:     eng,
+		pubKey:     pub,
+		privKey:    priv,
+		machineID:  tunnel.ReadMachineID(cfg.DataDir),
+		bootID:     tunnel.ReadBootID(),
+		startedAt:  time.Now(),
+		ipv4Public: ipv4Pub,
+	}, nil
+}
+
+// Start boots the network driver, reconciles IPv6 addrs, binds all enabled proxies,
+// and starts background loops (reconciler, scheduler, Hub tunnel if enrolled).
+func (s *Service) Start(ctx context.Context) error {
+	if err := s.driver.Setup(ctx); err != nil {
+		return fmt.Errorf("net driver setup: %w", err)
+	}
+	if err := s.reconciler.ReconcileOnce(ctx); err != nil {
+		s.logger.Warn("initial reconcile completed with warnings", "err", err)
+	}
+	s.refreshSSRFLocalIPs()
+
+	proxies, err := s.repo.ListProxies(ctx)
+	if err != nil {
+		return fmt.Errorf("load proxies: %w", err)
+	}
+	for _, p := range proxies {
+		if !p.Enabled {
+			continue
+		}
+		if p.EgressFamily == model.FamilyIPv6 && p.EgressIP != "" && !p.SharedBase {
+			if ip, err := netip.ParseAddr(p.EgressIP); err == nil {
+				_ = s.reconciler.AcquireIP(ctx, p.Port, ip)
+			}
+		}
+		if err := s.engine.UpsertProxy(p); err != nil {
+			s.logger.Error("failed to start listener on boot", "port", p.Port, "err", err)
+		}
+	}
+	s.refreshSSRFLocalIPs()
+
+	go s.reconciler.Run(ctx)
+	go s.runScheduler(ctx)
+
+	// Auto-connect to Central Hub if already enrolled
+	if err := s.StartTunnelIfEnrolled(ctx); err != nil {
+		s.logger.Warn("tunnel start skipped", "err", err)
+	}
+	return nil
+}
+
+// StartTunnelIfEnrolled starts (or restarts) the outbound WSS+yamux tunnel if node_id & hub_url are configured.
+func (s *Service) StartTunnelIfEnrolled(ctx context.Context) error {
+	nodeID, _ := s.repo.GetMeta(ctx, "node_id")
+	hubURL, _ := s.repo.GetMeta(ctx, "hub_url")
+	if nodeID == "" || hubURL == "" {
+		return nil
+	}
+	s.tunnelMu.Lock()
+	if s.tunnelCancel != nil {
+		s.tunnelCancel()
+	}
+	tCtx, cancel := context.WithCancel(ctx)
+	cli := tunnel.NewAgentClient(tunnel.AgentClientConfig{
+		HubURL:             hubURL,
+		NodeID:             nodeID,
+		PubKey:             s.pubKey,
+		PrivKey:            s.privKey,
+		MachineID:          s.machineID,
+		BootID:             s.bootID,
+		InsecureSkipVerify: s.cfg.InsecureSkipVerify,
+		StatusProvider: func(c context.Context) model.NodeStatus {
+			return s.Status(c)
+		},
+		RPCHandler: s.HubRPCHandler(),
+		Logger:     s.logger,
+	})
+	s.tunnelCli = cli
+	s.tunnelCancel = cancel
+	s.tunnelMu.Unlock()
+
+	go cli.Run(tCtx)
+	return nil
+}
+
+// Close shuts down the engine, tunnel, driver, and SQLite DB cleanly.
+func (s *Service) Close() error {
+	s.tunnelMu.Lock()
+	if s.tunnelCancel != nil {
+		s.tunnelCancel()
+	}
+	s.tunnelMu.Unlock()
+	_ = s.engine.Close()
+	_ = s.driver.Close()
+	return s.repo.Close()
+}
+
+func (s *Service) Repo() *db.NodeRepo        { return s.repo }
+func (s *Service) Engine() *proxyengine.Engine { return s.engine }
+func (s *Service) Driver() netmgr.NetDriver    { return s.driver }
+func (s *Service) SSRF() *proxyengine.SSRFGuard { return s.ssrf }
+func (s *Service) PublicKeyB64() string        { return base64.StdEncoding.EncodeToString(s.pubKey) }
+
+func (s *Service) notifyHubOutbox() {
+	s.tunnelMu.RLock()
+	cli := s.tunnelCli
+	s.tunnelMu.RUnlock()
+	if cli != nil {
+		cli.NotifyOutboxReady()
+	}
+}
+
+func (s *Service) refreshSSRFLocalIPs() {
+	ips, err := s.driver.ListLocalIPs()
+	if err != nil {
+		return
+	}
+	s.ipv4Mu.RLock()
+	pub := s.ipv4Public
+	s.ipv4Mu.RUnlock()
+	if pub != "" {
+		if a, err := netip.ParseAddr(pub); err == nil {
+			ips = append(ips, a)
+		}
+	}
+	s.ssrf.SetLocalIPs(ips)
+}
+
+func (s *Service) getQuota(ctx context.Context) (int, int) {
+	psStr, _ := s.repo.GetMeta(ctx, "port_start")
+	mpStr, _ := s.repo.GetMeta(ctx, "max_proxies")
+	ps, _ := strconv.Atoi(psStr)
+	mp, _ := strconv.Atoi(mpStr)
+	if ps < 1024 {
+		ps = s.cfg.PortStart
+	}
+	if mp < 1 {
+		mp = s.cfg.MaxProxies
+	}
+	return ps, mp
+}
+
+func (s *Service) isEnrolled(ctx context.Context) bool {
+	id, _ := s.repo.GetMeta(ctx, "node_id")
+	return id != ""
+}
+
+// Status returns the complete NodeStatus snapshot.
+func (s *Service) Status(ctx context.Context) model.NodeStatus {
+	info := s.driver.Info()
+	ps, mp := s.getQuota(ctx)
+	rev, _ := s.repo.CurrentRev(ctx)
+	nodeID, _ := s.repo.GetMeta(ctx, "node_id")
+	name, _ := s.repo.GetMeta(ctx, "name")
+	proxies, _ := s.repo.ListProxies(ctx)
+
+	s.ipv4Mu.RLock()
+	ipv4Pub := s.ipv4Public
+	s.ipv4Mu.RUnlock()
+
+	s.tunnelMu.RLock()
+	hubConn := s.tunnelCli != nil && s.tunnelCli.IsConnected()
+	s.tunnelMu.RUnlock()
+
+	return model.NodeStatus{
+		NodeID:          nodeID,
+		Name:            name,
+		Driver:          info.DriverMode,
+		Iface:           info.Iface,
+		IPv4LAN:         info.IPv4LAN,
+		IPv4Public:      ipv4Pub,
+		IPv6Base:        info.IPv6Base.String(),
+		IPv6Subnet:      info.IPv6Subnet.String(),
+		PrefixLen:       info.PrefixLen,
+		PortStart:       ps,
+		MaxProxies:      mp,
+		ActiveProxies:   s.engine.ActivePorts(),
+		TotalProxies:    len(proxies),
+		DBEpoch:         s.repo.DBEpoch(),
+		Rev:             rev,
+		MachineID:       s.machineID,
+		BootID:          s.bootID,
+		Version:         Version,
+		UptimeSec:       int64(time.Since(s.startedAt).Seconds()),
+		HubConnected:    hubConn,
+		Enrolled:        nodeID != "",
+		BlockPort25:     s.cfg.BlockPort25,
+		ClientAllowlist: s.cfg.ClientAllowlist,
+		IdleTimeoutSec:  s.cfg.IdleTimeoutSec,
+		MaxConnsGlobal:  s.cfg.MaxConnsGlobal,
+		MaxConnsPerPort: s.cfg.MaxConnsPerPort,
+		ZeroCopy:        s.cfg.ZeroCopy,
+		ActiveConns:     s.engine.GlobalActiveConns(),
+	}
+}
+
+// UpdateQuota enforces single-owner quota control: after enroll, Hub owns quota unless --force-local + audit.
+func (s *Service) UpdateQuota(ctx context.Context, portStart, maxProxies int, fromHub, forceLocal bool) error {
+	if err := netmgr.ValidatePortRange(portStart, maxProxies); err != nil {
+		return err
+	}
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	if s.isEnrolled(ctx) && !fromHub && !forceLocal {
+		return errors.New("node is enrolled with Central Hub; change quota from Hub or pass --force-local")
+	}
+	if err := s.repo.SetMeta(ctx, "port_start", strconv.Itoa(portStart)); err != nil {
+		return err
+	}
+	if err := s.repo.SetMeta(ctx, "max_proxies", strconv.Itoa(maxProxies)); err != nil {
+		return err
+	}
+	if !fromHub && forceLocal {
+		_ = s.repo.RecordAudit(ctx, "cli-local", "quota.override", fmt.Sprintf("port_start=%d max_proxies=%d", portStart, maxProxies))
+	}
+	return nil
+}
+
+func (s *Service) buildExcludeSet(ctx context.Context) map[netip.Addr]struct{} {
+	excl := make(map[netip.Addr]struct{})
+	info := s.driver.Info()
+	if info.IPv6Base.IsValid() {
+		excl[info.IPv6Base.Unmap()] = struct{}{}
+	}
+	if info.GatewayV6.IsValid() {
+		excl[info.GatewayV6.Unmap()] = struct{}{}
+	}
+	if managed, err := s.repo.ListManagedAddrs(ctx); err == nil {
+		for _, m := range managed {
+			if a, err := netip.ParseAddr(m.IP); err == nil {
+				excl[a.Unmap()] = struct{}{}
+			}
+		}
+	}
+	if proxies, err := s.repo.ListProxies(ctx); err == nil {
+		for _, p := range proxies {
+			if a, err := netip.ParseAddr(p.EgressIP); err == nil {
+				excl[a.Unmap()] = struct{}{}
+			}
+		}
+	}
+	return excl
+}
+
+func normalizeProtocol(p string) (string, error) {
+	if p == "" {
+		return model.ProtoSOCKS5, nil
+	}
+	switch strings.ToLower(p) {
+	case model.ProtoSOCKS5, model.ProtoSOCKS4, model.ProtoHTTP, model.ProtoMixed:
+		return strings.ToLower(p), nil
+	default:
+		return "", fmt.Errorf("unsupported protocol %q (allowed: socks5, socks4, http, mixed)", p)
+	}
+}
+
+// CreateProxy creates a single proxy within the configured quota.
+func (s *Service) CreateProxy(ctx context.Context, req model.CreateProxyRequest) (*model.MutationResponse, error) {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	proto, err := normalizeProtocol(req.Protocol)
+	if err != nil {
+		return nil, err
+	}
+	portStart, maxProxies := s.getQuota(ctx)
+	portEnd := portStart + maxProxies - 1
+
+	existing, err := s.repo.ListProxies(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(existing) >= maxProxies {
+		return nil, fmt.Errorf("quota exceeded: %d/%d proxies already allocated", len(existing), maxProxies)
+	}
+	usedPorts := make(map[int]struct{}, len(existing))
+	for _, p := range existing {
+		usedPorts[p.Port] = struct{}{}
+	}
+
+	port := req.Port
+	if port == 0 {
+		for p := portStart; p <= portEnd; p++ {
+			if _, ok := usedPorts[p]; !ok {
+				port = p
+				break
+			}
+		}
+		if port == 0 {
+			return nil, fmt.Errorf("no free port in range %d-%d", portStart, portEnd)
+		}
+	} else {
+		if port < portStart || port > portEnd {
+			return nil, fmt.Errorf("port %d outside allowed quota range %d-%d", port, portStart, portEnd)
+		}
+		if _, ok := usedPorts[port]; ok {
+			return nil, fmt.Errorf("port %d already exists", port)
+		}
+	}
+
+	family := strings.ToLower(req.EgressFamily)
+	if family == "" {
+		family = model.FamilyIPv6
+	}
+	if family != model.FamilyIPv6 && family != model.FamilyIPv4 {
+		return nil, fmt.Errorf("invalid egress_family %q", family)
+	}
+
+	user, pass := req.Username, req.Password
+	if req.ReuseCreds && user == "" {
+		if hist, err := s.repo.GetCredentialHistory(ctx, port); err == nil && hist != nil {
+			user = hist.Username
+			pass = hist.Password
+		}
+	}
+	if user == "" {
+		user = fmt.Sprintf("u%d", port)
+	}
+	if pass == "" && proto != model.ProtoSOCKS4 {
+		pass, _ = auth.RandomAlnum(12)
+	}
+
+	ipv4Fallback := true
+	if req.IPv4Fallback != nil {
+		ipv4Fallback = *req.IPv4Fallback
+	}
+
+	egressIP := ""
+	if family == model.FamilyIPv6 {
+		info := s.driver.Info()
+		excl := s.buildExcludeSet(ctx)
+		var chosen netip.Addr
+		if req.EgressIP != "" {
+			chosen, err = netip.ParseAddr(req.EgressIP)
+			if err != nil || !chosen.Unmap().Is6() {
+				return nil, fmt.Errorf("invalid IPv6 egress_ip %q", req.EgressIP)
+			}
+			chosen = chosen.Unmap()
+		} else if strings.EqualFold(req.IPv6Mode, "sequential") {
+			offStr, _ := s.repo.GetMeta(ctx, "seq_offset")
+			off, _ := strconv.ParseUint(offStr, 10, 64)
+			var nextOff uint64
+			chosen, nextOff, err = netmgr.GenerateSequential(info.IPv6Subnet, off, excl)
+			if err != nil {
+				return nil, err
+			}
+			_ = s.repo.SetMeta(ctx, "seq_offset", strconv.FormatUint(nextOff, 10))
+		} else {
+			chosen, err = netmgr.GenerateRandom(info.IPv6Subnet, excl)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if !req.SharedBase {
+			if err := s.reconciler.AcquireIP(ctx, port, chosen); err != nil {
+				return nil, err
+			}
+		}
+		egressIP = chosen.String()
+	} else {
+		egressIP = s.driver.Info().IPv4LAN
+	}
+
+	p := model.Proxy{
+		Port:          port,
+		Protocol:      proto,
+		Username:      user,
+		Password:      pass,
+		EgressIP:      egressIP,
+		EgressFamily:  family,
+		IPv4Fallback:  ipv4Fallback,
+		SharedBase:    req.SharedBase,
+		Enabled:       true,
+		AutoRotateMin: req.AutoRotateMin,
+		Generation:    1,
+		Note:          req.Note,
+		CreatedAt:     time.Now().UTC(),
+		UpdatedAt:     time.Now().UTC(),
+	}
+
+	if err := s.engine.UpsertProxy(p); err != nil {
+		if family == model.FamilyIPv6 && !req.SharedBase {
+			if ip, perr := netip.ParseAddr(egressIP); perr == nil {
+				_ = s.reconciler.ReleaseIP(ctx, ip)
+			}
+		}
+		return nil, err
+	}
+
+	rev, err := s.repo.UpsertProxy(ctx, p)
+	if err != nil {
+		s.engine.RemoveProxy(port, true)
+		return nil, err
+	}
+	s.refreshSSRFLocalIPs()
+	s.notifyHubOutbox()
+	return &model.MutationResponse{
+		Rev:     rev,
+		DBEpoch: s.repo.DBEpoch(),
+		Proxy:   &p,
+	}, nil
+}
+
+// BulkCreate creates N proxies atomically in a single DB batch TX.
+func (s *Service) BulkCreate(ctx context.Context, req model.BulkCreateRequest) (*model.MutationResponse, error) {
+	if req.Count <= 0 {
+		return nil, errors.New("count must be > 0")
+	}
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	proto, err := normalizeProtocol(req.Protocol)
+	if err != nil {
+		return nil, err
+	}
+	portStart, maxProxies := s.getQuota(ctx)
+	portEnd := portStart + maxProxies - 1
+
+	existing, err := s.repo.ListProxies(ctx)
+	if err != nil {
+		return nil, err
+	}
+	remaining := maxProxies - len(existing)
+	if req.Count > remaining {
+		return nil, fmt.Errorf("quota exceeded: requested %d, only %d remaining (max=%d)", req.Count, remaining, maxProxies)
+	}
+	usedPorts := make(map[int]struct{}, len(existing))
+	for _, p := range existing {
+		usedPorts[p.Port] = struct{}{}
+	}
+
+	scanStart := portStart
+	if req.StartPort > scanStart {
+		scanStart = req.StartPort
+	}
+	freePorts := make([]int, 0, req.Count)
+	for p := scanStart; p <= portEnd && len(freePorts) < req.Count; p++ {
+		if _, ok := usedPorts[p]; !ok {
+			freePorts = append(freePorts, p)
+		}
+	}
+	if len(freePorts) < req.Count {
+		return nil, fmt.Errorf("not enough free ports in range %d-%d (need %d, found %d)", scanStart, portEnd, req.Count, len(freePorts))
+	}
+
+	info := s.driver.Info()
+	excl := s.buildExcludeSet(ctx)
+	seqOffsetStr, _ := s.repo.GetMeta(ctx, "seq_offset")
+	seqOffset, _ := strconv.ParseUint(seqOffsetStr, 10, 64)
+	isSeq := strings.EqualFold(req.IPv6Mode, "sequential")
+
+	ipv4Fallback := true
+	if req.IPv4Fallback != nil {
+		ipv4Fallback = *req.IPv4Fallback
+	}
+	prefixUser := req.UsernamePrefix
+	if prefixUser == "" {
+		prefixUser = "proxy"
+	}
+
+	created := make([]model.Proxy, 0, req.Count)
+	acquiredIPs := make([]netip.Addr, 0, req.Count)
+	rollback := func() {
+		for _, p := range created {
+			s.engine.RemoveProxy(p.Port, true)
+		}
+		for _, ip := range acquiredIPs {
+			_ = s.reconciler.ReleaseIP(ctx, ip)
+		}
+	}
+
+	now := time.Now().UTC()
+	for i, port := range freePorts {
+		family := model.FamilyIPv6
+		if req.IncludeIPv4 && i == 0 {
+			family = model.FamilyIPv4
+		}
+		var user, pass string
+		if req.ReuseCreds {
+			if hist, err := s.repo.GetCredentialHistory(ctx, port); err == nil && hist != nil {
+				user = hist.Username
+				pass = hist.Password
+			}
+		}
+		if user == "" {
+			if req.RandomPassword {
+				user = fmt.Sprintf("%s%d", prefixUser, port)
+				pass, _ = auth.RandomAlnum(12)
+			} else {
+				user = prefixUser
+				pass = req.SamePassword
+				if pass == "" && proto != model.ProtoSOCKS4 {
+					pass, _ = auth.RandomAlnum(12)
+				}
+			}
+		}
+
+		egressIP := info.IPv4LAN
+		if family == model.FamilyIPv6 {
+			var chosen netip.Addr
+			if isSeq {
+				var nextOff uint64
+				chosen, nextOff, err = netmgr.GenerateSequential(info.IPv6Subnet, seqOffset, excl)
+				if err != nil {
+					rollback()
+					return nil, err
+				}
+				seqOffset = nextOff
+			} else {
+				chosen, err = netmgr.GenerateRandom(info.IPv6Subnet, excl)
+				if err != nil {
+					rollback()
+					return nil, err
+				}
+			}
+			excl[chosen] = struct{}{}
+			if err := s.reconciler.AcquireIP(ctx, port, chosen); err != nil {
+				rollback()
+				return nil, err
+			}
+			acquiredIPs = append(acquiredIPs, chosen)
+			egressIP = chosen.String()
+		}
+
+		p := model.Proxy{
+			Port:          port,
+			Protocol:      proto,
+			Username:      user,
+			Password:      pass,
+			EgressIP:      egressIP,
+			EgressFamily:  family,
+			IPv4Fallback:  ipv4Fallback,
+			Enabled:       true,
+			AutoRotateMin: req.AutoRotateMin,
+			Generation:    1,
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}
+		if err := s.engine.UpsertProxy(p); err != nil {
+			rollback()
+			return nil, fmt.Errorf("bind port %d failed: %w", port, err)
+		}
+		created = append(created, p)
+	}
+
+	if isSeq {
+		_ = s.repo.SetMeta(ctx, "seq_offset", strconv.FormatUint(seqOffset, 10))
+	}
+	rev, err := s.repo.UpsertProxiesBatch(ctx, created)
+	if err != nil {
+		rollback()
+		return nil, err
+	}
+	s.refreshSSRFLocalIPs()
+	s.notifyHubOutbox()
+
+	ptrs := make([]*model.Proxy, len(created))
+	for i := range created {
+		cp := created[i]
+		ptrs[i] = &cp
+	}
+	return &model.MutationResponse{
+		Rev:     rev,
+		DBEpoch: s.repo.DBEpoch(),
+		Proxies: ptrs,
+	}, nil
+}
+
+// EditProxy updates mutable settings on a port without downtime.
+func (s *Service) EditProxy(ctx context.Context, port int, req model.EditProxyRequest) (*model.MutationResponse, error) {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	p, err := s.repo.GetProxy(ctx, port)
+	if err != nil {
+		return nil, err
+	}
+	if p == nil {
+		return nil, fmt.Errorf("proxy on port %d not found", port)
+	}
+	if req.Protocol != nil {
+		proto, err := normalizeProtocol(*req.Protocol)
+		if err != nil {
+			return nil, err
+		}
+		p.Protocol = proto
+	}
+	if req.Username != nil {
+		p.Username = *req.Username
+	}
+	if req.Password != nil {
+		p.Password = *req.Password
+	}
+	if req.IPv4Fallback != nil {
+		p.IPv4Fallback = *req.IPv4Fallback
+	}
+	if req.Enabled != nil {
+		p.Enabled = *req.Enabled
+	}
+	if req.AutoRotateMin != nil {
+		p.AutoRotateMin = *req.AutoRotateMin
+	}
+	if req.Note != nil {
+		p.Note = *req.Note
+	}
+
+	if p.Enabled {
+		if err := s.engine.UpsertProxy(*p); err != nil {
+			return nil, err
+		}
+	} else {
+		s.engine.RemoveProxy(p.Port, false)
+	}
+
+	rev, err := s.repo.UpsertProxy(ctx, *p)
+	if err != nil {
+		return nil, err
+	}
+	s.notifyHubOutbox()
+	return &model.MutationResponse{
+		Rev:     rev,
+		DBEpoch: s.repo.DBEpoch(),
+		Proxy:   p,
+	}, nil
+}
+
+// DeleteProxies removes specified ports, closes listeners, and releases IPv6 addresses.
+func (s *Service) DeleteProxies(ctx context.Context, ports []int, force bool) (*model.MutationResponse, error) {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	var (
+		deleted []int
+		lastRev int64
+	)
+	for _, port := range ports {
+		p, err := s.repo.GetProxy(ctx, port)
+		if err != nil || p == nil {
+			continue
+		}
+		s.engine.RemoveProxy(port, force)
+		if p.EgressFamily == model.FamilyIPv6 && p.EgressIP != "" && !p.SharedBase {
+			if ip, err := netip.ParseAddr(p.EgressIP); err == nil {
+				_ = s.reconciler.ReleaseIP(ctx, ip)
+			}
+		}
+		rev, err := s.repo.DeleteProxy(ctx, port)
+		if err != nil {
+			return nil, err
+		}
+		lastRev = rev
+		deleted = append(deleted, port)
+	}
+	if lastRev == 0 {
+		lastRev, _ = s.repo.CurrentRev(ctx)
+	}
+	s.refreshSSRFLocalIPs()
+	if len(deleted) > 0 {
+		s.notifyHubOutbox()
+	}
+	return &model.MutationResponse{
+		Rev:     lastRev,
+		DBEpoch: s.repo.DBEpoch(),
+		Deleted: deleted,
+	}, nil
+}
+
+// RotateProxies performs O(1) Random IPv6 delta rotation with Generation-Tracked Grace Drain (10s / --force).
+func (s *Service) RotateProxies(ctx context.Context, req model.RotateRequest) (*model.RotateResponse, error) {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	var targets []model.Proxy
+	if req.All {
+		all, err := s.repo.ListProxies(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range all {
+			if p.EgressFamily == model.FamilyIPv6 && p.Enabled {
+				targets = append(targets, p)
+			}
+		}
+	} else {
+		for _, port := range req.Ports {
+			p, err := s.repo.GetProxy(ctx, port)
+			if err != nil {
+				return nil, err
+			}
+			if p == nil {
+				continue
+			}
+			targets = append(targets, *p)
+		}
+	}
+
+	info := s.driver.Info()
+	excl := s.buildExcludeSet(ctx)
+	grace := time.Duration(s.cfg.GraceDrainSec) * time.Second
+	if req.Force {
+		grace = 0
+	}
+	reason := req.Reason
+	if reason == "" {
+		reason = "manual"
+	}
+
+	results := make([]model.RotateResult, 0, len(targets))
+	var lastRev int64
+
+	for _, p := range targets {
+		if p.EgressFamily != model.FamilyIPv6 {
+			results = append(results, model.RotateResult{
+				Port:  p.Port,
+				OldIP: p.EgressIP,
+				Error: "IPv4 proxy cannot rotate IPv6",
+			})
+			continue
+		}
+
+		// Always Random mode on rotate (plan section 1)
+		newIP, err := netmgr.GenerateRandom(info.IPv6Subnet, excl)
+		if err != nil {
+			results = append(results, model.RotateResult{Port: p.Port, OldIP: p.EgressIP, Error: err.Error()})
+			continue
+		}
+		excl[newIP] = struct{}{}
+
+		// 1. Write-ahead Acquire new IPv6 BEFORE swapping listener
+		if err := s.reconciler.AcquireIP(ctx, p.Port, newIP); err != nil {
+			results = append(results, model.RotateResult{Port: p.Port, OldIP: p.EgressIP, Error: err.Error()})
+			continue
+		}
+
+		oldIPStr := p.EgressIP
+		oldShared := p.SharedBase
+		oldGen := p.Generation
+		if oldGen <= 0 {
+			oldGen = 1
+		}
+		p.EgressIP = newIP.String()
+		p.SharedBase = false
+		p.Generation = oldGen + 1
+
+		// 2. Mark old IP draining (unless it was shared_base)
+		var oldAddr netip.Addr
+		shouldReleaseOld := false
+		if !oldShared && oldIPStr != "" {
+			if parsed, perr := netip.ParseAddr(oldIPStr); perr == nil {
+				oldAddr = parsed.Unmap()
+				shouldReleaseOld = true
+				if grace > 0 {
+					_ = s.reconciler.MarkDraining(ctx, p.Port, oldAddr, time.Now().UTC().Add(grace))
+				}
+			}
+		}
+
+		// 3. Persist updated proxy + rotation log + outbox
+		rev, err := s.repo.RecordRotation(ctx, p, oldIPStr, reason)
+		if err != nil {
+			_ = s.reconciler.ReleaseIP(ctx, newIP)
+			results = append(results, model.RotateResult{Port: p.Port, OldIP: oldIPStr, Error: err.Error()})
+			continue
+		}
+		lastRev = rev
+
+		// 4. O(1) atomic swap on engine + generation-tracked drain callback
+		releaseFn := func() {
+			if shouldReleaseOld {
+				_ = s.reconciler.ReleaseIP(context.Background(), oldAddr)
+				s.refreshSSRFLocalIPs()
+			}
+		}
+		if err := s.engine.RotatePort(p, oldGen, grace, releaseFn); err != nil {
+			results = append(results, model.RotateResult{Port: p.Port, OldIP: oldIPStr, NewIP: p.EgressIP, Generation: p.Generation, Error: err.Error()})
+			continue
+		}
+
+		results = append(results, model.RotateResult{
+			Port:       p.Port,
+			OldIP:      oldIPStr,
+			NewIP:      p.EgressIP,
+			Generation: p.Generation,
+		})
+	}
+
+	if lastRev == 0 {
+		lastRev, _ = s.repo.CurrentRev(ctx)
+	}
+	s.refreshSSRFLocalIPs()
+	if len(results) > 0 {
+		s.notifyHubOutbox()
+	}
+
+	return &model.RotateResponse{
+		Rev:     lastRev,
+		DBEpoch: s.repo.DBEpoch(),
+		Results: results,
+	}, nil
+}
+
+// Import3Proxy ingests parsed 3proxy entries from root CLI, preserves user:pass & IPs,
+// standardizes preferred_lft=0 via AddrReplace, detects orphan IPv6 addresses, and rolls back on bind failure.
+func (s *Service) Import3Proxy(ctx context.Context, req model.Import3ProxyRequest) (*model.Import3ProxyResponse, error) {
+	if len(req.Entries) == 0 {
+		return nil, errors.New("no 3proxy entries provided")
+	}
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	portStart, maxProxies := s.getQuota(ctx)
+	minPort, maxPort := req.Entries[0].Port, req.Entries[0].Port
+	for _, e := range req.Entries {
+		if e.Port < minPort {
+			minPort = e.Port
+		}
+		if e.Port > maxPort {
+			maxPort = e.Port
+		}
+	}
+	needRange := maxPort - minPort + 1
+	needExpand := minPort < portStart || maxPort > portStart+maxProxies-1 || len(req.Entries) > maxProxies
+	if needExpand {
+		if !req.ExpandQuota {
+			return nil, fmt.Errorf("3proxy entries span ports %d-%d (%d proxies), exceeding current quota %d-%d (pass --expand-quota)",
+				minPort, maxPort, len(req.Entries), portStart, portStart+maxProxies-1)
+		}
+		if s.isEnrolled(ctx) && !req.ForceLocal {
+			return nil, errors.New("expanding quota on an enrolled node requires Hub approval or --force-local")
+		}
+		newStart := min(portStart, minPort)
+		newEnd := max(portStart+maxProxies-1, maxPort)
+		newMax := max(newEnd-newStart+1, needRange)
+		if err := netmgr.ValidatePortRange(newStart, newMax); err != nil {
+			return nil, err
+		}
+		_ = s.repo.SetMeta(ctx, "port_start", strconv.Itoa(newStart))
+		_ = s.repo.SetMeta(ctx, "max_proxies", strconv.Itoa(newMax))
+		if req.ForceLocal {
+			_ = s.repo.RecordAudit(ctx, "cli-root", "import-3proxy.quota-expand", fmt.Sprintf("port_start=%d max_proxies=%d", newStart, newMax))
+		}
+	}
+
+	info := s.driver.Info()
+	knownIPs := make(map[netip.Addr]struct{}, len(req.Entries))
+	now := time.Now().UTC()
+	var (
+		toSave      []model.Proxy
+		startedPort []int
+	)
+	rollback := func() {
+		for _, p := range startedPort {
+			s.engine.RemoveProxy(p, true)
+		}
+	}
+
+	for _, e := range req.Entries {
+		proto, err := normalizeProtocol(e.Protocol)
+		if err != nil {
+			proto = model.ProtoSOCKS5
+		}
+		sharedBase := e.SharedBase
+		if e.EgressFamily == model.FamilyIPv6 && e.EgressIP != "" {
+			if ip, err := netip.ParseAddr(e.EgressIP); err == nil {
+				ip = ip.Unmap()
+				knownIPs[ip] = struct{}{}
+				if info.IPv6Base.IsValid() && ip == info.IPv6Base {
+					sharedBase = true
+				}
+				if !sharedBase {
+					// AddrReplace standardizes ValidLft=0xFFFFFFFF, PreferedLft=0 (C1/F2)
+					if err := s.reconciler.AcquireIP(ctx, e.Port, ip); err != nil {
+						rollback()
+						return nil, fmt.Errorf("reconcile imported IP %s for port %d: %w", ip, e.Port, err)
+					}
+				}
+			}
+		}
+
+		p := model.Proxy{
+			Port:         e.Port,
+			Protocol:     proto,
+			Username:     e.Username,
+			Password:     e.Password,
+			EgressIP:     e.EgressIP,
+			EgressFamily: e.EgressFamily,
+			IPv4Fallback: e.IPv4Fallback,
+			SharedBase:   sharedBase,
+			Enabled:      true,
+			Generation:   1,
+			Note:         "imported-3proxy",
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}
+		if err := s.engine.UpsertProxy(p); err != nil {
+			rollback()
+			return nil, fmt.Errorf("bind imported port %d failed (rolling back): %w", e.Port, err)
+		}
+		startedPort = append(startedPort, e.Port)
+		toSave = append(toSave, p)
+	}
+
+	rev, err := s.repo.UpsertProxiesBatch(ctx, toSave)
+	if err != nil {
+		rollback()
+		return nil, err
+	}
+
+	// Detect orphan IPv6 addresses left over from previous 3proxy runs
+	var orphanStrs, adoptedStrs []string
+	if ifaceIPs, err := s.driver.ListGlobalIPv6(); err == nil {
+		// Include any already-managed IPs in known set
+		if managed, err := s.repo.ListManagedAddrs(ctx); err == nil {
+			for _, m := range managed {
+				if ip, err := netip.ParseAddr(m.IP); err == nil {
+					knownIPs[ip.Unmap()] = struct{}{}
+				}
+			}
+		}
+		orphans := netmgr.FindOrphanIPv6(ifaceIPs, knownIPs, info.IPv6Base, info.IPv6Subnet)
+		for _, o := range orphans {
+			orphanStrs = append(orphanStrs, o.String())
+			if req.AdoptOrphans {
+				_ = s.reconciler.MarkDraining(ctx, 0, o, time.Now().UTC())
+				if err := s.reconciler.ReleaseIP(ctx, o); err == nil {
+					adoptedStrs = append(adoptedStrs, o.String())
+				}
+			}
+		}
+	}
+
+	s.refreshSSRFLocalIPs()
+	s.notifyHubOutbox()
+	return &model.Import3ProxyResponse{
+		Imported:   len(toSave),
+		OrphanIPs:  orphanStrs,
+		AdoptedIPs: adoptedStrs,
+		Rev:        rev,
+		DBEpoch:    s.repo.DBEpoch(),
+	}, nil
+}
+
+// CheckProxy verifies proxy egress by making an HTTP request through the local proxy to echoURL.
+func (s *Service) CheckProxy(ctx context.Context, port int, echoURL string) (*model.ProxyCheckResult, error) {
+	p, err := s.repo.GetProxy(ctx, port)
+	if err != nil {
+		return nil, err
+	}
+	if p == nil {
+		return nil, fmt.Errorf("port %d not found", port)
+	}
+	if echoURL == "" {
+		hubURL, _ := s.repo.GetMeta(ctx, "hub_url")
+		if hubURL != "" {
+			echoURL = strings.TrimRight(hubURL, "/") + "/api/v1/echo"
+		} else {
+			echoURL = "https://api64.ipify.org?format=json"
+		}
+	}
+
+	res := &model.ProxyCheckResult{
+		Port:             port,
+		ExpectedEgressIP: p.EgressIP,
+	}
+
+	start := time.Now()
+	obsIP, err := s.probeViaLocalProxy(ctx, *p, echoURL)
+	res.EgressLatencyMs = time.Since(start).Milliseconds()
+	if err != nil {
+		res.EgressError = err.Error()
+		return res, nil
+	}
+	res.ObservedEgressIP = obsIP
+	if p.EgressFamily == model.FamilyIPv6 {
+		exp, err1 := netip.ParseAddr(p.EgressIP)
+		got, err2 := netip.ParseAddr(obsIP)
+		res.EgressOK = err1 == nil && err2 == nil && exp.Unmap() == got.Unmap()
+	} else {
+		res.EgressOK = obsIP != ""
+	}
+	return res, nil
+}
+
+func (s *Service) probeViaLocalProxy(ctx context.Context, p model.Proxy, echoURL string) (string, error) {
+	u, err := url.Parse(echoURL)
+	if err != nil {
+		return "", err
+	}
+	host := u.Hostname()
+	portStr := u.Port()
+	if portStr == "" {
+		if u.Scheme == "https" {
+			portStr = "443"
+		} else {
+			portStr = "80"
+		}
+	}
+	dstPort, _ := strconv.Atoi(portStr)
+
+	proxyAddr := fmt.Sprintf("127.0.0.1:%d", p.Port)
+	if s.cfg.ListenHost != "" && s.cfg.ListenHost != "0.0.0.0" {
+		proxyAddr = fmt.Sprintf("%s:%d", s.cfg.ListenHost, p.Port)
+	}
+
+	var dialFn func(ctx context.Context, network, addr string) (net.Conn, error)
+	if p.Protocol == model.ProtoHTTP {
+		dialFn = func(ctx context.Context, _, addr string) (net.Conn, error) {
+			c, err := (&net.Dialer{Timeout: 8 * time.Second}).DialContext(ctx, "tcp4", proxyAddr)
+			if err != nil {
+				return nil, err
+			}
+			authHdr := ""
+			if p.Username != "" || p.Password != "" {
+				authHdr = "Proxy-Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(p.Username+":"+p.Password)) + "\r\n"
+			}
+			_, err = fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s\r\n", addr, addr, authHdr)
+			if err != nil {
+				_ = c.Close()
+				return nil, err
+			}
+			br := bufio.NewReader(c)
+			resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+			if err != nil || resp.StatusCode != 200 {
+				_ = c.Close()
+				return nil, fmt.Errorf("http connect status %v err=%v", resp, err)
+			}
+			return c, nil
+		}
+	} else {
+		dialFn = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return dialSOCKS5Client(ctx, proxyAddr, p.Username, p.Password, host, dstPort)
+		}
+	}
+
+	cli := &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			DialContext: dialFn,
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, echoURL, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return "", err
+	}
+	var obj struct {
+		IP string `json:"ip"`
+	}
+	if json.Unmarshal(body, &obj) == nil && obj.IP != "" {
+		return strings.TrimSpace(obj.IP), nil
+	}
+	return strings.TrimSpace(string(body)), nil
+}
+
+func dialSOCKS5Client(ctx context.Context, proxyAddr, user, pass, dstHost string, dstPort int) (net.Conn, error) {
+	c, err := (&net.Dialer{Timeout: 8 * time.Second}).DialContext(ctx, "tcp4", proxyAddr)
+	if err != nil {
+		return nil, err
+	}
+	_ = c.SetDeadline(time.Now().Add(8 * time.Second))
+	if user != "" || pass != "" {
+		_, _ = c.Write([]byte{0x05, 0x01, 0x02})
+	} else {
+		_, _ = c.Write([]byte{0x05, 0x01, 0x00})
+	}
+	var mrep [2]byte
+	if _, err := io.ReadFull(c, mrep[:]); err != nil || mrep[0] != 0x05 || mrep[1] == 0xFF {
+		_ = c.Close()
+		return nil, fmt.Errorf("socks5 greeting failed: %v", err)
+	}
+	if mrep[1] == 0x02 {
+		buf := make([]byte, 0, 3+len(user)+len(pass))
+		buf = append(buf, 0x01, byte(len(user)))
+		buf = append(buf, []byte(user)...)
+		buf = append(buf, byte(len(pass)))
+		buf = append(buf, []byte(pass)...)
+		_, _ = c.Write(buf)
+		var arep [2]byte
+		if _, err := io.ReadFull(c, arep[:]); err != nil || arep[1] != 0x00 {
+			_ = c.Close()
+			return nil, errors.New("socks5 authentication failed")
+		}
+	}
+	req := []byte{0x05, 0x01, 0x00, 0x03, byte(len(dstHost))}
+	req = append(req, []byte(dstHost)...)
+	req = append(req, byte(dstPort>>8), byte(dstPort&0xFF))
+	_, _ = c.Write(req)
+
+	var hrep [4]byte
+	if _, err := io.ReadFull(c, hrep[:]); err != nil || hrep[1] != 0x00 {
+		_ = c.Close()
+		return nil, fmt.Errorf("socks5 connect failed rep=0x%02x err=%v", hrep[1], err)
+	}
+	switch hrep[3] {
+	case 0x01:
+		_, _ = io.CopyN(io.Discard, c, 6)
+	case 0x04:
+		_, _ = io.CopyN(io.Discard, c, 18)
+	case 0x03:
+		var lb [1]byte
+		_, _ = io.ReadFull(c, lb[:])
+		_, _ = io.CopyN(io.Discard, c, int64(lb[0])+2)
+	}
+	_ = c.SetDeadline(time.Time{})
+	return c, nil
+}
+
+// ExportProxies renders the local proxy list in common formats.
+func (s *Service) ExportProxies(ctx context.Context, format, hostOverride string) (string, error) {
+	proxies, err := s.repo.ListProxies(ctx)
+	if err != nil {
+		return "", err
+	}
+	host := hostOverride
+	if host == "" {
+		s.ipv4Mu.RLock()
+		host = s.ipv4Public
+		s.ipv4Mu.RUnlock()
+	}
+	if host == "" {
+		host = s.driver.Info().IPv4LAN
+	}
+
+	if format == "json" {
+		b, err := json.MarshalIndent(proxies, "", "  ")
+		return string(b), err
+	}
+	var sb strings.Builder
+	for _, p := range proxies {
+		if !p.Enabled {
+			continue
+		}
+		scheme := "socks5"
+		if p.Protocol == model.ProtoHTTP {
+			scheme = "http"
+		} else if p.Protocol == model.ProtoSOCKS4 {
+			scheme = "socks4"
+		}
+		switch format {
+		case "host:port:user:pass":
+			fmt.Fprintf(&sb, "%s:%d:%s:%s\n", host, p.Port, p.Username, p.Password)
+		case "url":
+			fmt.Fprintf(&sb, "%s://%s:%s@%s:%d\n", scheme, p.Username, p.Password, host, p.Port)
+		default: // user:pass@host:port (matches legacy 3proxy format)
+			fmt.Fprintf(&sb, "%s:%s@%s:%d\n", p.Username, p.Password, host, p.Port)
+		}
+	}
+	return sb.String(), nil
+}
+
+// WriteSnapshotGzip streams a consistent WAL read-TX snapshot of all proxies (500/page) gzipped as NDJSON.
+func (s *Service) WriteSnapshotGzip(ctx context.Context, w io.Writer) error {
+	epoch, rev, proxies, err := s.repo.SnapshotAllProxies(ctx)
+	if err != nil {
+		return err
+	}
+	status := s.Status(ctx)
+	status.DBEpoch = epoch
+	status.Rev = rev
+
+	gz := gzip.NewWriter(w)
+	defer gz.Close()
+
+	const pageSize = 500
+	totalPages := (len(proxies) + pageSize - 1) / pageSize
+	if totalPages == 0 {
+		totalPages = 1
+	}
+
+	enc := json.NewEncoder(gz)
+	for page := 0; page < totalPages; page++ {
+		start := page * pageSize
+		end := min(start+pageSize, len(proxies))
+		var chunk []model.Proxy
+		if start < len(proxies) {
+			chunk = proxies[start:end]
+		}
+		sp := model.SnapshotPage{
+			DBEpoch:    epoch,
+			Rev:        rev,
+			Page:       page + 1,
+			TotalPages: totalPages,
+			Proxies:    chunk,
+		}
+		if page == 0 {
+			sp.Node = status
+		}
+		if err := enc.Encode(sp); err != nil {
+			return err
+		}
+	}
+	return gz.Close()
+}
+
+// Enroll exchanges a single-use enroll token with the Hub over tcp4 HTTPS and saves node_id/hub_url.
+func (s *Service) Enroll(ctx context.Context, hubURL, token string) (*model.EnrollResponse, error) {
+	hubURL = strings.TrimRight(strings.TrimSpace(hubURL), "/")
+	if hubURL == "" || token == "" {
+		return nil, errors.New("hub_url and enroll token are required")
+	}
+	st := s.Status(ctx)
+	reqBody := model.EnrollRequest{
+		Token:        token,
+		PublicKeyB64: s.PublicKeyB64(),
+		MachineID:    s.machineID,
+		BootID:       s.bootID,
+		IPv4Public:   st.IPv4Public,
+		IPv4LAN:      st.IPv4LAN,
+		Driver:       st.Driver,
+		Iface:        st.Iface,
+		IPv6Base:     st.IPv6Base,
+		IPv6Subnet:   st.IPv6Subnet,
+		PrefixLen:    st.PrefixLen,
+		PortStart:    st.PortStart,
+		MaxProxies:   st.MaxProxies,
+		Version:      Version,
+	}
+	b, _ := json.Marshal(reqBody)
+	cli := tunnel.NewTCP4HTTPClient(15*time.Second, s.cfg.InsecureSkipVerify)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, hubURL+"/api/v1/agent/enroll", bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := cli.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("enroll request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("hub enroll failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var out model.EnrollResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, err
+	}
+
+	_ = s.repo.SetMeta(ctx, "node_id", out.NodeID)
+	_ = s.repo.SetMeta(ctx, "name", out.Name)
+	_ = s.repo.SetMeta(ctx, "hub_url", hubURL)
+	if out.PortStart >= 1024 && out.MaxProxies >= 1 {
+		_ = s.repo.SetMeta(ctx, "port_start", strconv.Itoa(out.PortStart))
+		_ = s.repo.SetMeta(ctx, "max_proxies", strconv.Itoa(out.MaxProxies))
+	}
+	_ = s.StartTunnelIfEnrolled(context.Background())
+	return &out, nil
+}
+
+// RestoreFromHub implements F6: generates a fresh Ed25519 keypair, authenticates with a single-use
+// Restore Token for nodeID, pulls mirrored ports + credentials, and regenerates IPv6 if the VPS prefix changed.
+func (s *Service) RestoreFromHub(ctx context.Context, hubURL, nodeID, restoreToken string) (*model.RestoreNodeResponse, error) {
+	hubURL = strings.TrimRight(strings.TrimSpace(hubURL), "/")
+	if hubURL == "" || nodeID == "" || restoreToken == "" {
+		return nil, errors.New("hub_url, node_id, and restore_token are required")
+	}
+
+	// Generate fresh Ed25519 keypair for the rebuilt VPS
+	pub, priv, err := auth.RegenerateEd25519Key(filepath.Join(s.cfg.DataDir, "identity.key"))
+	if err != nil {
+		return nil, fmt.Errorf("regenerate ed25519 key: %w", err)
+	}
+	s.pubKey = pub
+	s.privKey = priv
+
+	info := s.driver.Info()
+	s.ipv4Mu.RLock()
+	ipv4Pub := s.ipv4Public
+	s.ipv4Mu.RUnlock()
+
+	reqBody := model.RestoreNodeRequest{
+		NodeID:       nodeID,
+		RestoreToken: restoreToken,
+		PublicKeyB64: s.PublicKeyB64(),
+		MachineID:    s.machineID,
+		BootID:       s.bootID,
+		IPv4Public:   ipv4Pub,
+		IPv6Subnet:   info.IPv6Subnet.String(),
+		IPv6Base:     info.IPv6Base.String(),
+		PrefixLen:    info.PrefixLen,
+	}
+	b, _ := json.Marshal(reqBody)
+	cli := tunnel.NewTCP4HTTPClient(30*time.Second, s.cfg.InsecureSkipVerify)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, hubURL+"/api/v1/agent/restore", bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := cli.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("restore request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("hub restore failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var out model.RestoreNodeResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, err
+	}
+
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	_ = s.repo.SetMeta(ctx, "node_id", out.NodeID)
+	_ = s.repo.SetMeta(ctx, "name", out.Name)
+	_ = s.repo.SetMeta(ctx, "hub_url", hubURL)
+	if out.PortStart >= 1024 && out.MaxProxies >= 1 {
+		_ = s.repo.SetMeta(ctx, "port_start", strconv.Itoa(out.PortStart))
+		_ = s.repo.SetMeta(ctx, "max_proxies", strconv.Itoa(out.MaxProxies))
+	}
+
+	excl := s.buildExcludeSet(ctx)
+	restored := make([]model.Proxy, 0, len(out.Proxies))
+	sort.Slice(out.Proxies, func(i, j int) bool { return out.Proxies[i].Port < out.Proxies[j].Port })
+	for _, p := range out.Proxies {
+		if p.EgressFamily == model.FamilyIPv6 {
+			needNewIP := out.RegenerateIPv6 || p.EgressIP == ""
+			if !needNewIP {
+				if addr, err := netip.ParseAddr(p.EgressIP); err != nil || !info.IPv6Subnet.Contains(addr.Unmap()) {
+					needNewIP = true
+				}
+			}
+			if needNewIP {
+				chosen, err := netmgr.GenerateRandom(info.IPv6Subnet, excl)
+				if err != nil {
+					return nil, err
+				}
+				excl[chosen] = struct{}{}
+				p.EgressIP = chosen.String()
+				p.SharedBase = false
+			}
+			if !p.SharedBase {
+				if ip, err := netip.ParseAddr(p.EgressIP); err == nil {
+					_ = s.reconciler.AcquireIP(ctx, p.Port, ip)
+				}
+			}
+		} else {
+			p.EgressIP = info.IPv4LAN
+		}
+		if p.Enabled {
+			if err := s.engine.UpsertProxy(p); err != nil {
+				s.logger.Warn("restore bind port failed", "port", p.Port, "err", err)
+			}
+		}
+		restored = append(restored, p)
+	}
+	if _, err := s.repo.UpsertProxiesBatch(ctx, restored); err != nil {
+		return nil, err
+	}
+	s.refreshSSRFLocalIPs()
+	_ = s.StartTunnelIfEnrolled(context.Background())
+	out.Proxies = restored
+	return &out, nil
+}

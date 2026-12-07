@@ -1,0 +1,821 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"v6node/internal/model"
+	"v6node/internal/netmgr"
+)
+
+// DefaultSocketPath returns the platform-appropriate CLI control socket path.
+func DefaultSocketPath(dataDir string) string {
+	if env := os.Getenv("V6NODE_SOCKET"); env != "" {
+		return env
+	}
+	if runtime.GOOS == "linux" {
+		return "/run/v6node/agent.sock"
+	}
+	if dataDir == "" {
+		dataDir = filepath.Join(os.TempDir(), "v6node")
+	}
+	return filepath.Join(dataDir, "agent.sock")
+}
+
+// RunCLI executes the `v6node` command line entrypoint.
+func RunCLI(args []string) int {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		printRootHelp()
+		return 0
+	}
+
+	cmd := args[0]
+	subArgs := args[1:]
+
+	var err error
+	switch cmd {
+	case "agent":
+		err = cmdAgent(subArgs)
+	case "status":
+		err = cmdStatus(subArgs)
+	case "quota":
+		err = cmdQuota(subArgs)
+	case "list":
+		err = cmdList(subArgs)
+	case "create":
+		err = cmdCreate(subArgs)
+	case "bulk":
+		err = cmdBulk(subArgs)
+	case "rotate":
+		err = cmdRotate(subArgs)
+	case "edit":
+		err = cmdEdit(subArgs)
+	case "delete":
+		err = cmdDelete(subArgs)
+	case "check":
+		err = cmdCheck(subArgs)
+	case "export":
+		err = cmdExport(subArgs)
+	case "import-3proxy":
+		err = cmdImport3Proxy(subArgs)
+	case "creds":
+		err = cmdCreds(subArgs)
+	case "logs":
+		err = cmdLogs(subArgs)
+	case "sync":
+		err = cmdSync(subArgs)
+	case "enroll":
+		err = cmdEnroll(subArgs)
+	case "restore":
+		err = cmdRestore(subArgs)
+	case "version":
+		fmt.Printf("v6node %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "Unknown command: %s\n\n", cmd)
+		printRootHelp()
+		return 2
+	}
+
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func printRootHelp() {
+	fmt.Print(`v6node — Headless IPv6 Proxy Node Daemon & CLI (v` + Version + `)
+
+Sử dụng:
+  v6node <command> [flags]
+
+Lệnh chính:
+  agent          Chạy daemon v6node (Proxy Engine + Netlink Reconciler + WSS Tunnel)
+  status         Xem trạng thái node, driver IPv6, subnet, quota, kết nối Hub
+  quota          Xem hoặc cập nhật giới hạn port (--port-start, --max-proxies, --force-local)
+  list           Liệt kê toàn bộ proxy đang quản lý trên node
+  create         Tạo 1 proxy mới (--port, --proto, --user, --pass, --reuse-creds, --mode)
+  bulk           Tạo hàng loạt N proxy (--count, --proto, --user, --pass, --random-pass, --mode)
+  rotate         Xoay IPv6 tức thì (<5ms) cho 1 hoặc nhiều port (--ports 60001,60002 | --all | --force)
+  edit           Sửa cấu hình proxy (--port, --proto, --user, --pass, --enable/--disable, --auto-rotate)
+  delete         Xóa proxy theo danh sách port (--ports 60001,60002, --force)
+  check          Kiểm tra egress IPv6 thực tế của port (--port, --echo-url)
+  export         Xuất danh sách proxy (--format user:pass@host:port|host:port:user:pass|url|json)
+  import-3proxy  Di trú từ 3proxy cũ (chạy bằng sudo; có auto-rollback & --adopt-orphans)
+  creds          Xem Credential Vault (user:pass gần nhất theo từng port)
+  logs           Xem lịch sử xoay IPv6 (--port, --limit)
+  sync           Xem trạng thái (db_epoch, rev) đồng bộ về Hub
+  enroll         Ghi danh node vào Central Hub (--hub-url, --token)
+  restore        Khôi phục node sau khi rebuild VPS (--hub-url, --node-id, --restore-token)
+  version        In phiên bản binary
+
+Biến môi trường:
+  V6NODE_SOCKET  Đường dẫn Unix socket control (mặc định: /run/v6node/agent.sock)
+`)
+}
+
+func newLocalClient(socketPath string) *http.Client {
+	if socketPath == "" {
+		socketPath = DefaultSocketPath("")
+	}
+	return &http.Client{
+		Timeout: 60 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				if strings.HasPrefix(socketPath, "tcp://") {
+					return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp4", strings.TrimPrefix(socketPath, "tcp://"))
+				}
+				return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", socketPath)
+			},
+		},
+	}
+}
+
+func callDaemon(socketPath, method, path string, reqBody any, out any) ([]byte, error) {
+	cli := newLocalClient(socketPath)
+	var body io.Reader
+	if reqBody != nil {
+		b, err := json.Marshal(reqBody)
+		if err != nil {
+			return nil, err
+		}
+		body = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, "http://agent.local"+path, body)
+	if err != nil {
+		return nil, err
+	}
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("không thể kết nối daemon (%s): %w", socketPath, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 {
+		var e struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(raw, &e) == nil && e.Error != "" {
+			return nil, fmt.Errorf("%s", e.Error)
+		}
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	if out != nil && len(raw) > 0 {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return raw, err
+		}
+	}
+	return raw, nil
+}
+
+func cmdAgent(args []string) error {
+	fs := flag.NewFlagSet("agent", flag.ExitOnError)
+	var (
+		dataDir         string
+		socketPath      string
+		driverMode      string
+		iface           string
+		ipv6Subnet      string
+		ipv4Public      string
+		listenHost      string
+		portStart       int
+		maxProxies      int
+		hubURL          string
+		enrollToken     string
+		restoreNodeID   string
+		restoreToken    string
+		insecureTLS     bool
+		zeroCopy        bool
+		blockPort25     bool
+		idleTimeoutSec  int
+		graceDrainSec   int
+		maxConnsGlobal  int
+		maxConnsPerPort int
+		allowlistCSV    string
+	)
+	defaultData := "/var/lib/v6node"
+	if runtime.GOOS != "linux" {
+		defaultData = filepath.Join(".", ".v6node-data")
+	}
+	fs.StringVar(&dataDir, "data-dir", defaultData, "Thư mục lưu SQLite và identity.key")
+	fs.StringVar(&socketPath, "socket", "", "Unix socket path (hoặc tcp://127.0.0.1:18038)")
+	fs.StringVar(&driverMode, "driver", model.DriverAuto, "NetDriver: auto | routed | onlink | mock")
+	fs.StringVar(&iface, "iface", "", "Override tên interface mạng (vd: eth0)")
+	fs.StringVar(&ipv6Subnet, "subnet", "", "Override IPv6 subnet CIDR (vd: 2001:db8:1::/64)")
+	fs.StringVar(&ipv4Public, "ipv4-public", "", "Override địa chỉ IPv4 public")
+	fs.StringVar(&listenHost, "listen-host", "0.0.0.0", "Địa chỉ bind listener proxy")
+	fs.IntVar(&portStart, "port-start", 60000, "Port bắt đầu quota")
+	fs.IntVar(&maxProxies, "max-proxies", 1000, "Số lượng proxy tối đa quota")
+	fs.StringVar(&hubURL, "hub-url", "", "URL API của Central Hub (vd: https://api.domain.com)")
+	fs.StringVar(&enrollToken, "enroll-token", "", "Enroll token 1 lần để tự động ghi danh lúc khởi động")
+	fs.StringVar(&restoreNodeID, "restore-from-hub", "", "Node ID cần khôi phục từ Hub")
+	fs.StringVar(&restoreToken, "restore-token", "", "Restore token 1 lần từ Hub")
+	fs.BoolVar(&insecureTLS, "insecure", false, "Bỏ qua verify TLS khi kết nối Hub (chỉ dùng dev/local)")
+	fs.BoolVar(&zeroCopy, "zero-copy", false, "Bật chế độ splice(2) zero-copy cho VPS RAM thấp")
+	fs.BoolVar(&blockPort25, "block-port-25", true, "Chặn outbound SMTP port 25")
+	fs.IntVar(&idleTimeoutSec, "idle-timeout", 300, "Idle timeout giây (300-1800)")
+	fs.IntVar(&graceDrainSec, "grace-drain", 10, "Thời gian drain kết nối cũ khi xoay IP (giây)")
+	fs.IntVar(&maxConnsGlobal, "max-conns", 10000, "Giới hạn tổng kết nối đồng thời")
+	fs.IntVar(&maxConnsPerPort, "max-conns-per-port", 1000, "Giới hạn kết nối mỗi port")
+	fs.StringVar(&allowlistCSV, "client-allowlist", "", "Danh sách IP/CIDR client được phép (cách nhau dấu phẩy)")
+	_ = fs.Parse(args)
+
+	if socketPath == "" {
+		socketPath = DefaultSocketPath(dataDir)
+	}
+	var allowlist []string
+	if allowlistCSV != "" {
+		for _, s := range strings.Split(allowlistCSV, ",") {
+			if t := strings.TrimSpace(s); t != "" {
+				allowlist = append(allowlist, t)
+			}
+		}
+	}
+
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+
+	svc, err := NewService(ctx, Config{
+		DataDir:            dataDir,
+		SocketPath:         socketPath,
+		DriverMode:         driverMode,
+		Iface:              iface,
+		IPv6Subnet:         ipv6Subnet,
+		IPv4Public:         ipv4Public,
+		ListenHost:         listenHost,
+		PortStart:          portStart,
+		MaxProxies:         maxProxies,
+		HubURL:             hubURL,
+		InsecureSkipVerify: insecureTLS,
+		ZeroCopy:           zeroCopy,
+		BlockPort25:        blockPort25,
+		IdleTimeoutSec:     idleTimeoutSec,
+		GraceDrainSec:      graceDrainSec,
+		MaxConnsGlobal:     maxConnsGlobal,
+		MaxConnsPerPort:    maxConnsPerPort,
+		ClientAllowlist:    allowlist,
+		Logger:             logger,
+	})
+	if err != nil {
+		return err
+	}
+	defer svc.Close()
+
+	if err := svc.Start(ctx); err != nil {
+		return err
+	}
+	if _, err := svc.ServeLocalSocket(ctx, socketPath); err != nil {
+		return err
+	}
+
+	// Optional one-shot enroll or restore on startup
+	if restoreNodeID != "" && restoreToken != "" && hubURL != "" {
+		res, err := svc.RestoreFromHub(ctx, hubURL, restoreNodeID, restoreToken)
+		if err != nil {
+			return fmt.Errorf("restore-from-hub failed: %w", err)
+		}
+		logger.Info("restored node from hub", "node_id", res.NodeID, "proxies", len(res.Proxies), "regenerated_ipv6", res.RegenerateIPv6)
+	} else if enrollToken != "" && hubURL != "" && !svc.isEnrolled(ctx) {
+		res, err := svc.Enroll(ctx, hubURL, enrollToken)
+		if err != nil {
+			return fmt.Errorf("enroll failed: %w", err)
+		}
+		logger.Info("enrolled node with hub", "node_id", res.NodeID, "name", res.Name)
+	}
+
+	st := svc.Status(ctx)
+	logger.Info("v6node agent started",
+		"driver", st.Driver,
+		"subnet", st.IPv6Subnet,
+		"base", st.IPv6Base,
+		"quota", fmt.Sprintf("%d..%d (%d)", st.PortStart, st.PortStart+st.MaxProxies-1, st.MaxProxies),
+		"socket", socketPath,
+	)
+
+	<-ctx.Done()
+	logger.Info("v6node agent shutting down...")
+	return nil
+}
+
+func cmdStatus(args []string) error {
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	sock := fs.String("socket", "", "Socket path")
+	asJSON := fs.Bool("json", false, "In định dạng JSON")
+	_ = fs.Parse(args)
+
+	var st model.NodeStatus
+	raw, err := callDaemon(*sock, http.MethodGet, "/agent/v1/status", nil, &st)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		fmt.Println(string(raw))
+		return nil
+	}
+	fmt.Printf("Node ID      : %s (%s)\n", fallback(st.NodeID, "<chưa enroll>"), fallback(st.Name, "standalone"))
+	fmt.Printf("Version      : %s | Uptime: %ds\n", st.Version, st.UptimeSec)
+	fmt.Printf("Hub Tunnel   : %v (enrolled=%v)\n", st.HubConnected, st.Enrolled)
+	fmt.Printf("Driver       : %s (iface=%s)\n", st.Driver, st.Iface)
+	fmt.Printf("IPv4         : LAN=%s | Public=%s\n", st.IPv4LAN, st.IPv4Public)
+	fmt.Printf("IPv6         : Base=%s | Subnet=%s (/%d)\n", st.IPv6Base, st.IPv6Subnet, st.PrefixLen)
+	fmt.Printf("Quota        : %d..%d (max=%d, active=%d/%d)\n", st.PortStart, st.PortStart+st.MaxProxies-1, st.MaxProxies, st.ActiveProxies, st.TotalProxies)
+	fmt.Printf("Sync State   : db_epoch=%s | rev=%d\n", st.DBEpoch, st.Rev)
+	fmt.Printf("Connections  : active=%d (cap global=%d, per-port=%d, port25_blocked=%v)\n", st.ActiveConns, st.MaxConnsGlobal, st.MaxConnsPerPort, st.BlockPort25)
+	return nil
+}
+
+func cmdQuota(args []string) error {
+	fs := flag.NewFlagSet("quota", flag.ExitOnError)
+	sock := fs.String("socket", "", "Socket path")
+	portStart := fs.Int("port-start", 0, "Port bắt đầu mới")
+	maxProxies := fs.Int("max-proxies", 0, "Số lượng proxy tối đa mới")
+	forceLocal := fs.Bool("force-local", false, "Ghi đè quota cục bộ ngay cả khi đã enroll Hub (ghi audit log)")
+	_ = fs.Parse(args)
+
+	if *portStart == 0 && *maxProxies == 0 {
+		var q model.QuotaConfig
+		if _, err := callDaemon(*sock, http.MethodGet, "/agent/v1/quota", nil, &q); err != nil {
+			return err
+		}
+		fmt.Printf("Port Start  : %d\nMax Proxies : %d\nRange       : %d-%d\n", q.PortStart, q.MaxProxies, q.PortStart, q.PortStart+q.MaxProxies-1)
+		return nil
+	}
+	var cur model.QuotaConfig
+	_, _ = callDaemon(*sock, http.MethodGet, "/agent/v1/quota", nil, &cur)
+	ps := *portStart
+	if ps == 0 {
+		ps = cur.PortStart
+	}
+	mp := *maxProxies
+	if mp == 0 {
+		mp = cur.MaxProxies
+	}
+	var res model.QuotaConfig
+	if _, err := callDaemon(*sock, http.MethodPut, "/agent/v1/quota", map[string]any{
+		"port_start":  ps,
+		"max_proxies": mp,
+		"force_local": *forceLocal,
+	}, &res); err != nil {
+		return err
+	}
+	fmt.Printf("✅ Đã cập nhật quota: %d-%d (max=%d)\n", res.PortStart, res.PortStart+res.MaxProxies-1, res.MaxProxies)
+	return nil
+}
+
+func cmdList(args []string) error {
+	fs := flag.NewFlagSet("list", flag.ExitOnError)
+	sock := fs.String("socket", "", "Socket path")
+	asJSON := fs.Bool("json", false, "In JSON")
+	_ = fs.Parse(args)
+
+	var list []model.Proxy
+	raw, err := callDaemon(*sock, http.MethodGet, "/agent/v1/proxies", nil, &list)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		fmt.Println(string(raw))
+		return nil
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "PORT\tPROTO\tUSER\tFAMILY\tEGRESS IP\tGEN\tAUTO-ROT\tENABLED")
+	for _, p := range list {
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%d\t%dm\t%v\n",
+			p.Port, p.Protocol, p.Username, p.EgressFamily, p.EgressIP, p.Generation, p.AutoRotateMin, p.Enabled)
+	}
+	return tw.Flush()
+}
+
+func cmdCreate(args []string) error {
+	fs := flag.NewFlagSet("create", flag.ExitOnError)
+	sock := fs.String("socket", "", "Socket path")
+	port := fs.Int("port", 0, "Port cụ thể (0 = tự cấp)")
+	proto := fs.String("proto", model.ProtoSOCKS5, "Giao thức: socks5|socks4|http|mixed")
+	user := fs.String("user", "", "Username")
+	pass := fs.String("pass", "", "Password")
+	reuse := fs.Bool("reuse-creds", false, "Dùng lại user:pass gần nhất của port từ Credential Vault")
+	family := fs.String("family", model.FamilyIPv6, "ipv6 | ipv4")
+	mode := fs.String("mode", "random", "random | sequential")
+	ipv6Only := fs.Bool("ipv6-only", false, "Tắt IPv4 fallback (-64)")
+	autoRot := fs.Int("auto-rotate", 0, "Tự xoay mỗi N phút (0 = tắt)")
+	note := fs.String("note", "", "Ghi chú")
+	_ = fs.Parse(args)
+
+	fb := !*ipv6Only
+	var res model.MutationResponse
+	if _, err := callDaemon(*sock, http.MethodPost, "/agent/v1/proxies", model.CreateProxyRequest{
+		Port:          *port,
+		Protocol:      *proto,
+		Username:      *user,
+		Password:      *pass,
+		ReuseCreds:    *reuse,
+		EgressFamily:  *family,
+		IPv6Mode:      *mode,
+		IPv4Fallback:  &fb,
+		AutoRotateMin: *autoRot,
+		Note:          *note,
+	}, &res); err != nil {
+		return err
+	}
+	fmt.Printf("✅ Tạo proxy thành công: port=%d proto=%s user=%s pass=%s egress=%s (rev=%d)\n",
+		res.Proxy.Port, res.Proxy.Protocol, res.Proxy.Username, res.Proxy.Password, res.Proxy.EgressIP, res.Rev)
+	return nil
+}
+
+func cmdBulk(args []string) error {
+	fs := flag.NewFlagSet("bulk", flag.ExitOnError)
+	sock := fs.String("socket", "", "Socket path")
+	count := fs.Int("count", 10, "Số lượng proxy cần tạo")
+	startPort := fs.Int("start-port", 0, "Port bắt đầu (mặc định theo quota)")
+	proto := fs.String("proto", model.ProtoSOCKS5, "socks5|socks4|http|mixed")
+	user := fs.String("user", "proxy", "Tiền tố username")
+	pass := fs.String("pass", "", "Password chung (để trống nếu random)")
+	randPass := fs.Bool("random-pass", false, "Tạo password ngẫu nhiên riêng từng port")
+	reuse := fs.Bool("reuse-creds", false, "Dùng lại user:pass cũ nếu port đã từng tồn tại")
+	mode := fs.String("mode", "random", "random | sequential")
+	ipv6Only := fs.Bool("ipv6-only", false, "Tắt IPv4 fallback")
+	autoRot := fs.Int("auto-rotate", 0, "Tự xoay mỗi N phút")
+	includeV4 := fs.Bool("include-ipv4", false, "Port đầu tiên dùng IPv4 egress")
+	_ = fs.Parse(args)
+
+	fb := !*ipv6Only
+	var res model.MutationResponse
+	if _, err := callDaemon(*sock, http.MethodPost, "/agent/v1/proxies/bulk", model.BulkCreateRequest{
+		Count:          *count,
+		StartPort:      *startPort,
+		Protocol:       *proto,
+		UsernamePrefix: *user,
+		SamePassword:   *pass,
+		RandomPassword: *randPass,
+		ReuseCreds:     *reuse,
+		IPv6Mode:       *mode,
+		IPv4Fallback:   &fb,
+		AutoRotateMin:  *autoRot,
+		IncludeIPv4:    *includeV4,
+	}, &res); err != nil {
+		return err
+	}
+	fmt.Printf("✅ Đã tạo %d proxy (rev=%d)\n", len(res.Proxies), res.Rev)
+	return nil
+}
+
+func cmdRotate(args []string) error {
+	fs := flag.NewFlagSet("rotate", flag.ExitOnError)
+	sock := fs.String("socket", "", "Socket path")
+	portsCSV := fs.String("ports", "", "Danh sách port cách nhau dấu phẩy (vd: 60001,60002)")
+	all := fs.Bool("all", false, "Xoay toàn bộ proxy IPv6")
+	force := fs.Bool("force", false, "Cắt ngay kết nối cũ (deadline=0) thay vì grace drain 10s")
+	_ = fs.Parse(args)
+
+	ports := parsePortsCSV(*portsCSV)
+	if !*all && len(ports) == 0 {
+		return fmt.Errorf("cần truyền --ports <p1,p2> hoặc --all")
+	}
+	var res model.RotateResponse
+	if _, err := callDaemon(*sock, http.MethodPost, "/agent/v1/proxies/rotate", model.RotateRequest{
+		Ports:  ports,
+		All:    *all,
+		Force:  *force,
+		Reason: "cli",
+	}, &res); err != nil {
+		return err
+	}
+	for _, r := range res.Results {
+		if r.Error != "" {
+			fmt.Printf("❌ Port %d: %s\n", r.Port, r.Error)
+		} else {
+			fmt.Printf("🔄 Port %d: %s -> %s (gen=%d)\n", r.Port, r.OldIP, r.NewIP, r.Generation)
+		}
+	}
+	return nil
+}
+
+func cmdEdit(args []string) error {
+	fs := flag.NewFlagSet("edit", flag.ExitOnError)
+	sock := fs.String("socket", "", "Socket path")
+	port := fs.Int("port", 0, "Port cần sửa")
+	proto := fs.String("proto", "", "Giao thức mới")
+	user := fs.String("user", "", "Username mới")
+	pass := fs.String("pass", "", "Password mới")
+	autoRot := fs.Int("auto-rotate", -1, "Chu kỳ tự xoay (phút)")
+	enable := fs.Bool("enable", false, "Bật proxy")
+	disable := fs.Bool("disable", false, "Tắt proxy")
+	note := fs.String("note", "", "Ghi chú")
+	_ = fs.Parse(args)
+
+	if *port <= 0 {
+		return fmt.Errorf("cần truyền --port")
+	}
+	req := model.EditProxyRequest{}
+	if *proto != "" {
+		req.Protocol = proto
+	}
+	if *user != "" {
+		req.Username = user
+	}
+	if *pass != "" {
+		req.Password = pass
+	}
+	if *autoRot >= 0 {
+		req.AutoRotateMin = autoRot
+	}
+	if *enable {
+		v := true
+		req.Enabled = &v
+	} else if *disable {
+		v := false
+		req.Enabled = &v
+	}
+	if *note != "" {
+		req.Note = note
+	}
+	var res model.MutationResponse
+	if _, err := callDaemon(*sock, http.MethodPatch, fmt.Sprintf("/agent/v1/proxies/%d", *port), req, &res); err != nil {
+		return err
+	}
+	fmt.Printf("✅ Đã cập nhật port %d (rev=%d)\n", res.Proxy.Port, res.Rev)
+	return nil
+}
+
+func cmdDelete(args []string) error {
+	fs := flag.NewFlagSet("delete", flag.ExitOnError)
+	sock := fs.String("socket", "", "Socket path")
+	portsCSV := fs.String("ports", "", "Danh sách port cần xóa (vd: 60001,60002)")
+	force := fs.Bool("force", false, "Ngắt kết nối ngay lập tức")
+	_ = fs.Parse(args)
+
+	ports := parsePortsCSV(*portsCSV)
+	if len(ports) == 0 {
+		return fmt.Errorf("cần truyền --ports")
+	}
+	var res model.MutationResponse
+	if _, err := callDaemon(*sock, http.MethodPost, "/agent/v1/proxies/delete", map[string]any{
+		"ports": ports,
+		"force": *force,
+	}, &res); err != nil {
+		return err
+	}
+	fmt.Printf("✅ Đã xóa %d proxy: %v (rev=%d)\n", len(res.Deleted), res.Deleted, res.Rev)
+	return nil
+}
+
+func cmdCheck(args []string) error {
+	fs := flag.NewFlagSet("check", flag.ExitOnError)
+	sock := fs.String("socket", "", "Socket path")
+	port := fs.Int("port", 0, "Port cần kiểm tra")
+	echoURL := fs.String("echo-url", "", "Echo URL tùy chọn")
+	_ = fs.Parse(args)
+
+	if *port <= 0 {
+		return fmt.Errorf("cần truyền --port")
+	}
+	var res model.ProxyCheckResult
+	if _, err := callDaemon(*sock, http.MethodPost, fmt.Sprintf("/agent/v1/proxies/%d/check", *port), map[string]string{
+		"echo_url": *echoURL,
+	}, &res); err != nil {
+		return err
+	}
+	fmt.Printf("Port %d | Expected=%s | Observed=%s | OK=%v | Latency=%dms | Err=%s\n",
+		res.Port, res.ExpectedEgressIP, res.ObservedEgressIP, res.EgressOK, res.EgressLatencyMs, res.EgressError)
+	return nil
+}
+
+func cmdExport(args []string) error {
+	fs := flag.NewFlagSet("export", flag.ExitOnError)
+	sock := fs.String("socket", "", "Socket path")
+	format := fs.String("format", "user:pass@host:port", "user:pass@host:port | host:port:user:pass | url | json")
+	host := fs.String("host", "", "Override host/domain khi export")
+	_ = fs.Parse(args)
+
+	raw, err := callDaemon(*sock, http.MethodGet, fmt.Sprintf("/agent/v1/export?format=%s&host=%s", *format, *host), nil, nil)
+	if err != nil {
+		return err
+	}
+	fmt.Print(string(raw))
+	return nil
+}
+
+// cmdImport3Proxy runs with root privileges via SSH CLI (F1/M2):
+// parses /usr/local/3proxy/conf/3proxy.cfg, stops 3proxy, pushes to v6node daemon,
+// rolls back 3proxy automatically if daemon fails to bind, and cleans legacy installer script on success.
+func cmdImport3Proxy(args []string) error {
+	fs := flag.NewFlagSet("import-3proxy", flag.ExitOnError)
+	sock := fs.String("socket", "", "Socket path")
+	cfgPath := fs.String("config", "/usr/local/3proxy/conf/3proxy.cfg", "Đường dẫn 3proxy.cfg")
+	adoptOrphans := fs.Bool("adopt-orphans", false, "Nhận quản lý và dọn IPv6 mồ côi không có trong 3proxy.cfg")
+	expandQuota := fs.Bool("expand-quota", true, "Tự nới quota nếu số port 3proxy vượt quota hiện tại")
+	forceLocal := fs.Bool("force-local", false, "Cho phép nới quota cục bộ khi đã enroll Hub (ghi audit log)")
+	skipSystemd := fs.Bool("skip-systemd", false, "Không gọi systemctl stop/disable 3proxy (dùng cho test)")
+	_ = fs.Parse(args)
+
+	if runtime.GOOS == "linux" && !*skipSystemd && os.Geteuid() != 0 {
+		return fmt.Errorf("import-3proxy cần chạy với quyền root (sudo v6node import-3proxy)")
+	}
+
+	// Fetch current node ipv6_base from daemon to detect base+0 shared_base
+	var st model.NodeStatus
+	if _, err := callDaemon(*sock, http.MethodGet, "/agent/v1/status", nil, &st); err != nil {
+		return err
+	}
+	baseIP, _ := netip.ParseAddr(st.IPv6Base)
+
+	f, err := os.Open(*cfgPath)
+	if err != nil {
+		return fmt.Errorf("không mở được %s: %w", *cfgPath, err)
+	}
+	entries, err := netmgr.Parse3ProxyConfig(f, baseIP)
+	_ = f.Close()
+	if err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		return fmt.Errorf("không tìm thấy proxy nào trong %s", *cfgPath)
+	}
+	fmt.Printf("🔍 Đã parse %d proxy từ %s\n", len(entries), *cfgPath)
+
+	stopped3Proxy := false
+	if runtime.GOOS == "linux" && !*skipSystemd {
+		fmt.Println("🛑 Đang dừng và vô hiệu hóa 3proxy.service & 3proxy-autorun.service...")
+		_ = exec.Command("systemctl", "stop", "3proxy.service").Run()
+		_ = exec.Command("systemctl", "disable", "3proxy.service").Run()
+		_ = exec.Command("systemctl", "stop", "3proxy-autorun.service").Run()
+		_ = exec.Command("systemctl", "disable", "3proxy-autorun.service").Run()
+		stopped3Proxy = true
+	}
+
+	var res model.Import3ProxyResponse
+	_, err = callDaemon(*sock, http.MethodPost, "/agent/v1/import-3proxy", model.Import3ProxyRequest{
+		Entries:      entries,
+		AdoptOrphans: *adoptOrphans,
+		ExpandQuota:  *expandQuota,
+		ForceLocal:   *forceLocal,
+	}, &res)
+	if err != nil {
+		if stopped3Proxy {
+			fmt.Fprintln(os.Stderr, "⚠️  Import thất bại! Đang tự động rollback bật lại 3proxy.service...")
+			_ = exec.Command("systemctl", "enable", "--now", "3proxy.service").Run()
+		}
+		return err
+	}
+
+	if runtime.GOOS == "linux" && !*skipSystemd {
+		_ = os.Remove("/usr/local/bin/install-socks5-general-ipv6.sh")
+	}
+
+	fmt.Printf("✅ Import thành công %d proxy sang v6node (rev=%d)!\n", res.Imported, res.Rev)
+	if len(res.OrphanIPs) > 0 {
+		fmt.Printf("⚠️  Phát hiện %d IPv6 mồ côi trên interface (không có trong 3proxy.cfg)\n", len(res.OrphanIPs))
+		if len(res.AdoptedIPs) > 0 {
+			fmt.Printf("🧹 Đã nhận quản lý và dọn sạch %d IPv6 mồ côi.\n", len(res.AdoptedIPs))
+		} else {
+			fmt.Println("   Chạy lại với --adopt-orphans nếu muốn v6node dọn sạch các IPv6 mồ côi này.")
+		}
+	}
+	return nil
+}
+
+func cmdCreds(args []string) error {
+	fs := flag.NewFlagSet("creds", flag.ExitOnError)
+	sock := fs.String("socket", "", "Socket path")
+	_ = fs.Parse(args)
+
+	var list []model.CredentialHistory
+	if _, err := callDaemon(*sock, http.MethodGet, "/agent/v1/creds", nil, &list); err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "PORT\tUSERNAME\tPASSWORD\tUPDATED")
+	for _, c := range list {
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\n", c.Port, c.Username, c.Password, c.UpdatedAt.Format(time.RFC3339))
+	}
+	return tw.Flush()
+}
+
+func cmdLogs(args []string) error {
+	fs := flag.NewFlagSet("logs", flag.ExitOnError)
+	sock := fs.String("socket", "", "Socket path")
+	port := fs.Int("port", 0, "Lọc theo port")
+	limit := fs.Int("limit", 50, "Số dòng tối đa")
+	_ = fs.Parse(args)
+
+	var list []model.RotationLog
+	if _, err := callDaemon(*sock, http.MethodGet, fmt.Sprintf("/agent/v1/logs?port=%d&limit=%d", *port, *limit), nil, &list); err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "TIME\tPORT\tOLD IP\tNEW IP\tREASON")
+	for _, l := range list {
+		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\n", l.CreatedAt.Format(time.RFC3339), l.Port, l.OldIP, l.NewIP, l.Reason)
+	}
+	return tw.Flush()
+}
+
+func cmdSync(args []string) error {
+	fs := flag.NewFlagSet("sync", flag.ExitOnError)
+	sock := fs.String("socket", "", "Socket path")
+	_ = fs.Parse(args)
+
+	var st model.NodeStatus
+	if _, err := callDaemon(*sock, http.MethodGet, "/agent/v1/status", nil, &st); err != nil {
+		return err
+	}
+	fmt.Printf("Node ID      : %s\nHub Connected: %v\nDB Epoch     : %s\nCurrent Rev  : %d\n", st.NodeID, st.HubConnected, st.DBEpoch, st.Rev)
+	return nil
+}
+
+func cmdEnroll(args []string) error {
+	fs := flag.NewFlagSet("enroll", flag.ExitOnError)
+	sock := fs.String("socket", "", "Socket path")
+	hubURL := fs.String("hub-url", "", "Hub API URL")
+	token := fs.String("token", "", "Enroll token 1 lần")
+	_ = fs.Parse(args)
+
+	var res model.EnrollResponse
+	if _, err := callDaemon(*sock, http.MethodPost, "/agent/v1/enroll", map[string]string{
+		"hub_url": *hubURL,
+		"token":   *token,
+	}, &res); err != nil {
+		return err
+	}
+	fmt.Printf("✅ Enroll thành công! Node ID=%s Name=%s Quota=%d..%d\n", res.NodeID, res.Name, res.PortStart, res.PortStart+res.MaxProxies-1)
+	return nil
+}
+
+func cmdRestore(args []string) error {
+	fs := flag.NewFlagSet("restore", flag.ExitOnError)
+	sock := fs.String("socket", "", "Socket path")
+	hubURL := fs.String("hub-url", "", "Hub API URL")
+	nodeID := fs.String("node-id", "", "Node ID cũ cần khôi phục")
+	token := fs.String("restore-token", "", "Restore token 1 lần")
+	_ = fs.Parse(args)
+
+	var res model.RestoreNodeResponse
+	if _, err := callDaemon(*sock, http.MethodPost, "/agent/v1/restore", map[string]string{
+		"hub_url":       *hubURL,
+		"node_id":       *nodeID,
+		"restore_token": *token,
+	}, &res); err != nil {
+		return err
+	}
+	fmt.Printf("✅ Khôi phục thành công Node %s (%s): %d proxies (regenerate_ipv6=%v)\n",
+		res.NodeID, res.Name, len(res.Proxies), res.RegenerateIPv6)
+	return nil
+}
+
+func parsePortsCSV(csv string) []int {
+	var out []int
+	for _, tok := range strings.Split(csv, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			continue
+		}
+		if strings.Contains(tok, "-") {
+			parts := strings.SplitN(tok, "-", 2)
+			s, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+			e, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+			if err1 == nil && err2 == nil && s <= e {
+				for p := s; p <= e; p++ {
+					out = append(out, p)
+				}
+			}
+			continue
+		}
+		if p, err := strconv.Atoi(tok); err == nil && p > 0 {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func fallback(v, def string) string {
+	if v == "" {
+		return def
+	}
+	return v
+}

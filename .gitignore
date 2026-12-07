@@ -1,0 +1,24 @@
+# Binaries & build output
+/bin/
+*.exe
+*.out
+*.test
+
+# Local databases & keys
+*.db
+*.db-shm
+*.db-wal
+*.key
+.v6node-data/
+.v6node-hub-data/
+
+# Node / Web UI
+web/node_modules/
+internal/webui/dist/*
+!internal/webui/dist/.gitkeep
+
+# IDE / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

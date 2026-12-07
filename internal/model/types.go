@@ -1,0 +1,506 @@
+package model
+
+import (
+	"encoding/json"
+	"time"
+)
+
+// Protocol versions for Hub <-> Agent yamux tunnel negotiation.
+const (
+	TunnelProtocolMin = 1
+	TunnelProtocolMax = 1
+)
+
+// Supported proxy protocols.
+const (
+	ProtoSOCKS5 = "socks5"
+	ProtoSOCKS4 = "socks4"
+	ProtoHTTP   = "http"
+	ProtoMixed  = "mixed"
+)
+
+// Egress IP families.
+const (
+	FamilyIPv6 = "ipv6"
+	FamilyIPv4 = "ipv4"
+)
+
+// NetDriver modes.
+const (
+	DriverAuto   = "auto"
+	DriverRouted = "routed"
+	DriverOnlink = "onlink"
+	DriverMock   = "mock"
+)
+
+// ManagedAddr states (write-ahead intent table).
+const (
+	AddrStatePending  = "pending"
+	AddrStateActive   = "active"
+	AddrStateDraining = "draining"
+)
+
+// Outbox event types.
+const (
+	EventProxyUpsert = "proxy.upsert"
+	EventProxyDelete = "proxy.delete"
+	EventNodeMeta    = "node.meta"
+)
+
+// API Key scopes.
+const (
+	ScopeAdmin       = "admin"
+	ScopeOperator    = "operator"
+	ScopeReadonly    = "readonly"
+	ScopeSecretsRead = "secrets:read"
+)
+
+// Proxy represents a single proxy listener & egress configuration.
+type Proxy struct {
+	Port          int        `json:"port"`
+	Protocol      string     `json:"protocol"`
+	Username      string     `json:"username"`
+	Password      string     `json:"password,omitempty"`
+	EgressIP      string     `json:"egress_ip"`
+	EgressFamily  string     `json:"egress_family"`
+	IPv4Fallback  bool       `json:"ipv4_fallback"`
+	SharedBase    bool       `json:"shared_base"`
+	Enabled       bool       `json:"enabled"`
+	AutoRotateMin int        `json:"auto_rotate_min"`
+	Generation    int64      `json:"generation"`
+	Note          string     `json:"note,omitempty"`
+	LastRotatedAt *time.Time `json:"last_rotated_at,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+}
+
+// ManagedAddr tracks write-ahead intent for Linux netlink IPv6 addresses.
+type ManagedAddr struct {
+	IP        string     `json:"ip"`
+	Port      int        `json:"port"`
+	State     string     `json:"state"`
+	DeleteAt  *time.Time `json:"delete_at,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
+	UpdatedAt time.Time  `json:"updated_at"`
+}
+
+// CredentialHistory stores the last used credentials per port (Credential Vault).
+type CredentialHistory struct {
+	Port      int       `json:"port"`
+	Username  string    `json:"username"`
+	Password  string    `json:"password"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// RotationLog records an egress IP rotation event.
+type RotationLog struct {
+	ID        int64     `json:"id"`
+	Port      int       `json:"port"`
+	OldIP     string    `json:"old_ip"`
+	NewIP     string    `json:"new_ip"`
+	Reason    string    `json:"reason"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// OutboxEvent is persisted atomically in the Node DB for Hub mirror replication.
+type OutboxEvent struct {
+	Rev       int64           `json:"rev"`
+	DBEpoch   string          `json:"db_epoch"`
+	EventType string          `json:"event_type"`
+	Payload   json.RawMessage `json:"payload"`
+	CreatedAt time.Time       `json:"created_at"`
+}
+
+// ProxyStats holds runtime traffic counters (kept in-memory on Hub).
+type ProxyStats struct {
+	Port        int       `json:"port"`
+	ActiveConns int64     `json:"active_conns"`
+	TotalConns  int64     `json:"total_conns"`
+	BytesIn     int64     `json:"bytes_in"`
+	BytesOut    int64     `json:"bytes_out"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+// NodeStatus summarizes a Node's state for CLI and Hub sync.
+type NodeStatus struct {
+	NodeID          string   `json:"node_id"`
+	Name            string   `json:"name"`
+	Driver          string   `json:"driver"`
+	Iface           string   `json:"iface"`
+	IPv4LAN         string   `json:"ipv4_lan"`
+	IPv4Public      string   `json:"ipv4_public"`
+	IPv6Base        string   `json:"ipv6_base"`
+	IPv6Subnet      string   `json:"ipv6_subnet"`
+	PrefixLen       int      `json:"prefix_len"`
+	PortStart       int      `json:"port_start"`
+	MaxProxies      int      `json:"max_proxies"`
+	ActiveProxies   int      `json:"active_proxies"`
+	TotalProxies    int      `json:"total_proxies"`
+	DBEpoch         string   `json:"db_epoch"`
+	Rev             int64    `json:"rev"`
+	MachineID       string   `json:"machine_id"`
+	BootID          string   `json:"boot_id"`
+	Version         string   `json:"version"`
+	UptimeSec       int64    `json:"uptime_sec"`
+	HubConnected    bool     `json:"hub_connected"`
+	Enrolled        bool     `json:"enrolled"`
+	BlockPort25     bool     `json:"block_port_25"`
+	ClientAllowlist []string `json:"client_allowlist,omitempty"`
+	IdleTimeoutSec  int      `json:"idle_timeout_sec"`
+	MaxConnsGlobal  int      `json:"max_conns_global"`
+	MaxConnsPerPort int      `json:"max_conns_per_port"`
+	ZeroCopy        bool     `json:"zero_copy"`
+	ActiveConns     int64    `json:"active_conns"`
+}
+
+// QuotaConfig defines the allowed port range and cap on a Node.
+type QuotaConfig struct {
+	PortStart  int `json:"port_start"`
+	MaxProxies int `json:"max_proxies"`
+}
+
+// CreateProxyRequest creates a single proxy on a Node.
+type CreateProxyRequest struct {
+	Port          int    `json:"port,omitempty"` // 0 = auto allocate next free in quota
+	Protocol      string `json:"protocol,omitempty"`
+	Username      string `json:"username,omitempty"`
+	Password      string `json:"password,omitempty"`
+	ReuseCreds    bool   `json:"reuse_creds,omitempty"`
+	EgressFamily  string `json:"egress_family,omitempty"` // ipv6 (default) | ipv4
+	EgressIP      string `json:"egress_ip,omitempty"`     // optional override
+	IPv6Mode      string `json:"ipv6_mode,omitempty"`     // random (default) | sequential
+	IPv4Fallback  *bool  `json:"ipv4_fallback,omitempty"`
+	SharedBase    bool   `json:"shared_base,omitempty"`
+	AutoRotateMin int    `json:"auto_rotate_min,omitempty"`
+	Note          string `json:"note,omitempty"`
+}
+
+// BulkCreateRequest creates N proxies atomically on a Node.
+type BulkCreateRequest struct {
+	Count          int    `json:"count"`
+	StartPort      int    `json:"start_port,omitempty"`
+	Protocol       string `json:"protocol,omitempty"`
+	UsernamePrefix string `json:"username_prefix,omitempty"`
+	SamePassword   string `json:"same_password,omitempty"`
+	RandomPassword bool   `json:"random_password,omitempty"`
+	ReuseCreds     bool   `json:"reuse_creds,omitempty"`
+	IPv6Mode       string `json:"ipv6_mode,omitempty"` // random | sequential
+	IPv4Fallback   *bool  `json:"ipv4_fallback,omitempty"`
+	AutoRotateMin  int    `json:"auto_rotate_min,omitempty"`
+	IncludeIPv4    bool   `json:"include_ipv4,omitempty"` // if true, first port is IPv4 egress
+}
+
+// EditProxyRequest updates mutable proxy settings.
+type EditProxyRequest struct {
+	Protocol      *string `json:"protocol,omitempty"`
+	Username      *string `json:"username,omitempty"`
+	Password      *string `json:"password,omitempty"`
+	IPv4Fallback  *bool   `json:"ipv4_fallback,omitempty"`
+	Enabled       *bool   `json:"enabled,omitempty"`
+	AutoRotateMin *int    `json:"auto_rotate_min,omitempty"`
+	Note          *string `json:"note,omitempty"`
+}
+
+// RotateRequest rotates egress IPv6 for specified ports (or all if All=true).
+type RotateRequest struct {
+	Ports  []int  `json:"ports,omitempty"`
+	All    bool   `json:"all,omitempty"`
+	Force  bool   `json:"force,omitempty"` // deadline=0 immediate drop
+	Reason string `json:"reason,omitempty"`
+}
+
+// RotateResult describes the result of rotating one port.
+type RotateResult struct {
+	Port       int    `json:"port"`
+	OldIP      string `json:"old_ip"`
+	NewIP      string `json:"new_ip"`
+	Generation int64  `json:"generation"`
+	Error      string `json:"error,omitempty"`
+}
+
+// RotateResponse is returned by Node rotate endpoints.
+type RotateResponse struct {
+	Rev     int64          `json:"rev"`
+	DBEpoch string         `json:"db_epoch"`
+	Results []RotateResult `json:"results"`
+}
+
+// MutationResponse is returned by write endpoints for read-your-writes sync.
+type MutationResponse struct {
+	Rev     int64    `json:"rev"`
+	DBEpoch string   `json:"db_epoch"`
+	Proxy   *Proxy   `json:"proxy,omitempty"`
+	Proxies []*Proxy `json:"proxies,omitempty"`
+	Deleted []int    `json:"deleted,omitempty"`
+}
+
+// Import3ProxyEntry is a parsed 3proxy proxy block sent from root CLI to daemon.
+type Import3ProxyEntry struct {
+	Port         int    `json:"port"`
+	Protocol     string `json:"protocol"`
+	Username     string `json:"username"`
+	Password     string `json:"password"`
+	EgressIP     string `json:"egress_ip"`
+	EgressFamily string `json:"egress_family"`
+	IPv4Fallback bool   `json:"ipv4_fallback"`
+	SharedBase   bool   `json:"shared_base"`
+}
+
+// Import3ProxyRequest sends parsed legacy 3proxy proxies to the daemon.
+type Import3ProxyRequest struct {
+	Entries      []Import3ProxyEntry `json:"entries"`
+	AdoptOrphans bool                `json:"adopt_orphans,omitempty"`
+	ForceLocal   bool                `json:"force_local,omitempty"`
+	ExpandQuota  bool                `json:"expand_quota,omitempty"`
+}
+
+// Import3ProxyResponse reports import results and any detected orphan IPs.
+type Import3ProxyResponse struct {
+	Imported   int      `json:"imported"`
+	Skipped    int      `json:"skipped"`
+	OrphanIPs  []string `json:"orphan_ips,omitempty"`
+	AdoptedIPs []string `json:"adopted_ips,omitempty"`
+	Rev        int64    `json:"rev"`
+	DBEpoch    string   `json:"db_epoch"`
+}
+
+// ProxyCheckResult reports egress & reachability diagnostics for a port.
+type ProxyCheckResult struct {
+	Port             int    `json:"port"`
+	ExpectedEgressIP string `json:"expected_egress_ip"`
+	ObservedEgressIP string `json:"observed_egress_ip,omitempty"`
+	EgressOK         bool   `json:"egress_ok"`
+	EgressLatencyMs  int64  `json:"egress_latency_ms"`
+	EgressError      string `json:"egress_error,omitempty"`
+	ReachableFromHub *bool  `json:"reachable_from_hub,omitempty"`
+	ReachError       string `json:"reach_error,omitempty"`
+	ReachLatencyMs   int64  `json:"reach_latency_ms,omitempty"`
+}
+
+// SnapshotPage is streamed from Node to Hub during full mirror resync.
+type SnapshotPage struct {
+	DBEpoch    string     `json:"db_epoch"`
+	Rev        int64      `json:"rev"`
+	Page       int        `json:"page"`
+	TotalPages int        `json:"total_pages"`
+	Node       NodeStatus `json:"node,omitempty"`
+	Proxies    []Proxy    `json:"proxies"`
+}
+
+// SyncOutboxResponse returns outbox events after since_rev.
+type SyncOutboxResponse struct {
+	DBEpoch         string        `json:"db_epoch"`
+	CurrentRev      int64         `json:"current_rev"`
+	NeedSnapshot    bool          `json:"need_snapshot"`
+	Events          []OutboxEvent `json:"events"`
+	Node            *NodeStatus   `json:"node,omitempty"`
+}
+
+// StatsPushMessage pushes changed proxy counters from Node to Hub.
+type StatsPushMessage struct {
+	NodeID      string       `json:"node_id"`
+	ActiveConns int64        `json:"active_conns"`
+	IPv4Public  string       `json:"ipv4_public"`
+	Stats       []ProxyStats `json:"stats"`
+}
+
+// TunnelChallenge is sent by Hub to Agent during WSS handshake.
+type TunnelChallenge struct {
+	Nonce       string `json:"nonce"`
+	ProtocolMin int    `json:"protocol_min"`
+	ProtocolMax int    `json:"protocol_max"`
+}
+
+// TunnelAuthRequest is signed by the Agent using its Ed25519 private key.
+type TunnelAuthRequest struct {
+	NodeID       string `json:"node_id"`
+	PublicKeyB64 string `json:"public_key_b64"`
+	SignatureB64 string `json:"signature_b64"`
+	MachineID    string `json:"machine_id"`
+	BootID       string `json:"boot_id"`
+	IPv4Public   string `json:"ipv4_public"`
+	ProtocolMin  int    `json:"protocol_min"`
+	ProtocolMax  int    `json:"protocol_max"`
+	SessionEpoch int64  `json:"session_epoch"`
+	DBEpoch      string `json:"db_epoch"`
+	Rev          int64  `json:"rev"`
+	Driver       string `json:"driver"`
+	IPv6Subnet   string `json:"ipv6_subnet"`
+	IPv6Base     string `json:"ipv6_base"`
+	PortStart    int    `json:"port_start"`
+	MaxProxies   int    `json:"max_proxies"`
+	Version      string `json:"version"`
+}
+
+// TunnelAuthResponse is returned by Hub after verifying signature and anti-clone checks.
+type TunnelAuthResponse struct {
+	OK              bool   `json:"ok"`
+	Error           string `json:"error,omitempty"`
+	StatusCode      int    `json:"status_code,omitempty"`
+	ProtocolVersion int    `json:"protocol_version"`
+	SessionEpoch    int64  `json:"session_epoch"`
+	ObservedIP      string `json:"observed_ip,omitempty"`
+	HubAppliedEpoch string `json:"hub_applied_epoch,omitempty"`
+	HubAppliedRev   int64  `json:"hub_applied_rev"`
+}
+
+// EnrollRequest is sent by a new Node to exchange a single-use enroll token for a NodeID.
+type EnrollRequest struct {
+	Token        string `json:"token"`
+	PublicKeyB64 string `json:"public_key_b64"`
+	MachineID    string `json:"machine_id"`
+	BootID       string `json:"boot_id"`
+	IPv4Public   string `json:"ipv4_public"`
+	IPv4LAN      string `json:"ipv4_lan"`
+	Driver       string `json:"driver"`
+	Iface        string `json:"iface"`
+	IPv6Base     string `json:"ipv6_base"`
+	IPv6Subnet   string `json:"ipv6_subnet"`
+	PrefixLen    int    `json:"prefix_len"`
+	PortStart    int    `json:"port_start"`
+	MaxProxies   int    `json:"max_proxies"`
+	Version      string `json:"version"`
+}
+
+// EnrollResponse confirms node enrollment.
+type EnrollResponse struct {
+	NodeID     string `json:"node_id"`
+	Name       string `json:"name"`
+	PortStart  int    `json:"port_start"`
+	MaxProxies int    `json:"max_proxies"`
+}
+
+// RestoreNodeRequest is sent by a rebuilt VPS to rebind a node_id with a new Ed25519 key.
+type RestoreNodeRequest struct {
+	NodeID       string `json:"node_id"`
+	RestoreToken string `json:"restore_token"`
+	PublicKeyB64 string `json:"public_key_b64"`
+	MachineID    string `json:"machine_id"`
+	BootID       string `json:"boot_id"`
+	IPv4Public   string `json:"ipv4_public"`
+	IPv6Subnet   string `json:"ipv6_subnet"`
+	IPv6Base     string `json:"ipv6_base"`
+	PrefixLen    int    `json:"prefix_len"`
+}
+
+// RestoreNodeResponse returns the node's quota and mirrored proxies so the rebuilt VPS can recreate them.
+type RestoreNodeResponse struct {
+	NodeID            string  `json:"node_id"`
+	Name              string  `json:"name"`
+	PortStart         int     `json:"port_start"`
+	MaxProxies        int     `json:"max_proxies"`
+	PreviousSubnet    string  `json:"previous_subnet"`
+	RegenerateIPv6    bool    `json:"regenerate_ipv6"`
+	Proxies           []Proxy `json:"proxies"`
+}
+
+// HubNode represents a managed VPS Node stored in the Central Hub DB.
+type HubNode struct {
+	ID              string     `json:"id"`
+	Name            string     `json:"name"`
+	Tags            []string   `json:"tags"`
+	PublicKeyB64    string     `json:"public_key_b64,omitempty"`
+	MachineID       string     `json:"machine_id"`
+	BootID          string     `json:"boot_id"`
+	Driver          string     `json:"driver"`
+	Iface           string     `json:"iface"`
+	IPv4LAN         string     `json:"ipv4_lan"`
+	IPv4Public      string     `json:"ipv4_public"`
+	PendingIPv4     string     `json:"pending_ipv4,omitempty"`
+	PendingIPv4Hits int        `json:"pending_ipv4_hits,omitempty"`
+	IPv6Base        string     `json:"ipv6_base"`
+	IPv6Subnet      string     `json:"ipv6_subnet"`
+	PrefixLen       int        `json:"prefix_len"`
+	PortStart       int        `json:"port_start"`
+	MaxProxies      int        `json:"max_proxies"`
+	ProxyCount      int        `json:"proxy_count"`
+	DomainID        string     `json:"domain_id,omitempty"`
+	Subdomain       string     `json:"subdomain,omitempty"`
+	FQDN            string     `json:"fqdn,omitempty"`
+	CFRecordID      string     `json:"cf_record_id,omitempty"`
+	DBEpoch         string     `json:"db_epoch"`
+	LastAppliedRev  int64      `json:"last_applied_rev"`
+	SessionEpoch    int64      `json:"session_epoch"`
+	Online          bool       `json:"online"`
+	Revoked         bool       `json:"revoked"`
+	Version         string     `json:"version"`
+	ActiveConns     int64      `json:"active_conns"`
+	LastSeenAt      *time.Time `json:"last_seen_at,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+}
+
+// HubMirrorProxy represents a proxy row mirrored in the Hub DB (joined with node info).
+type HubMirrorProxy struct {
+	NodeID        string     `json:"node_id"`
+	NodeName      string     `json:"node_name,omitempty"`
+	NodeOnline    bool       `json:"node_online"`
+	NodeIPv4      string     `json:"node_ipv4,omitempty"`
+	NodeFQDN      string     `json:"node_fqdn,omitempty"`
+	Port          int        `json:"port"`
+	Protocol      string     `json:"protocol"`
+	Username      string     `json:"username"`
+	Password      string     `json:"password,omitempty"`
+	EgressIP      string     `json:"egress_ip"`
+	EgressFamily  string     `json:"egress_family"`
+	IPv4Fallback  bool       `json:"ipv4_fallback"`
+	SharedBase    bool       `json:"shared_base"`
+	Enabled       bool       `json:"enabled"`
+	AutoRotateMin int        `json:"auto_rotate_min"`
+	Generation    int64      `json:"generation"`
+	Note          string     `json:"note,omitempty"`
+	ActiveConns   int64      `json:"active_conns"`
+	BytesIn       int64      `json:"bytes_in"`
+	BytesOut      int64      `json:"bytes_out"`
+	HasRotateLink bool       `json:"has_rotate_link"`
+	LastRotatedAt *time.Time `json:"last_rotated_at,omitempty"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+}
+
+// HubDomain represents a Cloudflare DNS zone managed by the Hub.
+type HubDomain struct {
+	ID         string    `json:"id"`
+	ZoneName   string    `json:"zone_name"`
+	ZoneID     string    `json:"zone_id"`
+	HasToken   bool      `json:"has_token"`
+	AutoDDNS   bool      `json:"auto_ddns"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+// HubAPIKey represents a scoped API key on the Hub.
+type HubAPIKey struct {
+	ID         string     `json:"id"`
+	Name       string     `json:"name"`
+	Prefix     string     `json:"prefix"`
+	Scopes     []string   `json:"scopes"`
+	NodeIDs    []string   `json:"node_ids,omitempty"`
+	Tags       []string   `json:"tags,omitempty"`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+}
+
+// FleetAllocateRequest requests allocating N proxies across eligible online nodes.
+type FleetAllocateRequest struct {
+	Count          int      `json:"count"`
+	NodeIDs        []string `json:"node_ids,omitempty"`
+	Tags           []string `json:"tags,omitempty"`
+	Protocol       string   `json:"protocol,omitempty"`
+	UsernamePrefix string   `json:"username_prefix,omitempty"`
+	SamePassword   string   `json:"same_password,omitempty"`
+	RandomPassword bool     `json:"random_password,omitempty"`
+	IPv6Mode       string   `json:"ipv6_mode,omitempty"`
+	IPv4Fallback   *bool    `json:"ipv4_fallback,omitempty"`
+	AutoRotateMin  int      `json:"auto_rotate_min,omitempty"`
+	HostMode       string   `json:"host_mode,omitempty"` // ipv4 | fqdn
+}
+
+// HubAlert records security/operational events (clone attempts, DDNS changes, etc.).
+type HubAlert struct {
+	ID        int64     `json:"id"`
+	Severity  string    `json:"severity"` // info | warning | critical
+	Category  string    `json:"category"` // clone | ddns | sync | restore
+	NodeID    string    `json:"node_id,omitempty"`
+	Message   string    `json:"message"`
+	CreatedAt time.Time `json:"created_at"`
+}

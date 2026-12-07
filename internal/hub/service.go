@@ -1,0 +1,1016 @@
+package hub
+
+import (
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+
+	"v6node/internal/auth"
+	"v6node/internal/cloudflare"
+	"v6node/internal/db"
+	"v6node/internal/model"
+	"v6node/internal/netmgr"
+	"v6node/internal/tunnel"
+)
+
+const HubVersion = "1.0.0"
+
+// Config configures the Central Hub server.
+type Config struct {
+	ListenAddr       string // Default "127.0.0.1:8038"
+	DataDir          string // Default "/var/lib/v6node-hub"
+	MasterKeyPath    string // Default "/etc/v6node-hub/master.key"
+	AdminUser        string // Default "admin"
+	AdminPass        string // Initial password if no user exists yet
+	PublicAPIURL     string // Optional default API URL shown in enroll snippets
+	PublicUIURL      string
+	SecureCookies    bool
+	QuickRotateCD    time.Duration // Default 15s
+	DNSClient        cloudflare.DNSClient
+	Logger           *slog.Logger
+}
+
+type nodeStatsBucket struct {
+	activeConns int64
+	byPort      map[int]model.ProxyStats
+}
+
+// Service implements all Central Hub business logic, sync orchestration, Verified Auto-DDNS, and Fleet ops.
+type Service struct {
+	cfg     Config
+	logger  *slog.Logger
+	repo    *db.HubRepo
+	cipher  *auth.CipherBox
+	dnsCli  cloudflare.DNSClient
+	broker  *tunnel.HubBroker
+
+	// In-memory runtime stats cache (M6: never churn SQLite for connection/byte counters)
+	statsMu sync.RWMutex
+	stats   map[string]*nodeStatsBucket
+
+	// Per-node serialization mutexes (for FleetAllocate and Mirror sync)
+	nodeMuMap sync.Map // nodeID -> *sync.Mutex
+	syncMuMap sync.Map // nodeID -> *sync.Mutex
+
+	// Read-your-writes sync waiters (F5): notified whenever last_applied_rev advances for a node
+	revCondMu sync.Mutex
+	revConds  map[string]*sync.Cond
+	revLatest map[string]int64
+
+	// Rate limiters
+	loginLimiter  *auth.BoundedLimiter
+	echoLimiter   *auth.BoundedLimiter
+	rotateLimiter *auth.BoundedLimiter
+	checkLimiter  *auth.BoundedLimiter
+
+	httpClient *http.Client
+}
+
+// NewService creates and initializes the Central Hub Service.
+func NewService(cfg Config) (*Service, error) {
+	if cfg.ListenAddr == "" {
+		cfg.ListenAddr = "127.0.0.1:8038"
+	}
+	if cfg.DataDir == "" {
+		cfg.DataDir = "/var/lib/v6node-hub"
+	}
+	if cfg.AdminUser == "" {
+		cfg.AdminUser = "admin"
+	}
+	if cfg.QuickRotateCD <= 0 {
+		cfg.QuickRotateCD = 15 * time.Second
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	if cfg.DNSClient == nil {
+		cfg.DNSClient = cloudflare.NewClient()
+	}
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create hub data dir: %w", err)
+	}
+
+	cipher, err := auth.LoadOrCreateMasterKey(cfg.MasterKeyPath)
+	if err != nil {
+		return nil, fmt.Errorf("load master key: %w", err)
+	}
+	repo, err := db.OpenHubRepo(filepath.Join(cfg.DataDir, "hub.db"), cipher)
+	if err != nil {
+		return nil, err
+	}
+
+	// Bootstrap initial admin user if DB is empty
+	initPass := cfg.AdminPass
+	if initPass == "" {
+		initPass, _ = auth.RandomAlnum(16)
+	}
+	if created, err := repo.EnsureAdminUser(context.Background(), cfg.AdminUser, initPass); err != nil {
+		_ = repo.Close()
+		return nil, err
+	} else if created {
+		cfg.Logger.Info("created initial Hub admin account", "username", cfg.AdminUser, "password", initPass)
+	}
+
+	if cfg.PublicAPIURL != "" {
+		_ = repo.SetMeta(context.Background(), "public_api_url", strings.TrimRight(cfg.PublicAPIURL, "/"))
+	}
+	if cfg.PublicUIURL != "" {
+		_ = repo.SetMeta(context.Background(), "public_ui_url", strings.TrimRight(cfg.PublicUIURL, "/"))
+	}
+
+	s := &Service{
+		cfg:           cfg,
+		logger:        cfg.Logger,
+		repo:          repo,
+		cipher:        cipher,
+		dnsCli:        cfg.DNSClient,
+		stats:         make(map[string]*nodeStatsBucket),
+		revConds:      make(map[string]*sync.Cond),
+		revLatest:     make(map[string]int64),
+		loginLimiter:  auth.NewBoundedLimiter(10000, 10, time.Minute, 5*time.Minute),
+		echoLimiter:   auth.NewBoundedLimiter(20000, 120, time.Minute, time.Minute),
+		rotateLimiter: auth.NewBoundedLimiter(20000, 30, time.Minute, 2*time.Minute),
+		checkLimiter:  auth.NewBoundedLimiter(5000, 30, time.Minute, time.Minute),
+		httpClient:    &http.Client{Timeout: 10 * time.Second},
+	}
+
+	s.broker = tunnel.NewHubBroker(s, s.tunnelPushHandler(), cfg.Logger)
+	return s, nil
+}
+
+func (s *Service) Close() error              { return s.repo.Close() }
+func (s *Service) Repo() *db.HubRepo         { return s.repo }
+func (s *Service) Broker() *tunnel.HubBroker { return s.broker }
+
+func (s *Service) getNodeMutex(nodeID string) *sync.Mutex {
+	v, _ := s.nodeMuMap.LoadOrStore(nodeID, &sync.Mutex{})
+	return v.(*sync.Mutex)
+}
+
+func (s *Service) getSyncMutex(nodeID string) *sync.Mutex {
+	v, _ := s.syncMuMap.LoadOrStore(nodeID, &sync.Mutex{})
+	return v.(*sync.Mutex)
+}
+
+func (s *Service) broadcastAppliedRev(nodeID string, rev int64) {
+	s.revCondMu.Lock()
+	if rev > s.revLatest[nodeID] {
+		s.revLatest[nodeID] = rev
+	}
+	if cond := s.revConds[nodeID]; cond != nil {
+		cond.Broadcast()
+	}
+	s.revCondMu.Unlock()
+}
+
+// WaitForAppliedRev enforces F5 read-your-writes: waits until the Mirror DB has applied
+// outbox events up to targetRev (triggering an immediate pull if needed).
+func (s *Service) WaitForAppliedRev(ctx context.Context, nodeID string, targetRev int64) error {
+	if targetRev <= 0 {
+		return nil
+	}
+	// Kick an immediate outbox pull so read-your-writes completes in milliseconds
+	go func() { _ = s.SyncNodeNow(context.Background(), nodeID) }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+
+	for {
+		n, err := s.repo.GetNode(ctx, nodeID)
+		if err != nil {
+			return err
+		}
+		if n != nil && n.LastAppliedRev >= targetRev {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out waiting for mirror sync on node %s (target rev=%d)", nodeID, targetRev)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+}
+
+// --- tunnel.NodeAuthenticator Implementation (Ed25519 + Anti-Clone + session_epoch) ---
+
+func (s *Service) AuthenticateNode(ctx context.Context, req model.TunnelAuthRequest, nonce, observedIP string, alreadyOnline bool) (model.TunnelAuthResponse, error) {
+	if req.ProtocolMax < model.TunnelProtocolMin || req.ProtocolMin > model.TunnelProtocolMax {
+		return model.TunnelAuthResponse{StatusCode: http.StatusUpgradeRequired, Error: "incompatible tunnel protocol version"}, errors.New("protocol mismatch")
+	}
+
+	node, err := s.repo.GetNode(ctx, req.NodeID)
+	if err != nil || node == nil {
+		return model.TunnelAuthResponse{StatusCode: http.StatusUnauthorized, Error: "unknown node_id"}, errors.New("unknown node")
+	}
+	if node.Revoked {
+		return model.TunnelAuthResponse{StatusCode: http.StatusForbidden, Error: "node is revoked"}, errors.New("revoked")
+	}
+	if !auth.VerifyChallenge(node.PublicKeyB64, req.SignatureB64, req.NodeID, nonce, req.MachineID, req.BootID, req.SessionEpoch) {
+		return model.TunnelAuthResponse{StatusCode: http.StatusUnauthorized, Error: "invalid ed25519 signature"}, errors.New("invalid signature")
+	}
+
+	// Anti-Clone Check #1 (M1, H8): Pinned machine_id mismatch (catches BOTH parallel & sequential clones!)
+	if node.MachineID != "" && req.MachineID != "" && node.MachineID != req.MachineID {
+		msg := fmt.Sprintf("Phát hiện clone VPS trên node %s (%s): machine_id thay đổi (%s -> %s, IP=%s)",
+			node.Name, node.ID, node.MachineID, req.MachineID, observedIP)
+		_ = s.repo.RecordAlert(ctx, "critical", "clone", node.ID, msg)
+		s.notifyTelegram(ctx, "🚨 "+msg)
+		return model.TunnelAuthResponse{StatusCode: http.StatusConflict, Error: "clone detected: machine_id mismatch"}, errors.New("clone detected")
+	}
+
+	// Anti-Clone Check #2 (Note #4): Cloud image clone keeping identical machine_id
+	// Detected when an active session is online AND another host connects concurrently with different boot_id + different IPv4.
+	if alreadyOnline && node.BootID != "" && req.BootID != "" && node.BootID != req.BootID &&
+		node.IPv4Public != "" && observedIP != "" && observedIP != node.IPv4Public {
+		msg := fmt.Sprintf("Phát hiện nghi vấn clone VPS giữ nguyên machine_id trên node %s (%s): song song boot_id khác (%s vs %s) & IP khác (%s vs %s)",
+			node.Name, node.ID, node.BootID, req.BootID, node.IPv4Public, observedIP)
+		_ = s.repo.RecordAlert(ctx, "critical", "clone", node.ID, msg)
+		s.notifyTelegram(ctx, "🚨 "+msg)
+		return model.TunnelAuthResponse{StatusCode: http.StatusConflict, Error: "clone detected: concurrent boot_id + IP anomaly"}, errors.New("clone detected")
+	}
+
+	epoch := req.SessionEpoch
+	if epoch <= node.SessionEpoch {
+		epoch = node.SessionEpoch + 1
+	}
+	_ = s.repo.UpdateNodeSessionInfo(ctx, node.ID, req.BootID, req.Driver, req.IPv6Subnet, req.IPv6Base, req.Version, epoch)
+
+	return model.TunnelAuthResponse{
+		OK:              true,
+		ProtocolVersion: model.TunnelProtocolMax,
+		SessionEpoch:    epoch,
+		ObservedIP:      observedIP,
+		HubAppliedEpoch: node.DBEpoch,
+		HubAppliedRev:   node.LastAppliedRev,
+	}, nil
+}
+
+func (s *Service) OnNodeConnected(ctx context.Context, nodeID string, req model.TunnelAuthRequest, observedIP string) {
+	s.logger.Info("node connected", "node_id", nodeID, "observed_ip", observedIP, "node_rev", req.Rev)
+	if req.IPv4Public != "" {
+		s.ProcessVerifiedIPv4(ctx, nodeID, req.IPv4Public, observedIP)
+	}
+	if err := s.SyncNodeNow(ctx, nodeID); err != nil {
+		s.logger.Warn("initial node sync failed", "node_id", nodeID, "err", err)
+	}
+}
+
+func (s *Service) OnNodeDisconnected(nodeID string, sessionEpoch int64) {
+	s.logger.Info("node disconnected", "node_id", nodeID, "epoch", sessionEpoch)
+}
+
+// tunnelPushHandler handles reverse Node -> Hub HTTP pushes over yamux streams.
+func (s *Service) tunnelPushHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /_tunnel/notify", func(w http.ResponseWriter, r *http.Request) {
+		nodeID := r.Header.Get("X-V6Node-ID")
+		if nodeID != "" {
+			go func() { _ = s.SyncNodeNow(context.Background(), nodeID) }()
+		}
+		w.WriteHeader(http.StatusAccepted)
+	})
+
+	mux.HandleFunc("POST /_tunnel/stats", func(w http.ResponseWriter, r *http.Request) {
+		nodeID := r.Header.Get("X-V6Node-ID")
+		obsIP := r.Header.Get("X-V6Node-Observed-IP")
+		var msg model.StatsPushMessage
+		if err := json.NewDecoder(r.Body).Decode(&msg); err == nil && nodeID != "" {
+			s.updateInMemoryStats(nodeID, msg)
+			if msg.IPv4Public != "" {
+				s.ProcessVerifiedIPv4(r.Context(), nodeID, msg.IPv4Public, obsIP)
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	mux.HandleFunc("POST /_tunnel/ipv4", func(w http.ResponseWriter, r *http.Request) {
+		nodeID := r.Header.Get("X-V6Node-ID")
+		obsIP := r.Header.Get("X-V6Node-Observed-IP")
+		var msg struct {
+			IPv4Public string `json:"ipv4_public"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&msg); err == nil && nodeID != "" {
+			s.ProcessVerifiedIPv4(r.Context(), nodeID, msg.IPv4Public, obsIP)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	return mux
+}
+
+func (s *Service) updateInMemoryStats(nodeID string, msg model.StatsPushMessage) {
+	s.statsMu.Lock()
+	defer s.statsMu.Unlock()
+	b := s.stats[nodeID]
+	if b == nil {
+		b = &nodeStatsBucket{byPort: make(map[int]model.ProxyStats)}
+		s.stats[nodeID] = b
+	}
+	b.activeConns = msg.ActiveConns
+	for _, st := range msg.Stats {
+		b.byPort[st.Port] = st
+	}
+}
+
+// --- Verified Auto-DDNS (C5, M9 + Note #6) ---
+
+// ProcessVerifiedIPv4 cross-checks Agent-reported IPv4 against CF-Connecting-IP (observedIP)
+// of the tcp4 WSS session. Updates IPv4 + Cloudflare A record ONLY when both match and stabilize
+// for 2 consecutive observations. Prevents DDNS hijack even if a Node is compromised.
+func (s *Service) ProcessVerifiedIPv4(ctx context.Context, nodeID, reportedIP, observedIP string) {
+	rep, err1 := netip.ParseAddr(strings.TrimSpace(reportedIP))
+	obs, err2 := netip.ParseAddr(strings.TrimSpace(observedIP))
+	if err1 != nil || err2 != nil {
+		return
+	}
+	rep, obs = rep.Unmap(), obs.Unmap()
+	if !rep.Is4() || !obs.Is4() {
+		return
+	}
+	// Anti-hijack cross-check: Agent's claim MUST match Hub's observed WSS tcp4 source IP!
+	if rep != obs {
+		s.logger.Warn("ignoring unverified IPv4 report (mismatch with WSS CF-Connecting-IP)",
+			"node_id", nodeID, "reported", rep.String(), "observed", obs.String())
+		return
+	}
+
+	mu := s.getNodeMutex(nodeID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	node, err := s.repo.GetNode(ctx, nodeID)
+	if err != nil || node == nil {
+		return
+	}
+	cand := rep.String()
+	if cand == node.IPv4Public {
+		if node.PendingIPv4 != "" || node.PendingIPv4Hits != 0 {
+			_ = s.repo.UpdateNodeIPv4State(ctx, nodeID, node.IPv4Public, "", 0)
+		}
+		return
+	}
+
+	hits := 1
+	if node.PendingIPv4 == cand {
+		hits = node.PendingIPv4Hits + 1
+	}
+	if hits < 2 {
+		_ = s.repo.UpdateNodeIPv4State(ctx, nodeID, node.IPv4Public, cand, hits)
+		return
+	}
+
+	// Stabilized 2 consecutive matching reports -> commit IPv4 change & update Cloudflare A record
+	oldIP := node.IPv4Public
+	if err := s.repo.UpdateNodeIPv4State(ctx, nodeID, cand, "", 0); err != nil {
+		return
+	}
+	msg := fmt.Sprintf("Node %s đổi IPv4 public đã xác thực: %s -> %s", node.Name, oldIP, cand)
+	_ = s.repo.RecordAlert(ctx, "info", "ddns", node.ID, msg)
+	s.notifyTelegram(ctx, "🌐 "+msg)
+
+	if node.DomainID != "" && node.FQDN != "" {
+		dom, cfToken, err := s.repo.GetDomain(ctx, node.DomainID)
+		if err == nil && dom != nil && dom.AutoDDNS && cfToken != "" {
+			recID, err := s.dnsCli.UpsertARecord(ctx, cfToken, dom.ZoneID, node.FQDN, cand, node.CFRecordID)
+			if err != nil {
+				s.logger.Error("verified auto-DDNS Cloudflare update failed", "node_id", nodeID, "fqdn", node.FQDN, "err", err)
+				_ = s.repo.RecordAlert(ctx, "warning", "ddns", node.ID, fmt.Sprintf("Cập nhật DNS %s thất bại: %v", node.FQDN, err))
+			} else {
+				_ = s.repo.UpdateNodeDNS(ctx, nodeID, node.DomainID, node.Subdomain, node.FQDN, recID)
+				s.logger.Info("verified auto-DDNS updated", "node_id", nodeID, "fqdn", node.FQDN, "ipv4", cand)
+			}
+		}
+	}
+}
+
+// --- Mirror Sync: (db_epoch, rev) Outbox + Gzipped Staging-Swap Snapshot + Ack ---
+
+// SyncNodeNow pulls outbox deltas from nodeID (or full gzipped snapshot if epoch/rev diverged)
+// and sends ack(rev) back to Node so Node prunes its outbox.
+func (s *Service) SyncNodeNow(ctx context.Context, nodeID string) error {
+	mu := s.getSyncMutex(nodeID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	node, err := s.repo.GetNode(ctx, nodeID)
+	if err != nil || node == nil {
+		return errors.New("node not found")
+	}
+
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet,
+		fmt.Sprintf("/agent/v1/sync/outbox?since_rev=%d&limit=500", node.LastAppliedRev), nil)
+	resp, err := s.broker.DoNodeRequest(ctx, nodeID, req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("sync outbox status %d", resp.StatusCode)
+	}
+	var out model.SyncOutboxResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return err
+	}
+
+	// Check if Snapshot Sync is needed (db_epoch mismatch, outbox gap, or rev regression after DB restore)
+	needSnap := out.NeedSnapshot ||
+		(node.DBEpoch != "" && node.DBEpoch != out.DBEpoch) ||
+		out.CurrentRev < node.LastAppliedRev ||
+		(node.DBEpoch == "" && out.CurrentRev == 0)
+
+	var appliedRev int64
+	if needSnap {
+		appliedRev, err = s.runSnapshotSync(ctx, nodeID)
+		if err != nil {
+			return err
+		}
+	} else {
+		appliedRev, err = s.repo.ApplyOutboxEvents(ctx, nodeID, out.DBEpoch, out.Events)
+		if err != nil {
+			// Fallback to snapshot if epoch changed concurrently
+			appliedRev, err = s.runSnapshotSync(ctx, nodeID)
+			if err != nil {
+				return err
+			}
+		}
+		// Keep draining if more than 500 events were pending
+		if len(out.Events) == 500 && appliedRev < out.CurrentRev {
+			go func() { _ = s.SyncNodeNow(context.Background(), nodeID) }()
+		}
+	}
+
+	s.broadcastAppliedRev(nodeID, appliedRev)
+
+	// Send ack(rev) so Node can prune outbox rows <= appliedRev
+	if appliedRev > 0 {
+		ackBody, _ := json.Marshal(map[string]int64{"rev": appliedRev})
+		ackReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "/agent/v1/sync/ack", bytes.NewReader(ackBody))
+		ackReq.Header.Set("Content-Type", "application/json")
+		if ackResp, err := s.broker.DoNodeRequest(ctx, nodeID, ackReq); err == nil {
+			_, _ = io.Copy(io.Discard, ackResp.Body)
+			_ = ackResp.Body.Close()
+		}
+	}
+	return nil
+}
+
+func (s *Service) runSnapshotSync(ctx context.Context, nodeID string) (int64, error) {
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "/agent/v1/sync/snapshot", nil)
+	resp, err := s.broker.DoNodeRequest(ctx, nodeID, req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return 0, fmt.Errorf("snapshot endpoint returned %d", resp.StatusCode)
+	}
+
+	var reader io.Reader = resp.Body
+	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		gz, err := gzip.NewReader(resp.Body)
+		if err != nil {
+			return 0, fmt.Errorf("gzip snapshot reader: %w", err)
+		}
+		defer gz.Close()
+		reader = gz
+	}
+
+	syncID := uuid.NewString()
+	defer s.repo.CleanupSnapshotStaging(context.Background(), syncID)
+
+	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(make([]byte, 0, 128*1024), 16*1024*1024)
+
+	var (
+		snapEpoch string
+		snapRev   int64
+		gotPage   bool
+	)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var page model.SnapshotPage
+		if err := json.Unmarshal(line, &page); err != nil {
+			return 0, fmt.Errorf("decode snapshot page: %w", err)
+		}
+		gotPage = true
+		snapEpoch = page.DBEpoch
+		snapRev = page.Rev
+		if len(page.Proxies) > 0 {
+			if err := s.repo.InsertSnapshotStaging(ctx, syncID, nodeID, page.Proxies); err != nil {
+				return 0, err
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return 0, err
+	}
+	if !gotPage {
+		return 0, errors.New("empty snapshot response")
+	}
+
+	if err := s.repo.CommitSnapshotStaging(ctx, syncID, nodeID, snapEpoch, snapRev); err != nil {
+		return 0, err
+	}
+	s.logger.Info("atomic snapshot staging swap completed", "node_id", nodeID, "db_epoch", snapEpoch, "rev", snapRev)
+	return snapRev, nil
+}
+
+// --- Node RPC Helpers (503 immediately if offline, read-your-writes on mutations) ---
+
+func (s *Service) CallNodeJSON(ctx context.Context, nodeID, method, path string, reqBody any, out any) (int, error) {
+	var body io.Reader
+	if reqBody != nil {
+		b, err := json.Marshal(reqBody)
+		if err != nil {
+			return http.StatusInternalServerError, err
+		}
+		body = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, path, body)
+	if err != nil {
+		return http.StatusInternalServerError, err
+	}
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := s.broker.DoNodeRequest(ctx, nodeID, req)
+	if err != nil {
+		if errors.Is(err, tunnel.ErrNodeOffline) {
+			return http.StatusServiceUnavailable, tunnel.ErrNodeOffline
+		}
+		return http.StatusBadGateway, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return http.StatusBadGateway, err
+	}
+	if resp.StatusCode >= 300 {
+		var e struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(raw, &e) == nil && e.Error != "" {
+			return resp.StatusCode, errors.New(e.Error)
+		}
+		return resp.StatusCode, fmt.Errorf("node error %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	if out != nil && len(raw) > 0 {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return http.StatusBadGateway, err
+		}
+	}
+	return resp.StatusCode, nil
+}
+
+// --- Node Enrollment & Restore (F6) ---
+
+func (s *Service) EnrollNode(ctx context.Context, req model.EnrollRequest, observedIP string) (*model.EnrollResponse, error) {
+	if req.Token == "" || req.PublicKeyB64 == "" {
+		return nil, errors.New("token and public_key_b64 are required")
+	}
+	tokRec, err := s.repo.ConsumeEnrollToken(ctx, req.Token)
+	if err != nil {
+		return nil, err
+	}
+
+	ipv4Pub := req.IPv4Public
+	if parsed, err := netip.ParseAddr(observedIP); err == nil && parsed.Unmap().Is4() {
+		ipv4Pub = parsed.Unmap().String()
+	}
+
+	node, err := s.repo.CreateNode(ctx, model.HubNode{
+		Name:         tokRec.NodeName,
+		Tags:         tokRec.Tags,
+		PublicKeyB64: req.PublicKeyB64,
+		MachineID:    req.MachineID,
+		BootID:       req.BootID,
+		Driver:       req.Driver,
+		Iface:        req.Iface,
+		IPv4LAN:      req.IPv4LAN,
+		IPv4Public:   ipv4Pub,
+		IPv6Base:     req.IPv6Base,
+		IPv6Subnet:   req.IPv6Subnet,
+		PrefixLen:    req.PrefixLen,
+		PortStart:    tokRec.PortStart,
+		MaxProxies:   tokRec.MaxProxies,
+		Version:      req.Version,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &model.EnrollResponse{
+		NodeID:     node.ID,
+		Name:       node.Name,
+		PortStart:  node.PortStart,
+		MaxProxies: node.MaxProxies,
+	}, nil
+}
+
+// RestoreNode rebinds a rebuilt VPS to an existing node_id using a single-use Restore Token (F6).
+func (s *Service) RestoreNode(ctx context.Context, req model.RestoreNodeRequest, observedIP string) (*model.RestoreNodeResponse, error) {
+	if req.NodeID == "" || req.RestoreToken == "" || req.PublicKeyB64 == "" {
+		return nil, errors.New("node_id, restore_token, and public_key_b64 are required")
+	}
+	node, err := s.repo.GetNode(ctx, req.NodeID)
+	if err != nil || node == nil {
+		return nil, errors.New("node not found")
+	}
+	if err := s.repo.ConsumeRestoreToken(ctx, req.NodeID, req.RestoreToken); err != nil {
+		return nil, err
+	}
+
+	proxies, err := s.repo.GetNodeProxiesDecrypted(ctx, req.NodeID)
+	if err != nil {
+		return nil, err
+	}
+
+	// Disconnect any stale tunnel session before replacing Ed25519 key
+	s.broker.Disconnect(req.NodeID)
+
+	ipv4Pub := req.IPv4Public
+	if parsed, err := netip.ParseAddr(observedIP); err == nil && parsed.Unmap().Is4() {
+		ipv4Pub = parsed.Unmap().String()
+	}
+
+	prevSubnet := node.IPv6Subnet
+	regenV6 := prevSubnet != "" && req.IPv6Subnet != "" && prevSubnet != req.IPv6Subnet
+
+	if err := s.repo.RebindNodeIdentity(ctx, req.NodeID, req.PublicKeyB64, req.MachineID, req.BootID, ipv4Pub, req.IPv6Subnet, req.IPv6Base, req.PrefixLen); err != nil {
+		return nil, err
+	}
+
+	msg := fmt.Sprintf("Node %s (%s) đã được khôi phục sang VPS mới (IPv4=%s, prefix=%s, regen_v6=%v, proxies=%d)",
+		node.Name, node.ID, ipv4Pub, req.IPv6Subnet, regenV6, len(proxies))
+	_ = s.repo.RecordAlert(ctx, "warning", "restore", node.ID, msg)
+	s.notifyTelegram(ctx, "♻️ "+msg)
+
+	// Immediately update Cloudflare DNS if assigned and IPv4 changed
+	if node.DomainID != "" && node.FQDN != "" && ipv4Pub != "" && ipv4Pub != node.IPv4Public {
+		if dom, cfToken, err := s.repo.GetDomain(ctx, node.DomainID); err == nil && dom != nil && dom.AutoDDNS && cfToken != "" {
+			if recID, err := s.dnsCli.UpsertARecord(ctx, cfToken, dom.ZoneID, node.FQDN, ipv4Pub, node.CFRecordID); err == nil {
+				_ = s.repo.UpdateNodeDNS(ctx, node.ID, node.DomainID, node.Subdomain, node.FQDN, recID)
+			}
+		}
+	}
+
+	return &model.RestoreNodeResponse{
+		NodeID:         node.ID,
+		Name:           node.Name,
+		PortStart:      node.PortStart,
+		MaxProxies:     node.MaxProxies,
+		PreviousSubnet: prevSubnet,
+		RegenerateIPv6: regenV6,
+		Proxies:        proxies,
+	}, nil
+}
+
+// AssignNodeSubdomain assigns a Hub-controlled subdomain within an allowed Cloudflare zone and upserts DNS A record.
+func (s *Service) AssignNodeSubdomain(ctx context.Context, nodeID, domainID, subdomain string) (*model.HubNode, error) {
+	node, err := s.repo.GetNode(ctx, nodeID)
+	if err != nil || node == nil {
+		return nil, errors.New("node not found")
+	}
+	subdomain = strings.ToLower(strings.TrimSpace(subdomain))
+	if domainID == "" || subdomain == "" {
+		// Unassign DNS
+		if node.DomainID != "" && node.CFRecordID != "" {
+			if dom, tok, err := s.repo.GetDomain(ctx, node.DomainID); err == nil && dom != nil && tok != "" {
+				_ = s.dnsCli.DeleteRecord(ctx, tok, dom.ZoneID, node.CFRecordID)
+			}
+		}
+		if err := s.repo.UpdateNodeDNS(ctx, nodeID, "", "", "", ""); err != nil {
+			return nil, err
+		}
+		return s.repo.GetNode(ctx, nodeID)
+	}
+
+	// Sanitize subdomain label (only [a-z0-9-])
+	for _, r := range subdomain {
+		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-') {
+			return nil, fmt.Errorf("invalid subdomain label %q", subdomain)
+		}
+	}
+
+	dom, cfToken, err := s.repo.GetDomain(ctx, domainID)
+	if err != nil || dom == nil {
+		return nil, errors.New("domain not found")
+	}
+	fqdn := subdomain + "." + dom.ZoneName
+
+	recID := node.CFRecordID
+	if node.DomainID != domainID || node.FQDN != fqdn {
+		recID = ""
+	}
+	if node.IPv4Public != "" && cfToken != "" {
+		recID, err = s.dnsCli.UpsertARecord(ctx, cfToken, dom.ZoneID, fqdn, node.IPv4Public, recID)
+		if err != nil {
+			return nil, fmt.Errorf("cloudflare dns upsert failed: %w", err)
+		}
+	}
+	if err := s.repo.UpdateNodeDNS(ctx, nodeID, domainID, subdomain, fqdn, recID); err != nil {
+		return nil, err
+	}
+	return s.repo.GetNode(ctx, nodeID)
+}
+
+// --- Dual Proxy Check (M8) ---
+
+func (s *Service) DualCheckProxy(ctx context.Context, nodeID string, port int) (*model.ProxyCheckResult, int, error) {
+	node, err := s.repo.GetNode(ctx, nodeID)
+	if err != nil || node == nil {
+		return nil, http.StatusNotFound, errors.New("node not found")
+	}
+	echoURL, _ := s.repo.GetMeta(ctx, "public_api_url")
+	if echoURL != "" {
+		echoURL = strings.TrimRight(echoURL, "/") + "/api/v1/echo"
+	}
+	var res model.ProxyCheckResult
+	code, err := s.CallNodeJSON(ctx, nodeID, http.MethodPost, fmt.Sprintf("/agent/v1/proxies/%d/check", port), map[string]string{
+		"echo_url": echoURL,
+	}, &res)
+	if err != nil {
+		return nil, code, err
+	}
+
+	// Second leg: TCP reachability check from Hub directly to node.IPv4Public:port
+	if node.IPv4Public != "" {
+		start := time.Now()
+		conn, dialErr := (&net.Dialer{Timeout: 4 * time.Second}).DialContext(ctx, "tcp4", net.JoinHostPort(node.IPv4Public, strconv.Itoa(port)))
+		res.ReachLatencyMs = time.Since(start).Milliseconds()
+		ok := dialErr == nil
+		res.ReachableFromHub = &ok
+		if dialErr != nil {
+			res.ReachError = dialErr.Error()
+		} else {
+			_ = conn.Close()
+		}
+	}
+	return &res, http.StatusOK, nil
+}
+
+// --- Fleet Allocate (per-node mutex + atomic bulk RPC + read-your-writes) ---
+
+func (s *Service) FleetAllocate(ctx context.Context, req model.FleetAllocateRequest, allowedNodeIDs map[string]bool) ([]model.HubMirrorProxy, error) {
+	if req.Count <= 0 {
+		return nil, errors.New("count must be > 0")
+	}
+	nodes, err := s.repo.ListNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	// Filter eligible online nodes with spare quota
+	var candidates []model.HubNode
+	for _, n := range nodes {
+		if n.Revoked || !s.broker.IsOnline(n.ID) {
+			continue
+		}
+		if allowedNodeIDs != nil && !allowedNodeIDs[n.ID] {
+			continue
+		}
+		if len(req.NodeIDs) > 0 && !containsStr(req.NodeIDs, n.ID) {
+			continue
+		}
+		if len(req.Tags) > 0 && !hasAnyTag(n.Tags, req.Tags) {
+			continue
+		}
+		if n.MaxProxies-n.ProxyCount > 0 {
+			candidates = append(candidates, n)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, errors.New("no online nodes with available quota match filters")
+	}
+	// Prefer nodes with the most remaining headroom (balanced packing)
+	sort.Slice(candidates, func(i, j int) bool {
+		return (candidates[i].MaxProxies - candidates[i].ProxyCount) > (candidates[j].MaxProxies - candidates[j].ProxyCount)
+	})
+
+	remaining := req.Count
+	var allocated []model.HubMirrorProxy
+
+	for _, n := range candidates {
+		if remaining <= 0 {
+			break
+		}
+		mu := s.getNodeMutex(n.ID)
+		mu.Lock()
+
+		fresh, _ := s.repo.GetNode(ctx, n.ID)
+		if fresh == nil {
+			mu.Unlock()
+			continue
+		}
+		spare := fresh.MaxProxies - fresh.ProxyCount
+		if spare <= 0 {
+			mu.Unlock()
+			continue
+		}
+		take := min(remaining, spare)
+
+		var mut model.MutationResponse
+		_, err := s.CallNodeJSON(ctx, n.ID, http.MethodPost, "/agent/v1/proxies/bulk", model.BulkCreateRequest{
+			Count:          take,
+			Protocol:       req.Protocol,
+			UsernamePrefix: req.UsernamePrefix,
+			SamePassword:   req.SamePassword,
+			RandomPassword: req.RandomPassword,
+			IPv6Mode:       req.IPv6Mode,
+			IPv4Fallback:   req.IPv4Fallback,
+			AutoRotateMin:  req.AutoRotateMin,
+		}, &mut)
+		if err != nil {
+			mu.Unlock()
+			continue
+		}
+		_ = s.WaitForAppliedRev(ctx, n.ID, mut.Rev)
+		mu.Unlock()
+
+		for _, p := range mut.Proxies {
+			allocated = append(allocated, model.HubMirrorProxy{
+				NodeID:        fresh.ID,
+				NodeName:      fresh.Name,
+				NodeOnline:    true,
+				NodeIPv4:      fresh.IPv4Public,
+				NodeFQDN:      fresh.FQDN,
+				Port:          p.Port,
+				Protocol:      p.Protocol,
+				Username:      p.Username,
+				Password:      p.Password,
+				EgressIP:      p.EgressIP,
+				EgressFamily:  p.EgressFamily,
+				IPv4Fallback:  p.IPv4Fallback,
+				Enabled:       p.Enabled,
+				AutoRotateMin: p.AutoRotateMin,
+				Generation:    p.Generation,
+			})
+		}
+		remaining -= len(mut.Proxies)
+	}
+
+	if len(allocated) == 0 {
+		return nil, errors.New("failed to allocate proxies on any candidate node")
+	}
+	return allocated, nil
+}
+
+// --- Enrichers & Helpers ---
+
+func (s *Service) EnrichNodes(nodes []model.HubNode) []model.HubNode {
+	s.statsMu.RLock()
+	defer s.statsMu.RUnlock()
+	for i := range nodes {
+		nodes[i].Online = s.broker.IsOnline(nodes[i].ID)
+		if b := s.stats[nodes[i].ID]; b != nil {
+			nodes[i].ActiveConns = b.activeConns
+		}
+	}
+	return nodes
+}
+
+func (s *Service) EnrichProxies(proxies []model.HubMirrorProxy) []model.HubMirrorProxy {
+	s.statsMu.RLock()
+	defer s.statsMu.RUnlock()
+	for i := range proxies {
+		proxies[i].NodeOnline = s.broker.IsOnline(proxies[i].NodeID)
+		if b := s.stats[proxies[i].NodeID]; b != nil {
+			if st, ok := b.byPort[proxies[i].Port]; ok {
+				proxies[i].ActiveConns = st.ActiveConns
+				proxies[i].BytesIn = st.BytesIn
+				proxies[i].BytesOut = st.BytesOut
+			}
+		}
+	}
+	return proxies
+}
+
+// UpdateNodeQuota updates quota on Hub AND propagates to Node over yamux (if online).
+func (s *Service) UpdateNodeQuota(ctx context.Context, nodeID, name string, tags []string, portStart, maxProxies int) (*model.HubNode, int, error) {
+	if err := netmgr.ValidatePortRange(portStart, maxProxies); err != nil {
+		return nil, http.StatusBadRequest, err
+	}
+	node, err := s.repo.GetNode(ctx, nodeID)
+	if err != nil || node == nil {
+		return nil, http.StatusNotFound, errors.New("node not found")
+	}
+	if name == "" {
+		name = node.Name
+	}
+	if tags == nil {
+		tags = node.Tags
+	}
+	// Propagate to Node if online (required when quota changes)
+	if portStart != node.PortStart || maxProxies != node.MaxProxies {
+		code, err := s.CallNodeJSON(ctx, nodeID, http.MethodPut, "/agent/v1/quota", map[string]int{
+			"port_start":  portStart,
+			"max_proxies": maxProxies,
+		}, nil)
+		if err != nil {
+			return nil, code, err
+		}
+	}
+	if err := s.repo.UpdateNodeQuotaAndMeta(ctx, nodeID, name, tags, portStart, maxProxies); err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
+	updated, _ := s.repo.GetNode(ctx, nodeID)
+	return updated, http.StatusOK, nil
+}
+
+// notifyTelegram sends an async notification if Telegram Bot is configured at the Hub.
+func (s *Service) notifyTelegram(ctx context.Context, text string) {
+	token, _ := s.repo.GetSecretMeta(ctx, "telegram_bot_token")
+	chatID, _ := s.repo.GetMeta(ctx, "telegram_chat_id")
+	if token == "" || chatID == "" {
+		return
+	}
+	go func() {
+		body, _ := json.Marshal(map[string]string{
+			"chat_id": chatID,
+			"text":    text,
+		})
+		req, err := http.NewRequest(http.MethodPost, "https://api.telegram.org/bot"+token+"/sendMessage", bytes.NewReader(body))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := s.httpClient.Do(req)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+	}()
+}
+
+// SendTelegramExport sends an exported proxy list message/document to the configured Telegram chat.
+func (s *Service) SendTelegramExport(ctx context.Context, caption, content string) error {
+	token, _ := s.repo.GetSecretMeta(ctx, "telegram_bot_token")
+	chatID, _ := s.repo.GetMeta(ctx, "telegram_chat_id")
+	if token == "" || chatID == "" {
+		return errors.New("chưa cấu hình Telegram Bot Token hoặc Chat ID")
+	}
+	if len(content) > 3800 {
+		content = content[:3800] + "\n... (truncated)"
+	}
+	body, _ := json.Marshal(map[string]string{
+		"chat_id": chatID,
+		"text":    caption + "\n\n" + content,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.telegram.org/bot"+token+"/sendMessage", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return fmt.Errorf("telegram api %d: %s", resp.StatusCode, string(raw))
+	}
+	return nil
+}
+
+func containsStr(slice []string, target string) bool {
+	for _, s := range slice {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAnyTag(nodeTags, filterTags []string) bool {
+	for _, f := range filterTags {
+		if containsStr(nodeTags, f) {
+			return true
+		}
+	}
+	return false
+}

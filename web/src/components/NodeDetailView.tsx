@@ -1,0 +1,787 @@
+import React, { useEffect, useState } from 'react';
+import {
+  ArrowLeft,
+  RefreshCw,
+  RotateCw,
+  Plus,
+  Trash2,
+  Link2,
+  CheckCircle2,
+  Globe,
+  KeyRound,
+  Eye,
+  EyeOff,
+  Copy,
+} from 'lucide-react';
+import { apiFetch, formatBytes } from '../api';
+import { HubDomain, HubMirrorProxy, HubNode, ProxyCheckResult, RotationLog } from '../types';
+
+interface Props {
+  nodeId: string;
+  onBack: () => void;
+}
+
+export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
+  const [node, setNode] = useState<HubNode | null>(null);
+  const [proxies, setProxies] = useState<HubMirrorProxy[]>([]);
+  const [domains, setDomains] = useState<HubDomain[]>([]);
+  const [selectedPorts, setSelectedPorts] = useState<number[]>([]);
+  const [search, setSearch] = useState('');
+  const [showPass, setShowPass] = useState(false);
+  const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  // Bulk create modal
+  const [showBulk, setShowBulk] = useState(false);
+  const [bulkCount, setBulkCount] = useState(5);
+  const [bulkProto, setBulkProto] = useState('mixed');
+  const [bulkUser, setBulkUser] = useState('proxy');
+  const [bulkPass, setBulkPass] = useState('');
+  const [bulkRandPass, setBulkRandPass] = useState(false);
+  const [bulkMode, setBulkMode] = useState('random');
+  const [bulkAutoRot, setBulkAutoRot] = useState(0);
+
+  // DNS assignment
+  const [dnsDomainId, setDnsDomainId] = useState('');
+  const [dnsSub, setDnsSub] = useState('');
+
+  // Quota edit
+  const [portStart, setPortStart] = useState(60000);
+  const [maxProxies, setMaxProxies] = useState(1000);
+
+  // Quick rotate link / restore / check / logs popups
+  const [rotateLinkInfo, setRotateLinkInfo] = useState<{ port: number; url: string; post_url: string } | null>(null);
+  const [restoreInfo, setRestoreInfo] = useState<{ restore_token: string; command: string } | null>(null);
+  const [checkResult, setCheckResult] = useState<ProxyCheckResult | null>(null);
+  const [logs, setLogs] = useState<RotationLog[] | null>(null);
+
+  const loadAll = async () => {
+    try {
+      const [n, pr, doms] = await Promise.all([
+        apiFetch<HubNode>(`/api/v1/nodes/${nodeId}`),
+        apiFetch<HubMirrorProxy[]>(`/api/v1/nodes/${nodeId}/proxies`),
+        apiFetch<HubDomain[]>('/api/v1/domains').catch(() => [] as HubDomain[]),
+      ]);
+      setNode(n);
+      setProxies(pr);
+      setDomains(doms);
+      setDnsDomainId(n.domain_id || '');
+      setDnsSub(n.subdomain || '');
+      setPortStart(n.port_start);
+      setMaxProxies(n.max_proxies);
+    } catch (err) {
+      setMsg({ type: 'err', text: err instanceof Error ? err.message : 'Lỗi tải dữ liệu' });
+    }
+  };
+
+  useEffect(() => {
+    void loadAll();
+  }, [nodeId]);
+
+  const notify = (type: 'ok' | 'err', text: string) => {
+    setMsg({ type, text });
+    setTimeout(() => setMsg(null), 5000);
+  };
+
+  const handleBulkCreate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      await apiFetch(`/api/v1/nodes/${nodeId}/proxies/bulk`, {
+        method: 'POST',
+        body: {
+          count: Number(bulkCount),
+          protocol: bulkProto,
+          username_prefix: bulkUser,
+          same_password: bulkPass,
+          random_password: bulkRandPass,
+          ipv6_mode: bulkMode,
+          auto_rotate_min: Number(bulkAutoRot),
+        },
+      });
+      setShowBulk(false);
+      notify('ok', `Đã tạo thành công ${bulkCount} proxy!`);
+      await loadAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Lỗi tạo proxy');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRotate = async (ports: number[], all = false, force = false) => {
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ results: { port: number; error?: string }[] }>(`/api/v1/nodes/${nodeId}/proxies/rotate`, {
+        method: 'POST',
+        body: { ports, all, force, reason: 'hub-ui' },
+      });
+      const okCount = res.results.filter((r) => !r.error).length;
+      notify('ok', `Đã xoay IPv6 thành công cho ${okCount}/${res.results.length} port (<5ms, 0 ảnh hưởng port khác)`);
+      setSelectedPorts([]);
+      await loadAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Xoay IP thất bại');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeletePorts = async (ports: number[]) => {
+    if (!confirm(`Xóa ${ports.length} proxy port (${ports.join(', ')})?`)) return;
+    setBusy(true);
+    try {
+      await apiFetch(`/api/v1/nodes/${nodeId}/proxies/delete`, {
+        method: 'POST',
+        body: { ports, force: true },
+      });
+      notify('ok', `Đã xóa ${ports.length} proxy`);
+      setSelectedPorts([]);
+      await loadAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Xóa thất bại');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCheck = async (port: number) => {
+    setBusy(true);
+    try {
+      const res = await apiFetch<ProxyCheckResult>(`/api/v1/nodes/${nodeId}/proxies/${port}/check`, {
+        method: 'POST',
+      });
+      setCheckResult(res);
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Kiểm tra thất bại');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleIssueRotateLink = async (port: number) => {
+    try {
+      const res = await apiFetch<{ url: string; post_url: string }>(`/api/v1/nodes/${nodeId}/proxies/${port}/rotate-link`, {
+        method: 'POST',
+      });
+      setRotateLinkInfo({ port, url: res.url, post_url: res.post_url });
+      await loadAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Không tạo được Quick Rotate Link');
+    }
+  };
+
+  const handleSaveDNS = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await apiFetch(`/api/v1/nodes/${nodeId}/dns`, {
+        method: 'PUT',
+        body: { domain_id: dnsDomainId, subdomain: dnsSub },
+      });
+      notify('ok', 'Đã cập nhật Subdomain & Cloudflare A Record (TTL 60s, Gray Cloud)');
+      await loadAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Cập nhật DNS thất bại');
+    }
+  };
+
+  const handleSaveQuota = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await apiFetch(`/api/v1/nodes/${nodeId}`, {
+        method: 'PATCH',
+        body: { port_start: Number(portStart), max_proxies: Number(maxProxies) },
+      });
+      notify('ok', 'Đã cập nhật Quota port cho Node');
+      await loadAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Cập nhật Quota thất bại');
+    }
+  };
+
+  const handleGenerateRestore = async () => {
+    try {
+      const res = await apiFetch<{ restore_token: string; command: string }>(`/api/v1/nodes/${nodeId}/restore-token`, {
+        method: 'POST',
+      });
+      setRestoreInfo(res);
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Không tạo được Restore Token');
+    }
+  };
+
+  const handleLoadLogs = async () => {
+    try {
+      const res = await apiFetch<RotationLog[]>(`/api/v1/nodes/${nodeId}/logs?limit=50`);
+      setLogs(res);
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Node phải online để xem rotation logs');
+    }
+  };
+
+  const handleSync = async () => {
+    setBusy(true);
+    try {
+      await apiFetch(`/api/v1/nodes/${nodeId}/sync`, { method: 'POST' });
+      notify('ok', 'Đã đồng bộ Outbox/Snapshot từ Node');
+      await loadAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Đồng bộ thất bại');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteNode = async () => {
+    if (!confirm('Xóa hoàn toàn Node này khỏi Central Hub? (Dữ liệu local trên VPS không bị xóa)')) return;
+    await apiFetch(`/api/v1/nodes/${nodeId}`, { method: 'DELETE' });
+    onBack();
+  };
+
+  const filtered = proxies.filter((p) => {
+    if (!search.trim()) return true;
+    const q = search.toLowerCase();
+    return (
+      String(p.port).includes(q) ||
+      p.username.toLowerCase().includes(q) ||
+      p.egress_ip.toLowerCase().includes(q) ||
+      p.protocol.toLowerCase().includes(q)
+    );
+  });
+
+  const toggleSelect = (port: number) => {
+    setSelectedPorts((prev) => (prev.includes(port) ? prev.filter((x) => x !== port) : [...prev, port]));
+  };
+
+  if (!node) {
+    return <div className="text-slate-400">Đang tải thông tin Node...</div>;
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-3">
+          <button
+            onClick={onBack}
+            className="rounded-lg border border-slate-800 bg-slate-900 hover:bg-slate-800 p-2 text-slate-300 cursor-pointer"
+          >
+            <ArrowLeft className="h-4 w-4" />
+          </button>
+          <div>
+            <div className="flex items-center gap-2.5">
+              <h2 className="text-2xl font-bold text-white">{node.name}</h2>
+              <span
+                className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${
+                  node.online
+                    ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                    : 'bg-slate-800 text-slate-400'
+                }`}
+              >
+                {node.online ? 'Online' : 'Offline (chỉ đọc Mirror)'}
+              </span>
+            </div>
+            <p className="text-xs text-slate-400 font-mono mt-0.5">
+              ID: {node.id} · Driver: {node.driver} · IPv4: {node.ipv4_public || '—'} · Subnet: {node.ipv6_subnet || '—'} · Rev: #{node.last_applied_rev}
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={() => void handleSync()}
+            disabled={!node.online || busy}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 px-3 py-2 text-xs text-slate-200 cursor-pointer"
+          >
+            <RefreshCw className="h-3.5 w-3.5" /> Sync
+          </button>
+          <button
+            onClick={() => void handleLoadLogs()}
+            disabled={!node.online}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 px-3 py-2 text-xs text-slate-200 cursor-pointer"
+          >
+            Lịch sử xoay
+          </button>
+          <button
+            onClick={() => void handleGenerateRestore()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 px-3 py-2 text-xs text-amber-300 cursor-pointer"
+          >
+            <KeyRound className="h-3.5 w-3.5" /> Restore Token
+          </button>
+          <button
+            onClick={() => void handleDeleteNode()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 px-3 py-2 text-xs text-rose-300 cursor-pointer"
+          >
+            <Trash2 className="h-3.5 w-3.5" /> Xóa Node
+          </button>
+        </div>
+      </div>
+
+      {msg && (
+        <div
+          className={`rounded-xl border px-4 py-3 text-sm ${
+            msg.type === 'ok'
+              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+              : 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+          }`}
+        >
+          {msg.text}
+        </div>
+      )}
+
+      {/* Node Config Cards: DNS + Quota */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <form onSubmit={handleSaveDNS} className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
+          <div className="flex items-center gap-2 text-sm font-semibold text-white">
+            <Globe className="h-4 w-4 text-emerald-400" />
+            Cloudflare Auto-DDNS (Gray Cloud, TTL 60s)
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <input
+              type="text"
+              placeholder="Subdomain (vd: sg01)"
+              value={dnsSub}
+              onChange={(e) => setDnsSub(e.target.value)}
+              className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+            />
+            <select
+              value={dnsDomainId}
+              onChange={(e) => setDnsDomainId(e.target.value)}
+              className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+            >
+              <option value="">-- Bỏ gán tên miền --</option>
+              {domains.map((d) => (
+                <option key={d.id} value={d.id}>
+                  .{d.zone_name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="submit"
+              className="rounded-lg bg-slate-800 hover:bg-slate-700 px-3 py-2 text-xs font-medium text-white cursor-pointer"
+            >
+              Lưu Subdomain
+            </button>
+          </div>
+          {node.fqdn && (
+            <div className="text-xs text-emerald-400 font-mono">
+              FQDN hiện tại: {node.fqdn} → {node.ipv4_public || '(chờ IPv4)'}
+            </div>
+          )}
+        </form>
+
+        <form onSubmit={handleSaveQuota} className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
+          <div className="text-sm font-semibold text-white">
+            Hạn mức Port (Quota: {node.proxy_count}/{node.max_proxies})
+          </div>
+          <div className="grid grid-cols-3 gap-2.5">
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">Port bắt đầu</label>
+              <input
+                type="number"
+                value={portStart}
+                onChange={(e) => setPortStart(Number(e.target.value))}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">Max Proxies</label>
+              <input
+                type="number"
+                value={maxProxies}
+                onChange={(e) => setMaxProxies(Number(e.target.value))}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+              />
+            </div>
+            <div className="flex items-end">
+              <button
+                type="submit"
+                disabled={!node.online}
+                className="w-full rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 px-3 py-2 text-xs font-medium text-white cursor-pointer"
+              >
+                Cập nhật Quota
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+
+      {/* Proxies Action Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <input
+            type="text"
+            placeholder="Tìm port, user, IPv6..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white w-60"
+          />
+          <button
+            onClick={() => setShowPass(!showPass)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-300 cursor-pointer"
+          >
+            {showPass ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+            {showPass ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {selectedPorts.length > 0 && (
+            <>
+              <button
+                onClick={() => void handleRotate(selectedPorts, false, false)}
+                disabled={!node.online || busy}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-40 px-3 py-2 text-xs font-semibold text-white cursor-pointer"
+              >
+                <RotateCw className="h-3.5 w-3.5" /> Xoay {selectedPorts.length} port
+              </button>
+              <button
+                onClick={() => void handleDeletePorts(selectedPorts)}
+                disabled={!node.online || busy}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-40 px-3 py-2 text-xs font-semibold text-white cursor-pointer"
+              >
+                <Trash2 className="h-3.5 w-3.5" /> Xóa {selectedPorts.length}
+              </button>
+            </>
+          )}
+          <button
+            onClick={() => void handleRotate([], true, false)}
+            disabled={!node.online || busy || proxies.length === 0}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 disabled:opacity-40 px-3 py-2 text-xs font-medium text-sky-300 cursor-pointer"
+          >
+            <RotateCw className="h-3.5 w-3.5" /> Xoay tất cả
+          </button>
+          <button
+            onClick={() => setShowBulk(true)}
+            disabled={!node.online}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 px-3.5 py-2 text-xs font-semibold text-white cursor-pointer"
+          >
+            <Plus className="h-3.5 w-3.5" /> Tạo Proxy
+          </button>
+        </div>
+      </div>
+
+      {/* Proxies Table */}
+      <div className="rounded-xl border border-slate-800 bg-slate-900/70 overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-slate-950/60 uppercase text-slate-400">
+              <tr>
+                <th className="px-3 py-3 w-8">
+                  <input
+                    type="checkbox"
+                    checked={filtered.length > 0 && selectedPorts.length === filtered.length}
+                    onChange={(e) => setSelectedPorts(e.target.checked ? filtered.map((p) => p.port) : [])}
+                  />
+                </th>
+                <th className="px-3 py-3">Port</th>
+                <th className="px-3 py-3">Giao thức</th>
+                <th className="px-3 py-3">Tài khoản</th>
+                <th className="px-3 py-3">Egress IP (Gen)</th>
+                <th className="px-3 py-3">Conns / Traffic</th>
+                <th className="px-3 py-3 text-right">Thao tác</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/80">
+              {filtered.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="px-4 py-8 text-center text-slate-400">
+                    Chưa có proxy nào trên Node này. Nhấn <strong>Tạo Proxy</strong> để cấp phát.
+                  </td>
+                </tr>
+              ) : (
+                filtered.map((p) => (
+                  <tr key={p.port} className="hover:bg-slate-800/30">
+                    <td className="px-3 py-2.5">
+                      <input
+                        type="checkbox"
+                        checked={selectedPorts.includes(p.port)}
+                        onChange={() => toggleSelect(p.port)}
+                      />
+                    </td>
+                    <td className="px-3 py-2.5 font-mono font-semibold text-white">{p.port}</td>
+                    <td className="px-3 py-2.5">
+                      <span className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-sky-300 uppercase">
+                        {p.protocol}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2.5 font-mono text-slate-300">
+                      {p.username}:{showPass ? p.password || '' : '••••••••'}
+                    </td>
+                    <td className="px-3 py-2.5 font-mono text-emerald-300">
+                      <div>{p.egress_ip}</div>
+                      <span className="text-[10px] text-slate-500">
+                        {p.egress_family} · gen #{p.generation} {p.ipv4_fallback ? '· -64' : '· v6-only'}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2.5 text-slate-300">
+                      {p.active_conns} conn · ↓{formatBytes(p.bytes_out)} ↑{formatBytes(p.bytes_in)}
+                    </td>
+                    <td className="px-3 py-2.5 text-right space-x-1.5 whitespace-nowrap">
+                      <button
+                        onClick={() => void handleRotate([p.port], false, false)}
+                        disabled={!node.online || busy}
+                        title="Xoay IPv6 (<5ms)"
+                        className="rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 p-1.5 text-sky-300 cursor-pointer"
+                      >
+                        <RotateCw className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        onClick={() => void handleIssueRotateLink(p.port)}
+                        title="Tạo Quick Rotate Link"
+                        className="rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 p-1.5 text-amber-300 cursor-pointer"
+                      >
+                        <Link2 className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        onClick={() => void handleCheck(p.port)}
+                        disabled={!node.online || busy}
+                        title="Kiểm tra 2 chiều (Egress + Reachability)"
+                        className="rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 p-1.5 text-emerald-300 cursor-pointer"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        onClick={() => void handleDeletePorts([p.port])}
+                        disabled={!node.online || busy}
+                        title="Xóa port"
+                        className="rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 p-1.5 text-rose-400 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Bulk Create Modal */}
+      {showBulk && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
+            <h3 className="text-lg font-bold text-white mb-4">Tạo Proxy hàng loạt trên {node.name}</h3>
+            <form onSubmit={handleBulkCreate} className="space-y-3">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Số lượng</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={node.max_proxies - node.proxy_count}
+                    value={bulkCount}
+                    onChange={(e) => setBulkCount(Number(e.target.value))}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Giao thức</label>
+                  <select
+                    value={bulkProto}
+                    onChange={(e) => setBulkProto(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  >
+                    <option value="mixed">Mixed (SOCKS5 + SOCKS4 + HTTP)</option>
+                    <option value="socks5">SOCKS5</option>
+                    <option value="http">HTTP/HTTPS</option>
+                    <option value="socks4">SOCKS4/4a</option>
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Tiền tố Username</label>
+                  <input
+                    type="text"
+                    value={bulkUser}
+                    onChange={(e) => setBulkUser(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Chế độ tạo IPv6</label>
+                  <select
+                    value={bulkMode}
+                    onChange={(e) => setBulkMode(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  >
+                    <option value="random">Random (khuyên dùng)</option>
+                    <option value="sequential">Sequential</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Mật khẩu chung (để trống nếu tự sinh)</label>
+                <input
+                  type="text"
+                  disabled={bulkRandPass}
+                  value={bulkPass}
+                  onChange={(e) => setBulkPass(e.target.value)}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white disabled:opacity-40"
+                />
+                <label className="mt-2 inline-flex items-center gap-2 text-xs text-slate-300">
+                  <input type="checkbox" checked={bulkRandPass} onChange={(e) => setBulkRandPass(e.target.checked)} />
+                  Random mật khẩu riêng cho mỗi port
+                </label>
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Tự xoay IPv6 định kỳ (phút, 0 = tắt)</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={bulkAutoRot}
+                  onChange={(e) => setBulkAutoRot(Number(e.target.value))}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-3">
+                <button
+                  type="button"
+                  onClick={() => setShowBulk(false)}
+                  className="rounded-lg border border-slate-700 px-4 py-2 text-sm text-slate-300 cursor-pointer"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="rounded-lg bg-emerald-600 hover:bg-emerald-500 px-4 py-2 text-sm font-semibold text-white cursor-pointer"
+                >
+                  {busy ? 'Đang tạo...' : 'Tạo ngay'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Quick Rotate Link Modal */}
+      {rotateLinkInfo && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4">
+            <h3 className="text-lg font-bold text-white">Quick Rotate Link — Port {rotateLinkInfo.port}</h3>
+            <p className="text-xs text-slate-400">
+              Token 128-bit (Hub chỉ lưu SHA-256), cooldown 15s, chống bot preview, phản hồi không lộ mật khẩu.
+            </p>
+            <div>
+              <div className="text-xs text-slate-400 mb-1">GET Link (kèm ?go=1):</div>
+              <div className="flex gap-2">
+                <code className="flex-1 rounded bg-slate-950 border border-slate-800 p-2 text-xs text-emerald-300 break-all">
+                  {rotateLinkInfo.url}
+                </code>
+                <button
+                  onClick={() => void navigator.clipboard.writeText(rotateLinkInfo.url)}
+                  className="rounded border border-slate-700 px-2.5 text-slate-300 hover:bg-slate-800 cursor-pointer"
+                >
+                  <Copy className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+            <div>
+              <div className="text-xs text-slate-400 mb-1">POST Webhook:</div>
+              <code className="block rounded bg-slate-950 border border-slate-800 p-2 text-xs text-sky-300 break-all">
+                curl -X POST {rotateLinkInfo.post_url}
+              </code>
+            </div>
+            <div className="flex justify-end">
+              <button
+                onClick={() => setRotateLinkInfo(null)}
+                className="rounded-lg bg-slate-800 px-4 py-2 text-sm text-white cursor-pointer"
+              >
+                Đóng
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Restore Token Modal */}
+      {restoreInfo && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4">
+            <h3 className="text-lg font-bold text-white">Khôi phục Node sang VPS mới (--restore-from-hub)</h3>
+            <p className="text-xs text-slate-400">
+              Restore Token dùng 1 lần (hết hạn 1 giờ). Nếu VPS mới có prefix /64 khác, v6node giữ nguyên toàn bộ port + user:pass và tự sinh lại IPv6 trong prefix mới.
+            </p>
+            <pre className="rounded-lg bg-slate-950 border border-slate-800 p-3 text-xs text-amber-300 whitespace-pre-wrap">
+              {restoreInfo.command}
+            </pre>
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => void navigator.clipboard.writeText(restoreInfo.command)}
+                className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-200 cursor-pointer"
+              >
+                Copy lệnh
+              </button>
+              <button
+                onClick={() => setRestoreInfo(null)}
+                className="rounded-lg bg-slate-800 px-4 py-2 text-xs text-white cursor-pointer"
+              >
+                Đóng
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Dual Check Result Modal */}
+      {checkResult && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-3 text-sm">
+            <h3 className="text-lg font-bold text-white">Kết quả Kiểm tra 2 chiều — Port {checkResult.port}</h3>
+            <div className="space-y-1.5 text-xs font-mono">
+              <div>Expected IP: <span className="text-slate-200">{checkResult.expected_egress_ip}</span></div>
+              <div>Observed IP: <span className="text-emerald-300">{checkResult.observed_egress_ip || '—'}</span></div>
+              <div>Egress OK: <span className={checkResult.egress_ok ? 'text-emerald-400' : 'text-rose-400'}>{String(checkResult.egress_ok)} ({checkResult.egress_latency_ms}ms)</span></div>
+              {checkResult.egress_error && <div className="text-rose-400">Egress Err: {checkResult.egress_error}</div>}
+              <div>Hub Reachable: <span className={checkResult.reachable_from_hub ? 'text-emerald-400' : 'text-rose-400'}>{String(checkResult.reachable_from_hub ?? 'n/a')} ({checkResult.reach_latency_ms ?? 0}ms)</span></div>
+              {checkResult.reach_error && <div className="text-rose-400">Reach Err: {checkResult.reach_error}</div>}
+            </div>
+            <div className="flex justify-end pt-2">
+              <button onClick={() => setCheckResult(null)} className="rounded-lg bg-slate-800 px-4 py-2 text-xs text-white cursor-pointer">
+                Đóng
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Rotation Logs Modal */}
+      {logs && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="w-full max-w-2xl rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-3">
+            <h3 className="text-lg font-bold text-white">Lịch sử xoay IPv6 gần nhất ({node.name})</h3>
+            <div className="max-h-80 overflow-y-auto border border-slate-800 rounded-lg">
+              <table className="w-full text-xs text-left">
+                <thead className="bg-slate-950 text-slate-400">
+                  <tr>
+                    <th className="px-3 py-2">Thời gian</th>
+                    <th className="px-3 py-2">Port</th>
+                    <th className="px-3 py-2">IP cũ → IP mới</th>
+                    <th className="px-3 py-2">Lý do</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800 font-mono">
+                  {logs.map((l) => (
+                    <tr key={l.id}>
+                      <td className="px-3 py-2 text-slate-400">{new Date(l.created_at).toLocaleString('vi-VN')}</td>
+                      <td className="px-3 py-2 text-white">{l.port}</td>
+                      <td className="px-3 py-2 text-emerald-300">{l.old_ip} → {l.new_ip}</td>
+                      <td className="px-3 py-2 text-slate-300">{l.reason}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="flex justify-end">
+              <button onClick={() => setLogs(null)} className="rounded-lg bg-slate-800 px-4 py-2 text-xs text-white cursor-pointer">
+                Đóng
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

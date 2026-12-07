@@ -1,0 +1,687 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"time"
+
+	"github.com/google/uuid"
+
+	"v6node/internal/model"
+)
+
+const nodeInitSQL = `
+CREATE TABLE IF NOT EXISTS node_meta (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS proxies (
+	port INTEGER PRIMARY KEY,
+	protocol TEXT NOT NULL DEFAULT 'socks5',
+	username TEXT NOT NULL DEFAULT '',
+	password TEXT NOT NULL DEFAULT '',
+	egress_ip TEXT NOT NULL DEFAULT '',
+	egress_family TEXT NOT NULL DEFAULT 'ipv6',
+	ipv4_fallback INTEGER NOT NULL DEFAULT 1,
+	shared_base INTEGER NOT NULL DEFAULT 0,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	auto_rotate_min INTEGER NOT NULL DEFAULT 0,
+	generation INTEGER NOT NULL DEFAULT 1,
+	note TEXT NOT NULL DEFAULT '',
+	last_rotated_at TEXT,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS managed_addrs (
+	ip TEXT PRIMARY KEY,
+	port INTEGER NOT NULL DEFAULT 0,
+	state TEXT NOT NULL,
+	delete_at TEXT,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS port_credentials_history (
+	port INTEGER PRIMARY KEY,
+	username TEXT NOT NULL,
+	password TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rotation_logs (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	port INTEGER NOT NULL,
+	old_ip TEXT NOT NULL,
+	new_ip TEXT NOT NULL,
+	reason TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rotation_logs_port_created ON rotation_logs(port, created_at);
+CREATE INDEX IF NOT EXISTS idx_rotation_logs_created ON rotation_logs(created_at);
+
+CREATE TABLE IF NOT EXISTS outbox (
+	rev INTEGER PRIMARY KEY,
+	db_epoch TEXT NOT NULL,
+	event_type TEXT NOT NULL,
+	payload TEXT NOT NULL,
+	created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	actor TEXT NOT NULL,
+	action TEXT NOT NULL,
+	detail TEXT NOT NULL,
+	created_at TEXT NOT NULL
+);
+`
+
+// NodeRepo manages all SQLite state for a VPS Node.
+type NodeRepo struct {
+	db      *sql.DB
+	dbEpoch string
+}
+
+// OpenNodeRepo opens and migrates the Node SQLite database.
+func OpenNodeRepo(path string) (*NodeRepo, error) {
+	sqldb, err := OpenSQLite(path)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := sqldb.Exec(nodeInitSQL); err != nil {
+		_ = sqldb.Close()
+		return nil, fmt.Errorf("migrate node db: %w", err)
+	}
+	r := &NodeRepo{db: sqldb}
+	epoch, err := r.ensureMeta(context.Background(), "db_epoch", uuid.NewString())
+	if err != nil {
+		_ = sqldb.Close()
+		return nil, err
+	}
+	r.dbEpoch = epoch
+	if _, err := r.ensureMeta(context.Background(), "rev", "0"); err != nil {
+		_ = sqldb.Close()
+		return nil, err
+	}
+	return r, nil
+}
+
+func (r *NodeRepo) DB() *sql.DB     { return r.db }
+func (r *NodeRepo) DBEpoch() string { return r.dbEpoch }
+func (r *NodeRepo) Close() error    { return r.db.Close() }
+
+func (r *NodeRepo) ensureMeta(ctx context.Context, key, defaultVal string) (string, error) {
+	var val string
+	err := r.db.QueryRowContext(ctx, `SELECT value FROM node_meta WHERE key = ?`, key).Scan(&val)
+	if err == nil {
+		return val, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	_, err = r.db.ExecContext(ctx, `INSERT INTO node_meta(key, value) VALUES(?, ?)`, key, defaultVal)
+	return defaultVal, err
+}
+
+func (r *NodeRepo) GetMeta(ctx context.Context, key string) (string, error) {
+	var val string
+	err := r.db.QueryRowContext(ctx, `SELECT value FROM node_meta WHERE key = ?`, key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return val, err
+}
+
+func (r *NodeRepo) SetMeta(ctx context.Context, key, val string) error {
+	_, err := r.db.ExecContext(ctx,
+		`INSERT INTO node_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+		key, val,
+	)
+	return err
+}
+
+func (r *NodeRepo) CurrentRev(ctx context.Context) (int64, error) {
+	v, err := r.GetMeta(ctx, "rev")
+	if err != nil || v == "" {
+		return 0, err
+	}
+	return strconv.ParseInt(v, 10, 64)
+}
+
+func (r *NodeRepo) nextRevTx(ctx context.Context, tx *sql.Tx) (int64, error) {
+	var s string
+	if err := tx.QueryRowContext(ctx, `SELECT value FROM node_meta WHERE key = 'rev'`).Scan(&s); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			s = "0"
+		} else {
+			return 0, err
+		}
+	}
+	cur, _ := strconv.ParseInt(s, 10, 64)
+	next := cur + 1
+	_, err := tx.ExecContext(ctx,
+		`INSERT INTO node_meta(key, value) VALUES('rev', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+		strconv.FormatInt(next, 10),
+	)
+	return next, err
+}
+
+func (r *NodeRepo) appendOutboxTx(ctx context.Context, tx *sql.Tx, eventType string, payload any) (int64, error) {
+	rev, err := r.nextRevTx(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return 0, err
+	}
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO outbox(rev, db_epoch, event_type, payload, created_at) VALUES(?, ?, ?, ?, ?)`,
+		rev, r.dbEpoch, eventType, string(b), time.Now().UTC().Format(time.RFC3339Nano),
+	)
+	return rev, err
+}
+
+// UpsertProxy writes a proxy, updates Credential Vault, and appends an outbox event in one TX.
+func (r *NodeRepo) UpsertProxy(ctx context.Context, p model.Proxy) (int64, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	now := time.Now().UTC()
+	if p.CreatedAt.IsZero() {
+		p.CreatedAt = now
+	}
+	p.UpdatedAt = now
+	if p.Generation <= 0 {
+		p.Generation = 1
+	}
+
+	if err := upsertProxyTx(ctx, tx, p); err != nil {
+		return 0, err
+	}
+	rev, err := r.appendOutboxTx(ctx, tx, model.EventProxyUpsert, p)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return rev, nil
+}
+
+// UpsertProxiesBatch writes multiple proxies and their outbox events in a single atomic SQLite TX.
+func (r *NodeRepo) UpsertProxiesBatch(ctx context.Context, proxies []model.Proxy) (int64, error) {
+	if len(proxies) == 0 {
+		return r.CurrentRev(ctx)
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	now := time.Now().UTC()
+	var lastRev int64
+	for i := range proxies {
+		if proxies[i].CreatedAt.IsZero() {
+			proxies[i].CreatedAt = now
+		}
+		proxies[i].UpdatedAt = now
+		if proxies[i].Generation <= 0 {
+			proxies[i].Generation = 1
+		}
+		if err := upsertProxyTx(ctx, tx, proxies[i]); err != nil {
+			return 0, err
+		}
+		lastRev, err = r.appendOutboxTx(ctx, tx, model.EventProxyUpsert, proxies[i])
+		if err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return lastRev, nil
+}
+
+func upsertProxyTx(ctx context.Context, tx *sql.Tx, p model.Proxy) error {
+	var lastRot any
+	if p.LastRotatedAt != nil {
+		lastRot = p.LastRotatedAt.UTC().Format(time.RFC3339Nano)
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO proxies(
+			port, protocol, username, password, egress_ip, egress_family,
+			ipv4_fallback, shared_base, enabled, auto_rotate_min, generation,
+			note, last_rotated_at, created_at, updated_at
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(port) DO UPDATE SET
+			protocol=excluded.protocol,
+			username=excluded.username,
+			password=excluded.password,
+			egress_ip=excluded.egress_ip,
+			egress_family=excluded.egress_family,
+			ipv4_fallback=excluded.ipv4_fallback,
+			shared_base=excluded.shared_base,
+			enabled=excluded.enabled,
+			auto_rotate_min=excluded.auto_rotate_min,
+			generation=excluded.generation,
+			note=excluded.note,
+			last_rotated_at=excluded.last_rotated_at,
+			updated_at=excluded.updated_at
+	`,
+		p.Port, p.Protocol, p.Username, p.Password, p.EgressIP, p.EgressFamily,
+		boolInt(p.IPv4Fallback), boolInt(p.SharedBase), boolInt(p.Enabled),
+		p.AutoRotateMin, p.Generation, p.Note, lastRot,
+		p.CreatedAt.UTC().Format(time.RFC3339Nano),
+		p.UpdatedAt.UTC().Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		return err
+	}
+	// Update Credential Vault (last user:pass per port)
+	if p.Username != "" {
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO port_credentials_history(port, username, password, updated_at)
+			VALUES(?, ?, ?, ?)
+			ON CONFLICT(port) DO UPDATE SET
+				username=excluded.username,
+				password=excluded.password,
+				updated_at=excluded.updated_at
+		`, p.Port, p.Username, p.Password, p.UpdatedAt.UTC().Format(time.RFC3339Nano))
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// DeleteProxy removes a proxy and records a proxy.delete outbox event atomically.
+func (r *NodeRepo) DeleteProxy(ctx context.Context, port int) (int64, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM proxies WHERE port = ?`, port)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return r.CurrentRev(ctx)
+	}
+	rev, err := r.appendOutboxTx(ctx, tx, model.EventProxyDelete, map[string]int{"port": port})
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return rev, nil
+}
+
+// GetProxy returns a single proxy by port.
+func (r *NodeRepo) GetProxy(ctx context.Context, port int) (*model.Proxy, error) {
+	row := r.db.QueryRowContext(ctx, `
+		SELECT port, protocol, username, password, egress_ip, egress_family,
+		       ipv4_fallback, shared_base, enabled, auto_rotate_min, generation,
+		       note, last_rotated_at, created_at, updated_at
+		FROM proxies WHERE port = ?
+	`, port)
+	p, err := scanProxy(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+// ListProxies returns all proxies ordered by port ascending.
+func (r *NodeRepo) ListProxies(ctx context.Context) ([]model.Proxy, error) {
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT port, protocol, username, password, egress_ip, egress_family,
+		       ipv4_fallback, shared_base, enabled, auto_rotate_min, generation,
+		       note, last_rotated_at, created_at, updated_at
+		FROM proxies ORDER BY port ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Proxy
+	for rows.Next() {
+		p, err := scanProxy(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// SnapshotAllProxies captures a consistent WAL read-TX snapshot of (db_epoch, rev, all proxies).
+func (r *NodeRepo) SnapshotAllProxies(ctx context.Context) (string, int64, []model.Proxy, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return "", 0, nil, err
+	}
+	defer tx.Rollback()
+
+	var revStr string
+	if err := tx.QueryRowContext(ctx, `SELECT value FROM node_meta WHERE key = 'rev'`).Scan(&revStr); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", 0, nil, err
+	}
+	rev, _ := strconv.ParseInt(revStr, 10, 64)
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT port, protocol, username, password, egress_ip, egress_family,
+		       ipv4_fallback, shared_base, enabled, auto_rotate_min, generation,
+		       note, last_rotated_at, created_at, updated_at
+		FROM proxies ORDER BY port ASC
+	`)
+	if err != nil {
+		return "", 0, nil, err
+	}
+	defer rows.Close()
+
+	var out []model.Proxy
+	for rows.Next() {
+		p, err := scanProxy(rows)
+		if err != nil {
+			return "", 0, nil, err
+		}
+		out = append(out, p)
+	}
+	return r.dbEpoch, rev, out, rows.Err()
+}
+
+// RecordRotation updates proxy egress_ip/generation, appends rotation_logs & outbox atomically.
+func (r *NodeRepo) RecordRotation(ctx context.Context, p model.Proxy, oldIP, reason string) (int64, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	now := time.Now().UTC()
+	p.LastRotatedAt = &now
+	p.UpdatedAt = now
+	if err := upsertProxyTx(ctx, tx, p); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO rotation_logs(port, old_ip, new_ip, reason, created_at) VALUES(?, ?, ?, ?, ?)`,
+		p.Port, oldIP, p.EgressIP, reason, now.Format(time.RFC3339Nano),
+	); err != nil {
+		return 0, err
+	}
+	rev, err := r.appendOutboxTx(ctx, tx, model.EventProxyUpsert, p)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return rev, nil
+}
+
+// GetCredentialHistory fetches last saved credentials for a port (Credential Vault).
+func (r *NodeRepo) GetCredentialHistory(ctx context.Context, port int) (*model.CredentialHistory, error) {
+	var c model.CredentialHistory
+	var updated string
+	err := r.db.QueryRowContext(ctx,
+		`SELECT port, username, password, updated_at FROM port_credentials_history WHERE port = ?`, port,
+	).Scan(&c.Port, &c.Username, &c.Password, &updated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	c.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
+	return &c, nil
+}
+
+// ListCredentialHistory returns all saved port credentials.
+func (r *NodeRepo) ListCredentialHistory(ctx context.Context) ([]model.CredentialHistory, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT port, username, password, updated_at FROM port_credentials_history ORDER BY port ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.CredentialHistory
+	for rows.Next() {
+		var c model.CredentialHistory
+		var updated string
+		if err := rows.Scan(&c.Port, &c.Username, &c.Password, &updated); err != nil {
+			return nil, err
+		}
+		c.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// ManagedAddrStore implementation (netmgr.ManagedAddrStore)
+func (r *NodeRepo) ListManagedAddrs(ctx context.Context) ([]model.ManagedAddr, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT ip, port, state, delete_at, created_at, updated_at FROM managed_addrs`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.ManagedAddr
+	for rows.Next() {
+		var m model.ManagedAddr
+		var delAt sql.NullString
+		var created, updated string
+		if err := rows.Scan(&m.IP, &m.Port, &m.State, &delAt, &created, &updated); err != nil {
+			return nil, err
+		}
+		if delAt.Valid && delAt.String != "" {
+			if t, err := time.Parse(time.RFC3339Nano, delAt.String); err == nil {
+				m.DeleteAt = &t
+			}
+		}
+		m.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
+		m.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (r *NodeRepo) UpsertManagedAddr(ctx context.Context, addr model.ManagedAddr) error {
+	var delAt any
+	if addr.DeleteAt != nil {
+		delAt = addr.DeleteAt.UTC().Format(time.RFC3339Nano)
+	}
+	now := time.Now().UTC()
+	if addr.CreatedAt.IsZero() {
+		addr.CreatedAt = now
+	}
+	if addr.UpdatedAt.IsZero() {
+		addr.UpdatedAt = now
+	}
+	_, err := r.db.ExecContext(ctx, `
+		INSERT INTO managed_addrs(ip, port, state, delete_at, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?)
+		ON CONFLICT(ip) DO UPDATE SET
+			port=excluded.port,
+			state=excluded.state,
+			delete_at=excluded.delete_at,
+			updated_at=excluded.updated_at
+	`, addr.IP, addr.Port, addr.State, delAt,
+		addr.CreatedAt.UTC().Format(time.RFC3339Nano),
+		addr.UpdatedAt.UTC().Format(time.RFC3339Nano),
+	)
+	return err
+}
+
+func (r *NodeRepo) DeleteManagedAddr(ctx context.Context, ip string) error {
+	_, err := r.db.ExecContext(ctx, `DELETE FROM managed_addrs WHERE ip = ?`, ip)
+	return err
+}
+
+// Outbox operations for Hub mirror replication
+func (r *NodeRepo) FetchOutboxSince(ctx context.Context, sinceRev int64, limit int) ([]model.OutboxEvent, bool, error) {
+	if limit <= 0 {
+		limit = 500
+	}
+	// If outbox has a gap (earliest rev > sinceRev + 1) when sinceRev > 0, tell Hub to snapshot.
+	curRev, err := r.CurrentRev(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	if sinceRev > curRev {
+		return nil, true, nil
+	}
+	if sinceRev < curRev {
+		var minRev sql.NullInt64
+		if err := r.db.QueryRowContext(ctx, `SELECT MIN(rev) FROM outbox`).Scan(&minRev); err != nil {
+			return nil, false, err
+		}
+		if !minRev.Valid || minRev.Int64 > sinceRev+1 {
+			return nil, true, nil
+		}
+	}
+
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT rev, db_epoch, event_type, payload, created_at FROM outbox WHERE rev > ? ORDER BY rev ASC LIMIT ?`,
+		sinceRev, limit,
+	)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+
+	var events []model.OutboxEvent
+	for rows.Next() {
+		var e model.OutboxEvent
+		var payloadStr, created string
+		if err := rows.Scan(&e.Rev, &e.DBEpoch, &e.EventType, &payloadStr, &created); err != nil {
+			return nil, false, err
+		}
+		e.Payload = json.RawMessage(payloadStr)
+		e.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
+		events = append(events, e)
+	}
+	return events, false, rows.Err()
+}
+
+// PruneOutbox deletes outbox rows acknowledged by Hub (rev <= ackRev).
+func (r *NodeRepo) PruneOutbox(ctx context.Context, ackRev int64) error {
+	_, err := r.db.ExecContext(ctx, `DELETE FROM outbox WHERE rev <= ?`, ackRev)
+	return err
+}
+
+// ListRotationLogs returns recent rotation history (optionally filtered by port).
+func (r *NodeRepo) ListRotationLogs(ctx context.Context, port int, limit int) ([]model.RotationLog, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	var rows *sql.Rows
+	var err error
+	if port > 0 {
+		rows, err = r.db.QueryContext(ctx,
+			`SELECT id, port, old_ip, new_ip, reason, created_at FROM rotation_logs WHERE port = ? ORDER BY id DESC LIMIT ?`,
+			port, limit,
+		)
+	} else {
+		rows, err = r.db.QueryContext(ctx,
+			`SELECT id, port, old_ip, new_ip, reason, created_at FROM rotation_logs ORDER BY id DESC LIMIT ?`,
+			limit,
+		)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.RotationLog
+	for rows.Next() {
+		var l model.RotationLog
+		var created string
+		if err := rows.Scan(&l.ID, &l.Port, &l.OldIP, &l.NewIP, &l.Reason, &created); err != nil {
+			return nil, err
+		}
+		l.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+// PruneRotationLogs enforces M6 retention: 7 days max and at most 100 rows per port.
+func (r *NodeRepo) PruneRotationLogs(ctx context.Context) error {
+	cutoff := time.Now().UTC().Add(-7 * 24 * time.Hour).Format(time.RFC3339Nano)
+	if _, err := r.db.ExecContext(ctx, `DELETE FROM rotation_logs WHERE created_at < ?`, cutoff); err != nil {
+		return err
+	}
+	// Keep at most 100 newest rows per port
+	_, err := r.db.ExecContext(ctx, `
+		DELETE FROM rotation_logs
+		WHERE id IN (
+			SELECT id FROM (
+				SELECT id, ROW_NUMBER() OVER (PARTITION BY port ORDER BY id DESC) AS rn
+				FROM rotation_logs
+			) WHERE rn > 100
+		)
+	`)
+	return err
+}
+
+// RecordAudit logs a local administrative action (e.g. --force-local quota override).
+func (r *NodeRepo) RecordAudit(ctx context.Context, actor, action, detail string) error {
+	_, err := r.db.ExecContext(ctx,
+		`INSERT INTO audit_logs(actor, action, detail, created_at) VALUES(?, ?, ?, ?)`,
+		actor, action, detail, time.Now().UTC().Format(time.RFC3339Nano),
+	)
+	return err
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanProxy(s rowScanner) (model.Proxy, error) {
+	var p model.Proxy
+	var v4fb, shared, enabled int
+	var lastRot sql.NullString
+	var created, updated string
+	err := s.Scan(
+		&p.Port, &p.Protocol, &p.Username, &p.Password, &p.EgressIP, &p.EgressFamily,
+		&v4fb, &shared, &enabled, &p.AutoRotateMin, &p.Generation,
+		&p.Note, &lastRot, &created, &updated,
+	)
+	if err != nil {
+		return p, err
+	}
+	p.IPv4Fallback = v4fb != 0
+	p.SharedBase = shared != 0
+	p.Enabled = enabled != 0
+	if lastRot.Valid && lastRot.String != "" {
+		if t, err := time.Parse(time.RFC3339Nano, lastRot.String); err == nil {
+			p.LastRotatedAt = &t
+		}
+	}
+	p.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
+	p.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
+	return p, nil
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

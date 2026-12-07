@@ -1,0 +1,1171 @@
+package hub
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"v6node/internal/db"
+	"v6node/internal/model"
+	"v6node/internal/tunnel"
+	"v6node/internal/webui"
+)
+
+type callerPrincipal struct {
+	IsSession      bool
+	UserID         string
+	Username       string
+	CSRFToken      string
+	APIKey         *model.HubAPIKey
+	Scopes         map[string]bool
+	AllowedNodeIDs map[string]bool // nil = all nodes
+	AllowedTags    []string
+}
+
+func (p *callerPrincipal) hasScope(sc string) bool {
+	if p.IsSession || p.Scopes[model.ScopeAdmin] {
+		return true
+	}
+	if p.Scopes[sc] {
+		return true
+	}
+	// operator implies readonly
+	if sc == model.ScopeReadonly && p.Scopes[model.ScopeOperator] {
+		return true
+	}
+	return false
+}
+
+func (p *callerPrincipal) canReadSecrets() bool {
+	return p.IsSession || p.Scopes[model.ScopeAdmin] || p.Scopes[model.ScopeSecretsRead]
+}
+
+func (p *callerPrincipal) canAccessNode(n *model.HubNode) bool {
+	if p.IsSession || (len(p.AllowedNodeIDs) == 0 && len(p.AllowedTags) == 0) {
+		return true
+	}
+	if len(p.AllowedNodeIDs) > 0 && p.AllowedNodeIDs[n.ID] {
+		return true
+	}
+	if len(p.AllowedTags) > 0 && hasAnyTag(n.Tags, p.AllowedTags) {
+		return true
+	}
+	return false
+}
+
+// Handler builds the complete HTTP router for v6node-hub (API + Agent WSS + Quick Rotate + Echo + Embedded Web UI).
+func (s *Service) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	// --- Public / Agent / Edge Endpoints (no cookie/API-key auth) ---
+
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": HubVersion})
+	})
+
+	// Echo-IP endpoint (C4, M8, M9 + Note #2): prioritizes CF-Connecting-IPv6 / CF-Connecting-IP, rate-limited.
+	mux.HandleFunc("GET /api/v1/echo", func(w http.ResponseWriter, r *http.Request) {
+		ip := tunnel.ExtractClientIP(r)
+		if !s.echoLimiter.Allow(ip) {
+			writeErr(w, http.StatusTooManyRequests, "rate limit exceeded")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ip":        ip,
+			"timestamp": time.Now().UTC().Format(time.RFC3339),
+		})
+	})
+
+	// Agent WSS Tunnel & Onboarding
+	mux.HandleFunc("GET /api/v1/agent/ws", s.broker.HandleAgentWS)
+
+	mux.HandleFunc("POST /api/v1/agent/enroll", func(w http.ResponseWriter, r *http.Request) {
+		var req model.EnrollRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		res, err := s.EnrollNode(r.Context(), req, tunnel.ExtractClientIP(r))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("POST /api/v1/agent/restore", func(w http.ResponseWriter, r *http.Request) {
+		var req model.RestoreNodeRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		res, err := s.RestoreNode(r.Context(), req, tunnel.ExtractClientIP(r))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
+	// Quick Rotate Link (H9): 128-bit token, anti-bot preview, GET requires ?go=1, POST rotates immediately, 15s cooldown, no creds.
+	mux.HandleFunc("/api/v1/r/{token}", s.handleQuickRotate)
+
+	// --- Session Auth Endpoints ---
+
+	mux.HandleFunc("POST /api/v1/auth/login", func(w http.ResponseWriter, r *http.Request) {
+		clientIP := tunnel.ExtractClientIP(r)
+		if s.loginLimiter.IsBlocked(clientIP) {
+			writeErr(w, http.StatusTooManyRequests, "quá nhiều lần đăng nhập sai, vui lòng thử lại sau")
+			return
+		}
+		var body struct {
+			Username string `json:"username"`
+			Password string `json:"password"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+		uid, ok, err := s.repo.VerifyUser(r.Context(), body.Username, body.Password)
+		if err != nil || !ok {
+			s.loginLimiter.RecordFailure(clientIP)
+			writeErr(w, http.StatusUnauthorized, "sai tên đăng nhập hoặc mật khẩu")
+			return
+		}
+		sess, err := s.repo.CreateSession(r.Context(), uid, 24*time.Hour)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		http.SetCookie(w, &http.Cookie{
+			Name:     "v6node_session",
+			Value:    sess.ID,
+			Path:     "/",
+			HttpOnly: true,
+			Secure:   s.cfg.SecureCookies,
+			SameSite: http.SameSiteStrictMode,
+			Expires:  sess.ExpiresAt,
+		})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"username":   body.Username,
+			"csrf_token": sess.CSRFToken,
+			"expires_at": sess.ExpiresAt,
+		})
+	})
+
+	mux.HandleFunc("POST /api/v1/auth/logout", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		if c, err := r.Cookie("v6node_session"); err == nil {
+			_ = s.repo.DeleteSession(r.Context(), c.Value)
+		}
+		http.SetCookie(w, &http.Cookie{
+			Name:     "v6node_session",
+			Value:    "",
+			Path:     "/",
+			HttpOnly: true,
+			Secure:   s.cfg.SecureCookies,
+			SameSite: http.SameSiteStrictMode,
+			MaxAge:   -1,
+		})
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}))
+
+	mux.HandleFunc("GET /api/v1/auth/me", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"username":   p.Username,
+			"is_session": p.IsSession,
+			"csrf_token": p.CSRFToken,
+			"version":    HubVersion,
+		})
+	}))
+
+	mux.HandleFunc("POST /api/v1/auth/password", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		if !p.IsSession {
+			writeErr(w, http.StatusForbidden, "chỉ đổi mật khẩu qua phiên đăng nhập Web")
+			return
+		}
+		var body struct {
+			CurrentPassword string `json:"current_password"`
+			NewPassword     string `json:"new_password"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.NewPassword) < 8 {
+			writeErr(w, http.StatusBadRequest, "mật khẩu mới tối thiểu 8 ký tự")
+			return
+		}
+		_, ok, _ := s.repo.VerifyUser(r.Context(), p.Username, body.CurrentPassword)
+		if !ok {
+			writeErr(w, http.StatusUnauthorized, "mật khẩu hiện tại không đúng")
+			return
+		}
+		if err := s.repo.UpdateUserPassword(r.Context(), p.UserID, body.NewPassword); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}))
+
+	// --- Dashboard Overview & Alerts ---
+
+	mux.HandleFunc("GET /api/v1/overview", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		nodes, err := s.listAccessibleNodes(r.Context(), p)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		var onlineCount, totalProxies, totalQuota int
+		var activeConns int64
+		for _, n := range nodes {
+			if n.Online {
+				onlineCount++
+			}
+			totalProxies += n.ProxyCount
+			totalQuota += n.MaxProxies
+			activeConns += n.ActiveConns
+		}
+		alerts, _ := s.repo.ListAlerts(r.Context(), 20)
+		if alerts == nil {
+			alerts = []model.HubAlert{}
+		}
+		apiURL, _ := s.repo.GetMeta(r.Context(), "public_api_url")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"total_nodes":    len(nodes),
+			"online_nodes":   onlineCount,
+			"total_proxies":  totalProxies,
+			"total_quota":    totalQuota,
+			"active_conns":   activeConns,
+			"public_api_url": apiURL,
+			"alerts":         alerts,
+			"version":        HubVersion,
+		})
+	}))
+
+	// --- Nodes Management ---
+
+	mux.HandleFunc("GET /api/v1/nodes", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		nodes, err := s.listAccessibleNodes(r.Context(), p)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, nodes)
+	}))
+
+	mux.HandleFunc("POST /api/v1/nodes/enroll-token", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		var body struct {
+			Name       string   `json:"name"`
+			Tags       []string `json:"tags"`
+			PortStart  int      `json:"port_start"`
+			MaxProxies int      `json:"max_proxies"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Name) == "" {
+			writeErr(w, http.StatusBadRequest, "tên node không được để trống")
+			return
+		}
+		tok, exp, err := s.repo.CreateEnrollToken(r.Context(), strings.TrimSpace(body.Name), body.Tags, body.PortStart, body.MaxProxies, time.Hour)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		apiURL, _ := s.repo.GetMeta(r.Context(), "public_api_url")
+		if apiURL == "" {
+			apiURL = "https://api.domain.com"
+		}
+		ps := body.PortStart
+		if ps < 1024 {
+			ps = 60000
+		}
+		mp := body.MaxProxies
+		if mp < 1 {
+			mp = 1000
+		}
+		oneLiner := fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo HUB_URL=%s ENROLL_TOKEN=%s PORT_START=%d MAX_PROXIES=%d bash",
+			apiURL, tok, ps, mp)
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"token":      tok,
+			"expires_at": exp,
+			"one_liner":  oneLiner,
+		})
+	}))
+
+	mux.HandleFunc("GET /api/v1/nodes/{id}", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		writeJSON(w, http.StatusOK, s.EnrichNodes([]model.HubNode{*node})[0])
+	}))
+
+	mux.HandleFunc("PATCH /api/v1/nodes/{id}", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		var body struct {
+			Name       string   `json:"name"`
+			Tags       []string `json:"tags"`
+			PortStart  int      `json:"port_start"`
+			MaxProxies int      `json:"max_proxies"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		ps := body.PortStart
+		if ps == 0 {
+			ps = node.PortStart
+		}
+		mp := body.MaxProxies
+		if mp == 0 {
+			mp = node.MaxProxies
+		}
+		updated, code, err := s.UpdateNodeQuota(r.Context(), node.ID, body.Name, body.Tags, ps, mp)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, s.EnrichNodes([]model.HubNode{*updated})[0])
+	}))
+
+	mux.HandleFunc("PUT /api/v1/nodes/{id}/dns", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		var body struct {
+			DomainID  string `json:"domain_id"`
+			Subdomain string `json:"subdomain"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		updated, err := s.AssignNodeSubdomain(r.Context(), node.ID, body.DomainID, body.Subdomain)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, s.EnrichNodes([]model.HubNode{*updated})[0])
+	}))
+
+	mux.HandleFunc("POST /api/v1/nodes/{id}/revoke", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		if err := s.repo.SetNodeRevoked(r.Context(), node.ID, true); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.broker.Disconnect(node.ID)
+		writeJSON(w, http.StatusOK, map[string]bool{"revoked": true})
+	}))
+
+	mux.HandleFunc("POST /api/v1/nodes/{id}/restore-token", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		tok, exp, err := s.repo.CreateRestoreToken(r.Context(), node.ID, time.Hour)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		apiURL, _ := s.repo.GetMeta(r.Context(), "public_api_url")
+		if apiURL == "" {
+			apiURL = "https://api.domain.com"
+		}
+		cmd := fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo HUB_URL=%s RESTORE_FROM_HUB=%s RESTORE_TOKEN=%s bash",
+			apiURL, node.ID, tok)
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"node_id":       node.ID,
+			"restore_token": tok,
+			"expires_at":    exp,
+			"command":       cmd,
+		})
+	}))
+
+	mux.HandleFunc("POST /api/v1/nodes/{id}/sync", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		if err := s.SyncNodeNow(r.Context(), node.ID); err != nil {
+			code := http.StatusBadGateway
+			if errors.Is(err, tunnel.ErrNodeOffline) {
+				code = http.StatusServiceUnavailable
+			}
+			writeErr(w, code, err.Error())
+			return
+		}
+		fresh, _ := s.repo.GetNode(r.Context(), node.ID)
+		writeJSON(w, http.StatusOK, s.EnrichNodes([]model.HubNode{*fresh})[0])
+	}))
+
+	mux.HandleFunc("DELETE /api/v1/nodes/{id}", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		s.broker.Disconnect(node.ID)
+		if err := s.repo.DeleteNode(r.Context(), node.ID); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+	}))
+
+	// --- Per-Node Proxy Operations (Read from Mirror; Writes via Node RPC + Read-Your-Writes Outbox Sync) ---
+
+	mux.HandleFunc("GET /api/v1/nodes/{id}/proxies", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		list, err := s.repo.QueryFleetProxies(r.Context(), db.ProxyQueryFilter{
+			NodeIDs:        []string{node.ID},
+			Protocol:       r.URL.Query().Get("protocol"),
+			Family:         r.URL.Query().Get("family"),
+			Search:         r.URL.Query().Get("q"),
+			IncludeSecrets: p.canReadSecrets(),
+		})
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if list == nil {
+			list = []model.HubMirrorProxy{}
+		}
+		writeJSON(w, http.StatusOK, s.EnrichProxies(list))
+	}))
+
+	mux.HandleFunc("POST /api/v1/nodes/{id}/proxies", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		var req model.CreateProxyRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		var mut model.MutationResponse
+		code, err := s.CallNodeJSON(r.Context(), node.ID, http.MethodPost, "/agent/v1/proxies", req, &mut)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		_ = s.WaitForAppliedRev(r.Context(), node.ID, mut.Rev)
+		if !p.canReadSecrets() && mut.Proxy != nil {
+			mut.Proxy.Password = ""
+		}
+		writeJSON(w, http.StatusCreated, mut)
+	}))
+
+	mux.HandleFunc("POST /api/v1/nodes/{id}/proxies/bulk", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		var req model.BulkCreateRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		var mut model.MutationResponse
+		code, err := s.CallNodeJSON(r.Context(), node.ID, http.MethodPost, "/agent/v1/proxies/bulk", req, &mut)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		_ = s.WaitForAppliedRev(r.Context(), node.ID, mut.Rev)
+		if !p.canReadSecrets() {
+			for _, pr := range mut.Proxies {
+				pr.Password = ""
+			}
+		}
+		writeJSON(w, http.StatusCreated, mut)
+	}))
+
+	mux.HandleFunc("POST /api/v1/nodes/{id}/proxies/rotate", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		var req model.RotateRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if req.Reason == "" {
+			req.Reason = "hub"
+		}
+		var res model.RotateResponse
+		code, err := s.CallNodeJSON(r.Context(), node.ID, http.MethodPost, "/agent/v1/proxies/rotate", req, &res)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		_ = s.WaitForAppliedRev(r.Context(), node.ID, res.Rev)
+		writeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("POST /api/v1/nodes/{id}/proxies/delete", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		var req struct {
+			Ports []int `json:"ports"`
+			Force bool  `json:"force"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		var mut model.MutationResponse
+		code, err := s.CallNodeJSON(r.Context(), node.ID, http.MethodPost, "/agent/v1/proxies/delete", req, &mut)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		_ = s.WaitForAppliedRev(r.Context(), node.ID, mut.Rev)
+		writeJSON(w, http.StatusOK, mut)
+	}))
+
+	mux.HandleFunc("PATCH /api/v1/nodes/{id}/proxies/{port}", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		port, err := strconv.Atoi(r.PathValue("port"))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid port")
+			return
+		}
+		var req model.EditProxyRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		var mut model.MutationResponse
+		code, err := s.CallNodeJSON(r.Context(), node.ID, http.MethodPatch, fmt.Sprintf("/agent/v1/proxies/%d", port), req, &mut)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		_ = s.WaitForAppliedRev(r.Context(), node.ID, mut.Rev)
+		if !p.canReadSecrets() && mut.Proxy != nil {
+			mut.Proxy.Password = ""
+		}
+		writeJSON(w, http.StatusOK, mut)
+	}))
+
+	mux.HandleFunc("POST /api/v1/nodes/{id}/proxies/{port}/check", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		if !s.checkLimiter.Allow(tunnel.ExtractClientIP(r)) {
+			writeErr(w, http.StatusTooManyRequests, "check rate limit exceeded")
+			return
+		}
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		port, err := strconv.Atoi(r.PathValue("port"))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid port")
+			return
+		}
+		res, code, err := s.DualCheckProxy(r.Context(), node.ID, port)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("POST /api/v1/nodes/{id}/proxies/{port}/rotate-link", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		port, err := strconv.Atoi(r.PathValue("port"))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid port")
+			return
+		}
+		rawTok, err := s.repo.IssueQuickRotateToken(r.Context(), node.ID, port)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		apiURL, _ := s.repo.GetMeta(r.Context(), "public_api_url")
+		if apiURL == "" {
+			apiURL = ""
+		}
+		path := "/api/v1/r/" + rawTok
+		writeJSON(w, http.StatusCreated, map[string]string{
+			"token":    rawTok,
+			"path":     path,
+			"url":      apiURL + path + "?go=1",
+			"post_url": apiURL + path,
+		})
+	}))
+
+	mux.HandleFunc("DELETE /api/v1/nodes/{id}/proxies/{port}/rotate-link", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		port, _ := strconv.Atoi(r.PathValue("port"))
+		_ = s.repo.RevokeQuickRotateToken(r.Context(), node.ID, port)
+		writeJSON(w, http.StatusOK, map[string]bool{"revoked": true})
+	}))
+
+	mux.HandleFunc("GET /api/v1/nodes/{id}/logs", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		var logs []model.RotationLog
+		code, err := s.CallNodeJSON(r.Context(), node.ID, http.MethodGet,
+			"/agent/v1/logs?"+r.URL.RawQuery, nil, &logs)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, logs)
+	}))
+
+	// --- Fleet Search, Allocate, Rotate & Export ---
+
+	mux.HandleFunc("GET /api/v1/fleet/proxies", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		nodeIDs, ok := s.resolveAccessibleNodeFilter(r.Context(), p, splitCSV(r.URL.Query().Get("node_id")), splitCSV(r.URL.Query().Get("tag")))
+		if !ok {
+			writeJSON(w, http.StatusOK, []model.HubMirrorProxy{})
+			return
+		}
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		if limit <= 0 || limit > 5000 {
+			limit = 500
+		}
+		list, err := s.repo.QueryFleetProxies(r.Context(), db.ProxyQueryFilter{
+			NodeIDs:        nodeIDs,
+			Protocol:       r.URL.Query().Get("protocol"),
+			Family:         r.URL.Query().Get("family"),
+			Search:         r.URL.Query().Get("q"),
+			IncludeSecrets: p.canReadSecrets(),
+			Limit:          limit,
+			Offset:         offset,
+		})
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if list == nil {
+			list = []model.HubMirrorProxy{}
+		}
+		writeJSON(w, http.StatusOK, s.EnrichProxies(list))
+	}))
+
+	mux.HandleFunc("POST /api/v1/fleet/allocate", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		var req model.FleetAllocateRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		allowed := s.accessibleNodeSet(r.Context(), p)
+		list, err := s.FleetAllocate(r.Context(), req, allowed)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if !p.canReadSecrets() {
+			for i := range list {
+				list[i].Password = ""
+			}
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"allocated": len(list),
+			"proxies":   list,
+		})
+	}))
+
+	mux.HandleFunc("GET /api/v1/fleet/export", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		if !p.canReadSecrets() {
+			writeErr(w, http.StatusForbidden, "export yêu cầu quyền secrets:read")
+			return
+		}
+		nodeIDs, ok := s.resolveAccessibleNodeFilter(r.Context(), p, splitCSV(r.URL.Query().Get("node_id")), splitCSV(r.URL.Query().Get("tag")))
+		if !ok {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		list, err := s.repo.QueryFleetProxies(r.Context(), db.ProxyQueryFilter{
+			NodeIDs:        nodeIDs,
+			Protocol:       r.URL.Query().Get("protocol"),
+			Family:         r.URL.Query().Get("family"),
+			Search:         r.URL.Query().Get("q"),
+			IncludeSecrets: true,
+		})
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		format := r.URL.Query().Get("format")
+		hostMode := r.URL.Query().Get("host_mode") // ipv4 (default) | fqdn
+		out := formatFleetExport(list, format, hostMode)
+		if r.URL.Query().Get("send_telegram") == "1" {
+			if err := s.SendTelegramExport(r.Context(), fmt.Sprintf("v6node Fleet Export (%d proxies)", len(list)), out); err != nil {
+				writeErr(w, http.StatusBadGateway, err.Error())
+				return
+			}
+		}
+		if format == "json" {
+			w.Header().Set("Content-Type", "application/json")
+		} else {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(out))
+	}))
+
+	// --- Domains (Cloudflare Zones) ---
+
+	mux.HandleFunc("GET /api/v1/domains", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		list, err := s.repo.ListDomains(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if list == nil {
+			list = []model.HubDomain{}
+		}
+		writeJSON(w, http.StatusOK, list)
+	}))
+
+	mux.HandleFunc("POST /api/v1/domains", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		var body struct {
+			ZoneName string `json:"zone_name"`
+			ZoneID   string `json:"zone_id"`
+			CFToken  string `json:"cf_token"`
+			AutoDDNS bool   `json:"auto_ddns"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ZoneName == "" || body.ZoneID == "" {
+			writeErr(w, http.StatusBadRequest, "zone_name và zone_id là bắt buộc")
+			return
+		}
+		d, err := s.repo.UpsertDomain(r.Context(), body.ZoneName, body.ZoneID, body.CFToken, body.AutoDDNS)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, d)
+	}))
+
+	mux.HandleFunc("DELETE /api/v1/domains/{id}", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		if err := s.repo.DeleteDomain(r.Context(), r.PathValue("id")); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+	}))
+
+	// --- API Keys ---
+
+	mux.HandleFunc("GET /api/v1/api-keys", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		list, err := s.repo.ListAPIKeys(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if list == nil {
+			list = []model.HubAPIKey{}
+		}
+		writeJSON(w, http.StatusOK, list)
+	}))
+
+	mux.HandleFunc("POST /api/v1/api-keys", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		var body struct {
+			Name    string   `json:"name"`
+			Scopes  []string `json:"scopes"`
+			NodeIDs []string `json:"node_ids"`
+			Tags    []string `json:"tags"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Name) == "" {
+			writeErr(w, http.StatusBadRequest, "tên API key là bắt buộc")
+			return
+		}
+		k, raw, err := s.repo.CreateAPIKey(r.Context(), strings.TrimSpace(body.Name), body.Scopes, body.NodeIDs, body.Tags)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"api_key": k,
+			"secret":  raw,
+		})
+	}))
+
+	mux.HandleFunc("DELETE /api/v1/api-keys/{id}", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		if err := s.repo.DeleteAPIKey(r.Context(), r.PathValue("id")); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+	}))
+
+	// --- Settings & Hot Backup (VACUUM INTO) ---
+
+	mux.HandleFunc("GET /api/v1/settings", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		apiURL, _ := s.repo.GetMeta(r.Context(), "public_api_url")
+		uiURL, _ := s.repo.GetMeta(r.Context(), "public_ui_url")
+		tgChat, _ := s.repo.GetMeta(r.Context(), "telegram_chat_id")
+		tgTok, _ := s.repo.GetMeta(r.Context(), "telegram_bot_token")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"public_api_url":     apiURL,
+			"public_ui_url":      uiURL,
+			"telegram_chat_id":   tgChat,
+			"telegram_has_token": tgTok != "",
+		})
+	}))
+
+	mux.HandleFunc("PUT /api/v1/settings", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		var body struct {
+			PublicAPIURL     *string `json:"public_api_url"`
+			PublicUIURL      *string `json:"public_ui_url"`
+			TelegramBotToken *string `json:"telegram_bot_token"`
+			TelegramChatID   *string `json:"telegram_chat_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if body.PublicAPIURL != nil {
+			_ = s.repo.SetMeta(r.Context(), "public_api_url", strings.TrimRight(strings.TrimSpace(*body.PublicAPIURL), "/"))
+		}
+		if body.PublicUIURL != nil {
+			_ = s.repo.SetMeta(r.Context(), "public_ui_url", strings.TrimRight(strings.TrimSpace(*body.PublicUIURL), "/"))
+		}
+		if body.TelegramBotToken != nil && *body.TelegramBotToken != "" {
+			_ = s.repo.SetSecretMeta(r.Context(), "telegram_bot_token", strings.TrimSpace(*body.TelegramBotToken))
+		}
+		if body.TelegramChatID != nil {
+			_ = s.repo.SetMeta(r.Context(), "telegram_chat_id", strings.TrimSpace(*body.TelegramChatID))
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}))
+
+	mux.HandleFunc("POST /api/v1/backup", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		backupDir := filepath.Join(s.cfg.DataDir, "backups")
+		dest := filepath.Join(backupDir, fmt.Sprintf("hub-%s.db", time.Now().UTC().Format("20060102-150405")))
+		if err := db.VacuumInto(r.Context(), s.repo.DB(), dest); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if r.URL.Query().Get("download") == "1" {
+			f, err := os.Open(dest)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			defer f.Close()
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(dest)))
+			_, _ = io.Copy(w, f)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{
+			"backup_path": dest,
+			"note":        "Hãy backup kèm file /etc/v6node-hub/master.key (0600) để giải mã mật khẩu proxy & Cloudflare token.",
+		})
+	}))
+
+	// --- Embedded React Web UI (SPA fallback for all non-/api paths) ---
+	uiHandler := webui.Handler()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			writeErr(w, http.StatusNotFound, "endpoint not found")
+			return
+		}
+		uiHandler.ServeHTTP(w, r)
+	})
+
+	return mux
+}
+
+// handleQuickRotate serves GET/POST /api/v1/r/{token} (H9).
+func (s *Service) handleQuickRotate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "only GET and POST supported")
+		return
+	}
+
+	// Anti-bot preview protection: never trigger rotation for chat link unfurlers!
+	ua := strings.ToLower(r.UserAgent())
+	for _, bot := range []string{"telegrambot", "slackbot", "discordbot", "whatsapp", "facebookexternalhit", "twitterbot", "linkedinbot", "skypeuripreview", "viber", "zalo"} {
+		if strings.Contains(ua, bot) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "<!doctype html><html><head><title>v6node Quick Rotate</title></head><body>Quick Rotate Link (preview ignored)</body></html>")
+			return
+		}
+	}
+
+	clientIP := tunnel.ExtractClientIP(r)
+	if !s.rotateLimiter.Allow(clientIP) {
+		writeErr(w, http.StatusTooManyRequests, "quá nhiều yêu cầu từ IP của bạn")
+		return
+	}
+
+	token := r.PathValue("token")
+	rec, err := s.repo.LookupQuickRotateToken(r.Context(), token)
+	if err != nil || rec == nil {
+		writeErr(w, http.StatusNotFound, "invalid or revoked rotate link")
+		return
+	}
+
+	// Bare GET without ?go=1 returns a safe confirmation payload/page (prevents accidental browser prefetch!)
+	if r.Method == http.MethodGet && r.URL.Query().Get("go") != "1" {
+		if strings.Contains(r.Header.Get("Accept"), "application/json") {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"confirm_required": true,
+				"port":             rec.Port,
+				"hint":             "Gọi POST hoặc GET với ?go=1 để thực hiện xoay IPv6",
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, `<!doctype html><html lang="vi"><head><meta charset="utf-8"><title>Xoay IPv6 Port %d</title></head><body style="font-family:sans-serif;max-width:480px;margin:60px auto;text-align:center"><h2>Xoay IPv6 cho Port %d</h2><form method="POST"><button type="submit" style="padding:12px 24px;font-size:16px;cursor:pointer">Xác nhận xoay IP ngay</button></form></body></html>`, rec.Port, rec.Port)
+		return
+	}
+
+	// Enforce 15s cooldown per port
+	if rec.LastRotatedAt != nil {
+		elapsed := time.Since(*rec.LastRotatedAt)
+		if elapsed < s.cfg.QuickRotateCD {
+			retryAfter := int((s.cfg.QuickRotateCD - elapsed).Seconds()) + 1
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+			writeErr(w, http.StatusTooManyRequests, fmt.Sprintf("cooldown active, retry in %ds", retryAfter))
+			return
+		}
+	}
+
+	var rotRes model.RotateResponse
+	code, err := s.CallNodeJSON(r.Context(), rec.NodeID, http.MethodPost, "/agent/v1/proxies/rotate", model.RotateRequest{
+		Ports:  []int{rec.Port},
+		Reason: "quick-rotate-link",
+	}, &rotRes)
+	if err != nil {
+		writeErr(w, code, err.Error())
+		return
+	}
+	_ = s.repo.TouchQuickRotateTime(r.Context(), rec.NodeID, rec.Port)
+	_ = s.WaitForAppliedRev(r.Context(), rec.NodeID, rotRes.Rev)
+
+	// Response intentionally omits username/password credentials!
+	var newIP string
+	if len(rotRes.Results) > 0 {
+		newIP = rotRes.Results[0].NewIP
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"port":       rec.Port,
+		"new_ip":     newIP,
+		"rotated_at": time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
+func (s *Service) requireAuth(minScope string, next func(http.ResponseWriter, *http.Request, *callerPrincipal)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, err := s.authenticateRequest(r)
+		if err != nil {
+			writeErr(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+		// Enforce CSRF token header on state-changing cookie-authenticated requests
+		if p.IsSession && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			if r.Header.Get("X-CSRF-Token") != p.CSRFToken {
+				writeErr(w, http.StatusForbidden, "invalid or missing CSRF token")
+				return
+			}
+		}
+		if !p.hasScope(minScope) {
+			writeErr(w, http.StatusForbidden, "insufficient scope: requires "+minScope)
+			return
+		}
+		next(w, r, p)
+	}
+}
+
+func (s *Service) authenticateRequest(r *http.Request) (*callerPrincipal, error) {
+	// 1. Bearer API Key
+	if authHdr := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(authHdr, "Bearer ") {
+		rawKey := strings.TrimSpace(strings.TrimPrefix(authHdr, "Bearer "))
+		k, err := s.repo.LookupAPIKey(r.Context(), rawKey)
+		if err != nil || k == nil {
+			return nil, errors.New("invalid API key")
+		}
+		scopes := make(map[string]bool, len(k.Scopes))
+		for _, sc := range k.Scopes {
+			scopes[sc] = true
+		}
+		var allowedNodes map[string]bool
+		if len(k.NodeIDs) > 0 {
+			allowedNodes = make(map[string]bool, len(k.NodeIDs))
+			for _, id := range k.NodeIDs {
+				allowedNodes[id] = true
+			}
+		}
+		return &callerPrincipal{
+			IsSession:      false,
+			Username:       "apikey:" + k.Name,
+			APIKey:         k,
+			Scopes:         scopes,
+			AllowedNodeIDs: allowedNodes,
+			AllowedTags:    k.Tags,
+		}, nil
+	}
+
+	// 2. Session Cookie
+	if c, err := r.Cookie("v6node_session"); err == nil && c.Value != "" {
+		sess, err := s.repo.GetSession(r.Context(), c.Value)
+		if err == nil && sess != nil {
+			return &callerPrincipal{
+				IsSession: true,
+				UserID:    sess.UserID,
+				Username:  sess.Username,
+				CSRFToken: sess.CSRFToken,
+				Scopes:    map[string]bool{model.ScopeAdmin: true, model.ScopeSecretsRead: true},
+			}, nil
+		}
+	}
+	return nil, errors.New("authentication required")
+}
+
+func (s *Service) listAccessibleNodes(ctx context.Context, p *callerPrincipal) ([]model.HubNode, error) {
+	all, err := s.repo.ListNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	all = s.EnrichNodes(all)
+	out := make([]model.HubNode, 0, len(all))
+	for i := range all {
+		if p.canAccessNode(&all[i]) {
+			out = append(out, all[i])
+		}
+	}
+	return out, nil
+}
+
+func (s *Service) accessibleNodeSet(ctx context.Context, p *callerPrincipal) map[string]bool {
+	if p.IsSession || (len(p.AllowedNodeIDs) == 0 && len(p.AllowedTags) == 0) {
+		return nil
+	}
+	nodes, _ := s.listAccessibleNodes(ctx, p)
+	set := make(map[string]bool, len(nodes))
+	for _, n := range nodes {
+		set[n.ID] = true
+	}
+	return set
+}
+
+func (s *Service) getAccessibleNode(w http.ResponseWriter, r *http.Request, p *callerPrincipal, nodeID string) (*model.HubNode, bool) {
+	node, err := s.repo.GetNode(r.Context(), nodeID)
+	if err != nil || node == nil {
+		writeErr(w, http.StatusNotFound, "node not found")
+		return nil, false
+	}
+	if !p.canAccessNode(node) {
+		writeErr(w, http.StatusForbidden, "API key không có quyền truy cập node này")
+		return nil, false
+	}
+	return node, true
+}
+
+func (s *Service) resolveAccessibleNodeFilter(ctx context.Context, p *callerPrincipal, reqNodeIDs, reqTags []string) ([]string, bool) {
+	nodes, err := s.listAccessibleNodes(ctx, p)
+	if err != nil || len(nodes) == 0 {
+		return nil, false
+	}
+	var ids []string
+	for _, n := range nodes {
+		if len(reqNodeIDs) > 0 && !containsStr(reqNodeIDs, n.ID) {
+			continue
+		}
+		if len(reqTags) > 0 && !hasAnyTag(n.Tags, reqTags) {
+			continue
+		}
+		ids = append(ids, n.ID)
+	}
+	if len(ids) == 0 {
+		return nil, false
+	}
+	return ids, true
+}
+
+func formatFleetExport(list []model.HubMirrorProxy, format, hostMode string) string {
+	if format == "json" {
+		b, _ := json.MarshalIndent(list, "", "  ")
+		return string(b)
+	}
+	var sb strings.Builder
+	for _, p := range list {
+		if !p.Enabled {
+			continue
+		}
+		host := p.NodeIPv4
+		if hostMode == "fqdn" && p.NodeFQDN != "" {
+			host = p.NodeFQDN
+		}
+		if host == "" {
+			host = p.NodeFQDN
+		}
+		scheme := "socks5"
+		if p.Protocol == model.ProtoHTTP {
+			scheme = "http"
+		} else if p.Protocol == model.ProtoSOCKS4 {
+			scheme = "socks4"
+		}
+		switch format {
+		case "host:port:user:pass":
+			fmt.Fprintf(&sb, "%s:%d:%s:%s\n", host, p.Port, p.Username, p.Password)
+		case "url":
+			fmt.Fprintf(&sb, "%s://%s:%s@%s:%d\n", scheme, p.Username, p.Password, host, p.Port)
+		default:
+			fmt.Fprintf(&sb, "%s:%s@%s:%d\n", p.Username, p.Password, host, p.Port)
+		}
+	}
+	return sb.String()
+}
+
+func splitCSV(s string) []string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		if t := strings.TrimSpace(part); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}

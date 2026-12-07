@@ -1,0 +1,341 @@
+import React, { useEffect, useState } from 'react';
+import { Key, Database, Save, Trash2, Copy, Terminal } from 'lucide-react';
+import { apiFetch } from '../api';
+import { HubAPIKey } from '../types';
+
+export const SettingsView: React.FC = () => {
+  const [apiURL, setApiURL] = useState('');
+  const [uiURL, setUiURL] = useState('');
+  const [tgToken, setTgToken] = useState('');
+  const [tgChat, setTgChat] = useState('');
+  const [tgHasToken, setTgHasToken] = useState(false);
+
+  // Password change
+  const [curPass, setCurPass] = useState('');
+  const [newPass, setNewPass] = useState('');
+
+  // API Keys
+  const [keys, setKeys] = useState<HubAPIKey[]>([]);
+  const [keyName, setKeyName] = useState('');
+  const [keyScopes, setKeyScopes] = useState<string[]>(['operator']);
+  const [keyTags, setKeyTags] = useState('');
+  const [createdSecret, setCreatedSecret] = useState('');
+
+  const [msg, setMsg] = useState('');
+
+  const load = async () => {
+    const [st, ks] = await Promise.all([
+      apiFetch<{ public_api_url: string; public_ui_url: string; telegram_chat_id: string; telegram_has_token: boolean }>('/api/v1/settings'),
+      apiFetch<HubAPIKey[]>('/api/v1/api-keys'),
+    ]);
+    setApiURL(st.public_api_url || '');
+    setUiURL(st.public_ui_url || '');
+    setTgChat(st.telegram_chat_id || '');
+    setTgHasToken(st.telegram_has_token);
+    setKeys(ks);
+  };
+
+  useEffect(() => {
+    void load();
+  }, []);
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMsg('');
+    try {
+      await apiFetch('/api/v1/settings', {
+        method: 'PUT',
+        body: {
+          public_api_url: apiURL,
+          public_ui_url: uiURL,
+          telegram_bot_token: tgToken || undefined,
+          telegram_chat_id: tgChat,
+        },
+      });
+      setTgToken('');
+      setMsg('Đã lưu cấu hình Hub!');
+      await load();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Lưu thất bại');
+    }
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await apiFetch('/api/v1/auth/password', {
+        method: 'POST',
+        body: { current_password: curPass, new_password: newPass },
+      });
+      setCurPass('');
+      setNewPass('');
+      setMsg('Đổi mật khẩu admin thành công!');
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Đổi mật khẩu thất bại');
+    }
+  };
+
+  const toggleScope = (sc: string) => {
+    setKeyScopes((prev) => (prev.includes(sc) ? prev.filter((x) => x !== sc) : [...prev, sc]));
+  };
+
+  const handleCreateKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCreatedSecret('');
+    try {
+      const res = await apiFetch<{ secret: string }>('/api/v1/api-keys', {
+        method: 'POST',
+        body: {
+          name: keyName,
+          scopes: keyScopes,
+          tags: keyTags.split(',').map((s) => s.trim()).filter(Boolean),
+        },
+      });
+      setCreatedSecret(res.secret);
+      setKeyName('');
+      setKeyTags('');
+      await load();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Tạo API key thất bại');
+    }
+  };
+
+  const handleDeleteKey = async (id: string) => {
+    if (!confirm('Thu hồi API Key này?')) return;
+    await apiFetch(`/api/v1/api-keys/${id}`, { method: 'DELETE' });
+    await load();
+  };
+
+  const handleBackup = async () => {
+    try {
+      const res = await apiFetch<{ backup_path: string; note: string }>('/api/v1/backup', { method: 'POST' });
+      setMsg(`Backup VACUUM INTO thành công: ${res.backup_path} — ${res.note}`);
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Backup thất bại');
+    }
+  };
+
+  const exampleBase = apiURL || 'https://api.domain.com';
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h2 className="text-2xl font-bold text-white">Cài đặt, API Keys & Tài liệu REST API</h2>
+        <p className="text-sm text-slate-400">Quản lý URL Cloudflare Tunnel, Telegram Bot, Hot Backup SQLite và Scoped API Keys</p>
+      </div>
+
+      {msg && (
+        <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-sm text-emerald-200">
+          {msg}
+        </div>
+      )}
+
+      {/* Hub Settings + Telegram */}
+      <form onSubmit={handleSaveSettings} className="rounded-xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">
+        <h3 className="font-semibold text-white text-sm">Cấu hình chung & Telegram Bot (duy nhất tại Hub)</h3>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">Public API URL (Agent WSS + External API + Rotate Link)</label>
+            <input
+              type="text"
+              placeholder="https://api.domain.com"
+              value={apiURL}
+              onChange={(e) => setApiURL(e.target.value)}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+            />
+          </div>
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">Public Web UI URL (bật Cloudflare Access)</label>
+            <input
+              type="text"
+              placeholder="https://hub.domain.com"
+              value={uiURL}
+              onChange={(e) => setUiURL(e.target.value)}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+            />
+          </div>
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">
+              Telegram Bot Token {tgHasToken && <span className="text-emerald-400">(đã lưu mã hóa)</span>}
+            </label>
+            <input
+              type="password"
+              placeholder="Nhập mới để thay đổi..."
+              value={tgToken}
+              onChange={(e) => setTgToken(e.target.value)}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+            />
+          </div>
+          <div>
+            <label className="block text-xs text-slate-400 mb-1">Telegram Chat ID</label>
+            <input
+              type="text"
+              placeholder="-100123456789"
+              value={tgChat}
+              onChange={(e) => setTgChat(e.target.value)}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+            />
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => void handleBackup()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 hover:bg-slate-800 px-3.5 py-2 text-xs text-slate-200 cursor-pointer"
+          >
+            <Database className="h-4 w-4 text-sky-400" /> Backup Hub DB (VACUUM INTO)
+          </button>
+          <button
+            type="submit"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+          >
+            <Save className="h-4 w-4" /> Lưu cài đặt
+          </button>
+        </div>
+      </form>
+
+      {/* Change Admin Password */}
+      <form onSubmit={handleChangePassword} className="rounded-xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
+        <h3 className="font-semibold text-white text-sm">Đổi mật khẩu quản trị</h3>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <input
+            type="password"
+            placeholder="Mật khẩu hiện tại"
+            value={curPass}
+            onChange={(e) => setCurPass(e.target.value)}
+            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+            required
+          />
+          <input
+            type="password"
+            placeholder="Mật khẩu mới (tối thiểu 8 ký tự)"
+            value={newPass}
+            onChange={(e) => setNewPass(e.target.value)}
+            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+            required
+          />
+          <button
+            type="submit"
+            className="rounded-lg bg-slate-800 hover:bg-slate-700 px-4 py-2 text-sm font-medium text-white cursor-pointer"
+          >
+            Cập nhật mật khẩu
+          </button>
+        </div>
+      </form>
+
+      {/* Scoped API Keys */}
+      <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">
+        <div className="flex items-center gap-2 font-semibold text-white text-sm">
+          <Key className="h-4 w-4 text-emerald-400" /> Scoped API Keys (SHA-256)
+        </div>
+        <form onSubmit={handleCreateKey} className="space-y-3">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <input
+              type="text"
+              placeholder="Tên API Key (vd: billing-bot)"
+              value={keyName}
+              onChange={(e) => setKeyName(e.target.value)}
+              className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              required
+            />
+            <input
+              type="text"
+              placeholder="Giới hạn Node Tags (tùy chọn, vd: sg,prod)"
+              value={keyTags}
+              onChange={(e) => setKeyTags(e.target.value)}
+              className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+            />
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap gap-4 text-xs text-slate-300">
+              {['readonly', 'operator', 'admin', 'secrets:read'].map((sc) => (
+                <label key={sc} className="inline-flex items-center gap-1.5">
+                  <input type="checkbox" checked={keyScopes.includes(sc)} onChange={() => toggleScope(sc)} />
+                  <span className="font-mono">{sc}</span>
+                </label>
+              ))}
+            </div>
+            <button
+              type="submit"
+              className="rounded-lg bg-emerald-600 hover:bg-emerald-500 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+            >
+              Tạo API Key
+            </button>
+          </div>
+        </form>
+
+        {createdSecret && (
+          <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 space-y-1.5">
+            <div className="text-xs font-semibold text-amber-300">Lưu lại API Key ngay (chỉ hiển thị 1 lần duy nhất):</div>
+            <div className="flex items-center gap-2">
+              <code className="flex-1 rounded bg-slate-950 px-3 py-1.5 text-xs text-emerald-300 break-all">{createdSecret}</code>
+              <button
+                onClick={() => void navigator.clipboard.writeText(createdSecret)}
+                className="rounded border border-slate-700 p-1.5 text-slate-200 cursor-pointer"
+              >
+                <Copy className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        <table className="w-full text-left text-xs">
+          <thead className="text-slate-400 border-b border-slate-800">
+            <tr>
+              <th className="py-2">Tên</th>
+              <th className="py-2">Prefix</th>
+              <th className="py-2">Scopes</th>
+              <th className="py-2">Tags</th>
+              <th className="py-2 text-right">Thu hồi</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-800/70">
+            {keys.map((k) => (
+              <tr key={k.id}>
+                <td className="py-2.5 text-white font-medium">{k.name}</td>
+                <td className="py-2.5 font-mono text-slate-400">{k.prefix}…</td>
+                <td className="py-2.5 font-mono text-sky-300">{k.scopes.join(', ')}</td>
+                <td className="py-2.5 text-slate-400">{k.tags?.length ? k.tags.join(', ') : 'Tất cả'}</td>
+                <td className="py-2.5 text-right">
+                  <button
+                    onClick={() => void handleDeleteKey(k.id)}
+                    className="rounded border border-slate-700 p-1 text-rose-400 hover:bg-slate-800 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {/* REST API & curl Cheat Sheet */}
+      <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
+        <div className="flex items-center gap-2 font-semibold text-white text-sm">
+          <Terminal className="h-4 w-4 text-sky-400" /> Tài liệu REST API & Ví dụ curl
+        </div>
+        <pre className="rounded-lg border border-slate-800 bg-slate-950 p-4 text-xs text-slate-200 overflow-x-auto leading-relaxed">
+{`# 1. Cấp phát tự động 5 proxy trên các VPS gắn tag "sg" (yêu cầu scope operator)
+curl -X POST ${exampleBase}/api/v1/fleet/allocate \\
+  -H "Authorization: Bearer v6k_YOUR_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"count":5,"tags":["sg"],"protocol":"mixed","username_prefix":"cust","random_password":true}'
+
+# 2. Xoay IPv6 tức thì (<5ms) cho 1 hoặc nhiều port trên node
+curl -X POST ${exampleBase}/api/v1/nodes/<NODE_ID>/proxies/rotate \\
+  -H "Authorization: Bearer v6k_YOUR_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"ports":[60001,60002],"force":false}'
+
+# 3. Export danh sách proxy theo Subdomain FQDN (yêu cầu scope secrets:read)
+curl -H "Authorization: Bearer v6k_YOUR_KEY" \\
+  "${exampleBase}/api/v1/fleet/export?host_mode=fqdn&format=user:pass@host:port"
+
+# 4. Quick Rotate Link (không cần API key, có cooldown 15s, chống bot preview)
+curl -X POST ${exampleBase}/api/v1/r/<128_BIT_TOKEN>`}
+        </pre>
+      </div>
+    </div>
+  );
+};

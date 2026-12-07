@@ -1,0 +1,401 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Server,
+  Network,
+  Activity,
+  AlertTriangle,
+  Plus,
+  RefreshCw,
+  Copy,
+  Check,
+  ChevronRight,
+} from 'lucide-react';
+import { apiFetch } from '../api';
+import { HubNode, OverviewData } from '../types';
+
+interface Props {
+  onSelectNode: (nodeId: string) => void;
+}
+
+export const DashboardView: React.FC<Props> = ({ onSelectNode }) => {
+  const [overview, setOverview] = useState<OverviewData | null>(null);
+  const [nodes, setNodes] = useState<HubNode[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [showEnroll, setShowEnroll] = useState(false);
+
+  // Enroll form state
+  const [newName, setNewName] = useState('');
+  const [newTags, setNewTags] = useState('');
+  const [newPortStart, setNewPortStart] = useState(60000);
+  const [newMaxProxies, setNewMaxProxies] = useState(1000);
+  const [enrollResult, setEnrollResult] = useState<{ token: string; one_liner: string; expires_at: string } | null>(null);
+  const [enrollErr, setEnrollErr] = useState('');
+  const [copied, setCopied] = useState(false);
+
+  const loadData = async () => {
+    setLoading(true);
+    try {
+      const [ov, nd] = await Promise.all([
+        apiFetch<OverviewData>('/api/v1/overview'),
+        apiFetch<HubNode[]>('/api/v1/nodes'),
+      ]);
+      setOverview(ov);
+      setNodes(nd);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadData();
+    const t = setInterval(() => void loadData(), 15000);
+    return () => clearInterval(t);
+  }, []);
+
+  const handleCreateEnroll = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setEnrollErr('');
+    try {
+      const res = await apiFetch<{ token: string; one_liner: string; expires_at: string }>('/api/v1/nodes/enroll-token', {
+        method: 'POST',
+        body: {
+          name: newName.trim(),
+          tags: newTags.split(',').map((s) => s.trim()).filter(Boolean),
+          port_start: Number(newPortStart),
+          max_proxies: Number(newMaxProxies),
+        },
+      });
+      setEnrollResult(res);
+    } catch (err) {
+      setEnrollErr(err instanceof Error ? err.message : 'Tạo token thất bại');
+    }
+  };
+
+  const copyText = (txt: string) => {
+    void navigator.clipboard.writeText(txt);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="text-2xl font-bold text-white">Tổng quan Fleet</h2>
+          <p className="text-sm text-slate-400">Trạng thái kết nối WSS+yamux, hạn mức port và cảnh báo thời gian thực</p>
+        </div>
+        <div className="flex items-center gap-2.5">
+          <button
+            onClick={() => void loadData()}
+            className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 px-3.5 py-2 text-sm text-slate-200 transition cursor-pointer"
+          >
+            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+            Làm mới
+          </button>
+          <button
+            onClick={() => {
+              setEnrollResult(null);
+              setEnrollErr('');
+              setShowEnroll(true);
+            }}
+            className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-4 py-2 text-sm font-semibold text-white transition cursor-pointer"
+          >
+            <Plus className="h-4 w-4" />
+            Thêm VPS Node
+          </button>
+        </div>
+      </div>
+
+      {/* KPI Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+          <div className="flex items-center justify-between text-slate-400 text-xs font-medium uppercase">
+            <span>VPS Nodes</span>
+            <Server className="h-4 w-4 text-emerald-400" />
+          </div>
+          <div className="mt-2 flex items-baseline gap-2">
+            <span className="text-3xl font-bold text-white">{overview?.online_nodes ?? 0}</span>
+            <span className="text-sm text-slate-400">/ {overview?.total_nodes ?? 0} online</span>
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+          <div className="flex items-center justify-between text-slate-400 text-xs font-medium uppercase">
+            <span>Proxy đã cấp / Quota</span>
+            <Network className="h-4 w-4 text-sky-400" />
+          </div>
+          <div className="mt-2 flex items-baseline gap-2">
+            <span className="text-3xl font-bold text-white">{overview?.total_proxies ?? 0}</span>
+            <span className="text-sm text-slate-400">/ {overview?.total_quota ?? 0}</span>
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+          <div className="flex items-center justify-between text-slate-400 text-xs font-medium uppercase">
+            <span>Kết nối đang mở</span>
+            <Activity className="h-4 w-4 text-amber-400" />
+          </div>
+          <div className="mt-2">
+            <span className="text-3xl font-bold text-white">{overview?.active_conns ?? 0}</span>
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+          <div className="flex items-center justify-between text-slate-400 text-xs font-medium uppercase">
+            <span>Cảnh báo gần đây</span>
+            <AlertTriangle className="h-4 w-4 text-rose-400" />
+          </div>
+          <div className="mt-2">
+            <span className="text-3xl font-bold text-white">{overview?.alerts?.length ?? 0}</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Nodes Table */}
+      <div className="rounded-xl border border-slate-800 bg-slate-900/70 overflow-hidden">
+        <div className="border-b border-slate-800 px-5 py-3.5 flex items-center justify-between">
+          <h3 className="font-semibold text-white">Danh sách VPS Node</h3>
+          <span className="text-xs text-slate-400">{nodes.length} node</span>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-sm">
+            <thead className="bg-slate-950/60 text-xs uppercase text-slate-400">
+              <tr>
+                <th className="px-4 py-3">Node</th>
+                <th className="px-4 py-3">Trạng thái</th>
+                <th className="px-4 py-3">IPv4 / Subdomain</th>
+                <th className="px-4 py-3">IPv6 Subnet & Driver</th>
+                <th className="px-4 py-3">Quota</th>
+                <th className="px-4 py-3">Conns</th>
+                <th className="px-4 py-3">Sync Rev</th>
+                <th className="px-4 py-3"></th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/80">
+              {nodes.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="px-4 py-10 text-center text-slate-400">
+                    Chưa có VPS Node nào được ghi danh. Nhấn <strong>Thêm VPS Node</strong> để tạo lệnh cài 1-liner.
+                  </td>
+                </tr>
+              ) : (
+                nodes.map((n) => {
+                  const pct = n.max_proxies > 0 ? Math.min(100, Math.round((n.proxy_count / n.max_proxies) * 100)) : 0;
+                  return (
+                    <tr
+                      key={n.id}
+                      onClick={() => onSelectNode(n.id)}
+                      className="hover:bg-slate-800/40 cursor-pointer transition"
+                    >
+                      <td className="px-4 py-3">
+                        <div className="font-medium text-white">{n.name}</div>
+                        <div className="text-xs text-slate-500 font-mono">{n.id}</div>
+                        {n.tags?.length > 0 && (
+                          <div className="flex flex-wrap gap-1 mt-1">
+                            {n.tags.map((t) => (
+                              <span key={t} className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
+                                {t}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-4 py-3">
+                        {n.revoked ? (
+                          <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/15 px-2.5 py-0.5 text-xs font-medium text-rose-300 border border-rose-500/30">
+                            Đã thu hồi
+                          </span>
+                        ) : n.online ? (
+                          <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs font-medium text-emerald-300 border border-emerald-500/30">
+                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                            Online
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-700/50 px-2.5 py-0.5 text-xs font-medium text-slate-400">
+                            <span className="h-1.5 w-1.5 rounded-full bg-slate-500" />
+                            Offline
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-xs">
+                        <div className="text-slate-200">{n.ipv4_public || '—'}</div>
+                        {n.fqdn && <div className="text-emerald-400">{n.fqdn}</div>}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-xs">
+                        <div className="text-slate-200">{n.ipv6_subnet || '—'}</div>
+                        <span className="inline-block mt-0.5 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-sky-300 uppercase">
+                          {n.driver || 'unknown'}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="text-xs text-slate-200 font-medium">
+                          {n.proxy_count} / {n.max_proxies}
+                        </div>
+                        <div className="mt-1 h-1.5 w-24 rounded-full bg-slate-800 overflow-hidden">
+                          <div className="h-full bg-emerald-500" style={{ width: `${pct}%` }} />
+                        </div>
+                        <div className="text-[10px] text-slate-500 mt-0.5">
+                          Port {n.port_start}–{n.port_start + n.max_proxies - 1}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-slate-300">{n.active_conns}</td>
+                      <td className="px-4 py-3 font-mono text-xs text-slate-400">#{n.last_applied_rev}</td>
+                      <td className="px-4 py-3 text-right">
+                        <ChevronRight className="h-4 w-4 text-slate-500 inline" />
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Recent Alerts */}
+      {overview && overview.alerts.length > 0 && (
+        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+          <h3 className="font-semibold text-white mb-3">Nhật ký Cảnh báo & Bảo mật</h3>
+          <div className="space-y-2 max-h-60 overflow-y-auto">
+            {overview.alerts.map((a) => (
+              <div
+                key={a.id}
+                className={`rounded-lg border px-3.5 py-2 text-xs flex items-center justify-between gap-4 ${
+                  a.severity === 'critical'
+                    ? 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+                    : a.severity === 'warning'
+                    ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                    : 'border-slate-800 bg-slate-950/60 text-slate-300'
+                }`}
+              >
+                <div>
+                  <span className="font-semibold uppercase mr-2">[{a.category}]</span>
+                  <span>{a.message}</span>
+                </div>
+                <span className="text-slate-500 whitespace-nowrap">
+                  {new Date(a.created_at).toLocaleString('vi-VN')}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Enroll Modal */}
+      {showEnroll && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
+            <h3 className="text-lg font-bold text-white mb-1">Thêm VPS Node mới</h3>
+            <p className="text-xs text-slate-400 mb-4">
+              Sinh Enroll Token dùng 1 lần (hết hạn sau 1 giờ). VPS kết nối outbound WSS + Ed25519 về Hub.
+            </p>
+
+            {!enrollResult ? (
+              <form onSubmit={handleCreateEnroll} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1">Tên Node *</label>
+                  <input
+                    type="text"
+                    placeholder="vd: vps-sg-01"
+                    value={newName}
+                    onChange={(e) => setNewName(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1">Tags (cách nhau dấu phẩy)</label>
+                  <input
+                    type="text"
+                    placeholder="sg, residential, prod"
+                    value={newTags}
+                    onChange={(e) => setNewTags(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1">Port bắt đầu</label>
+                    <input
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      value={newPortStart}
+                      onChange={(e) => setNewPortStart(Number(e.target.value))}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1">Max Proxies (Quota)</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={50000}
+                      value={newMaxProxies}
+                      onChange={(e) => setNewMaxProxies(Number(e.target.value))}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                    />
+                  </div>
+                </div>
+                {enrollErr && <div className="text-sm text-rose-400">{enrollErr}</div>}
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowEnroll(false)}
+                    className="rounded-lg border border-slate-700 px-4 py-2 text-sm text-slate-300 hover:bg-slate-800 cursor-pointer"
+                  >
+                    Đóng
+                  </button>
+                  <button
+                    type="submit"
+                    className="rounded-lg bg-emerald-600 hover:bg-emerald-500 px-4 py-2 text-sm font-semibold text-white cursor-pointer"
+                  >
+                    Tạo Enroll Token
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div className="space-y-4">
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Enroll Token (dùng 1 lần):</label>
+                  <div className="flex items-center gap-2">
+                    <code className="flex-1 rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-emerald-300 break-all">
+                      {enrollResult.token}
+                    </code>
+                    <button
+                      onClick={() => copyText(enrollResult.token)}
+                      className="rounded-lg border border-slate-700 p-2 text-slate-300 hover:bg-slate-800 cursor-pointer"
+                      title="Copy Token"
+                    >
+                      {copied ? <Check className="h-4 w-4 text-emerald-400" /> : <Copy className="h-4 w-4" />}
+                    </button>
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Lệnh cài đặt trên VPS Linux:</label>
+                  <pre className="rounded-lg bg-slate-950 border border-slate-800 p-3 text-xs text-sky-300 overflow-x-auto whitespace-pre-wrap">
+                    {enrollResult.one_liner}
+                  </pre>
+                  <button
+                    onClick={() => copyText(enrollResult.one_liner)}
+                    className="mt-2 inline-flex items-center gap-1.5 text-xs text-emerald-400 hover:text-emerald-300 cursor-pointer"
+                  >
+                    <Copy className="h-3.5 w-3.5" /> Copy lệnh cài đặt
+                  </button>
+                </div>
+                <div className="flex justify-end">
+                  <button
+                    onClick={() => setShowEnroll(false)}
+                    className="rounded-lg bg-slate-800 hover:bg-slate-700 px-4 py-2 text-sm text-white cursor-pointer"
+                  >
+                    Hoàn tất
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

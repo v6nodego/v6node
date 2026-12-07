@@ -1,0 +1,317 @@
+import React, { useEffect, useState } from 'react';
+import { Download, Layers, Search, Send, Eye, EyeOff } from 'lucide-react';
+import { apiFetch, formatBytes } from '../api';
+import { HubMirrorProxy } from '../types';
+
+export const FleetProxiesView: React.FC = () => {
+  const [proxies, setProxies] = useState<HubMirrorProxy[]>([]);
+  const [search, setSearch] = useState('');
+  const [proto, setProto] = useState('');
+  const [showPass, setShowPass] = useState(false);
+
+  // Export modal
+  const [showExport, setShowExport] = useState(false);
+  const [expFormat, setExpFormat] = useState('user:pass@host:port');
+  const [expHostMode, setExpHostMode] = useState('ipv4');
+  const [expText, setExpText] = useState('');
+
+  // Fleet Allocate modal
+  const [showAlloc, setShowAlloc] = useState(false);
+  const [allocCount, setAllocCount] = useState(5);
+  const [allocTags, setAllocTags] = useState('');
+  const [allocProto, setAllocProto] = useState('mixed');
+  const [allocUser, setAllocUser] = useState('fleet');
+  const [msg, setMsg] = useState('');
+
+  const load = async () => {
+    const params = new URLSearchParams();
+    if (search.trim()) params.set('q', search.trim());
+    if (proto) params.set('protocol', proto);
+    const list = await apiFetch<HubMirrorProxy[]>(`/api/v1/fleet/proxies?${params.toString()}`);
+    setProxies(list);
+  };
+
+  useEffect(() => {
+    void load();
+  }, [proto]);
+
+  const handleExport = async (sendTelegram = false) => {
+    const params = new URLSearchParams({
+      format: expFormat,
+      host_mode: expHostMode,
+    });
+    if (search.trim()) params.set('q', search.trim());
+    if (proto) params.set('protocol', proto);
+    if (sendTelegram) params.set('send_telegram', '1');
+    try {
+      const txt = await apiFetch<string>(`/api/v1/fleet/export?${params.toString()}`, { rawText: true });
+      setExpText(txt);
+      if (sendTelegram) setMsg('Đã gửi danh sách proxy lên Telegram!');
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Export thất bại');
+    }
+  };
+
+  const handleAllocate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const res = await apiFetch<{ allocated: number }>('/api/v1/fleet/allocate', {
+        method: 'POST',
+        body: {
+          count: Number(allocCount),
+          tags: allocTags.split(',').map((s) => s.trim()).filter(Boolean),
+          protocol: allocProto,
+          username_prefix: allocUser,
+          random_password: true,
+        },
+      });
+      setShowAlloc(false);
+      setMsg(`Đã tự động cấp phát ${res.allocated} proxy trên Fleet!`);
+      await load();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Cấp phát thất bại');
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="text-2xl font-bold text-white">Tất cả Proxy (Fleet Mirror)</h2>
+          <p className="text-sm text-slate-400">Tìm kiếm tức thì toàn bộ cụm VPS từ Mirror DB mã hóa AES-256-GCM</p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => setShowAlloc(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-white cursor-pointer"
+          >
+            <Layers className="h-4 w-4" /> Cấp phát Fleet
+          </button>
+          <button
+            onClick={() => {
+              setShowExport(true);
+              void handleExport(false);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 px-3.5 py-2 text-xs text-slate-200 cursor-pointer"
+          >
+            <Download className="h-4 w-4" /> Export / Telegram
+          </button>
+        </div>
+      </div>
+
+      {msg && (
+        <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-sm text-emerald-200">
+          {msg}
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2.5">
+        <div className="relative flex-1 min-w-60">
+          <Search className="h-4 w-4 text-slate-500 absolute left-3 top-2.5" />
+          <input
+            type="text"
+            placeholder="Tìm theo node, IP, FQDN, port, username, IPv6..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && void load()}
+            className="w-full rounded-lg border border-slate-700 bg-slate-900 pl-9 pr-3 py-2 text-sm text-white"
+          />
+        </div>
+        <select
+          value={proto}
+          onChange={(e) => setProto(e.target.value)}
+          className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white"
+        >
+          <option value="">Tất cả giao thức</option>
+          <option value="mixed">Mixed</option>
+          <option value="socks5">SOCKS5</option>
+          <option value="http">HTTP</option>
+          <option value="socks4">SOCKS4</option>
+        </select>
+        <button
+          onClick={() => void load()}
+          className="rounded-lg bg-slate-800 hover:bg-slate-700 px-4 py-2 text-sm text-white cursor-pointer"
+        >
+          Tìm
+        </button>
+        <button
+          onClick={() => setShowPass(!showPass)}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-300 cursor-pointer"
+        >
+          {showPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+          {showPass ? 'Ẩn pass' : 'Hiện pass'}
+        </button>
+      </div>
+
+      <div className="rounded-xl border border-slate-800 bg-slate-900/70 overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-slate-950/60 uppercase text-slate-400">
+              <tr>
+                <th className="px-4 py-3">Node</th>
+                <th className="px-4 py-3">Endpoint (Host:Port)</th>
+                <th className="px-4 py-3">Proto</th>
+                <th className="px-4 py-3">Credentials</th>
+                <th className="px-4 py-3">Egress IP</th>
+                <th className="px-4 py-3">Traffic</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/80 font-mono">
+              {proxies.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-4 py-8 text-center font-sans text-slate-400">
+                    Không có proxy nào phù hợp bộ lọc.
+                  </td>
+                </tr>
+              ) : (
+                proxies.map((p) => (
+                  <tr key={`${p.node_id}-${p.port}`} className="hover:bg-slate-800/30">
+                    <td className="px-4 py-2.5 font-sans">
+                      <span className="font-medium text-white">{p.node_name}</span>
+                      <span className={`ml-2 inline-block h-2 w-2 rounded-full ${p.node_online ? 'bg-emerald-400' : 'bg-slate-600'}`} />
+                    </td>
+                    <td className="px-4 py-2.5 text-slate-200">
+                      <div>{p.node_ipv4 || '—'}:{p.port}</div>
+                      {p.node_fqdn && <div className="text-[11px] text-emerald-400">{p.node_fqdn}:{p.port}</div>}
+                    </td>
+                    <td className="px-4 py-2.5 text-sky-300 uppercase">{p.protocol}</td>
+                    <td className="px-4 py-2.5 text-slate-300">
+                      {p.username}:{showPass ? p.password || '' : '••••••••'}
+                    </td>
+                    <td className="px-4 py-2.5 text-emerald-300">{p.egress_ip}</td>
+                    <td className="px-4 py-2.5 text-slate-400">
+                      {p.active_conns} conn · ↓{formatBytes(p.bytes_out)} ↑{formatBytes(p.bytes_in)}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Export Modal */}
+      {showExport && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="w-full max-w-2xl rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4">
+            <h3 className="text-lg font-bold text-white">Export Danh sách Proxy</h3>
+            <div className="flex flex-wrap gap-3">
+              <select
+                value={expHostMode}
+                onChange={(e) => setExpHostMode(e.target.value)}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+              >
+                <option value="ipv4">Theo IPv4 Public</option>
+                <option value="fqdn">Theo Subdomain FQDN</option>
+              </select>
+              <select
+                value={expFormat}
+                onChange={(e) => setExpFormat(e.target.value)}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+              >
+                <option value="user:pass@host:port">user:pass@host:port</option>
+                <option value="host:port:user:pass">host:port:user:pass</option>
+                <option value="url">socks5://user:pass@host:port</option>
+                <option value="json">JSON</option>
+              </select>
+              <button
+                onClick={() => void handleExport(false)}
+                className="rounded-lg bg-slate-800 hover:bg-slate-700 px-3 py-2 text-xs text-white cursor-pointer"
+              >
+                Tạo danh sách
+              </button>
+              <button
+                onClick={() => void handleExport(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 px-3 py-2 text-xs text-white cursor-pointer"
+              >
+                <Send className="h-3.5 w-3.5" /> Gửi Telegram
+              </button>
+            </div>
+            <textarea
+              readOnly
+              value={expText}
+              rows={10}
+              className="w-full rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-xs text-emerald-300"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => void navigator.clipboard.writeText(expText)}
+                className="rounded-lg bg-emerald-600 hover:bg-emerald-500 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+              >
+                Copy toàn bộ
+              </button>
+              <button onClick={() => setShowExport(false)} className="rounded-lg bg-slate-800 px-4 py-2 text-xs text-white cursor-pointer">
+                Đóng
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Fleet Allocate Modal */}
+      {showAlloc && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4">
+            <h3 className="text-lg font-bold text-white">Cấp phát tự động trên Fleet</h3>
+            <p className="text-xs text-slate-400">
+              Hệ thống tự chọn các VPS online còn trống quota nhiều nhất, khóa mutex theo node và cấp port nguyên tử.
+            </p>
+            <form onSubmit={handleAllocate} className="space-y-3">
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Số lượng proxy cần cấp</label>
+                <input
+                  type="number"
+                  min={1}
+                  value={allocCount}
+                  onChange={(e) => setAllocCount(Number(e.target.value))}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Lọc theo Node Tags (để trống = mọi node)</label>
+                <input
+                  type="text"
+                  placeholder="sg, prod"
+                  value={allocTags}
+                  onChange={(e) => setAllocTags(e.target.value)}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Giao thức</label>
+                  <select
+                    value={allocProto}
+                    onChange={(e) => setAllocProto(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  >
+                    <option value="mixed">Mixed</option>
+                    <option value="socks5">SOCKS5</option>
+                    <option value="http">HTTP</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Username prefix</label>
+                  <input
+                    type="text"
+                    value={allocUser}
+                    onChange={(e) => setAllocUser(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  />
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setShowAlloc(false)} className="rounded-lg border border-slate-700 px-4 py-2 text-xs text-slate-300 cursor-pointer">
+                  Hủy
+                </button>
+                <button type="submit" className="rounded-lg bg-emerald-600 hover:bg-emerald-500 px-4 py-2 text-xs font-semibold text-white cursor-pointer">
+                  Cấp phát
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

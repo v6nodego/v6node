@@ -1,0 +1,118 @@
+# `v6node` — Hệ thống Quản lý IPv6 Proxy Tập trung Đa VPS
+
+Repo chính thức: **https://github.com/v6nodego/v6node**
+
+`v6node` gồm 2 binary Go tĩnh thuần (`CGO_ENABLED=0`, SQLite pure-Go `modernc.org/sqlite`):
+
+1. **`v6node` (VPS Node Daemon + Native Go Proxy Engine + CLI, Headless)**:
+   - Không Web UI, không mở port quản trị. Data plane chạy độc lập 100% ngay cả khi Central Hub bảo trì hoặc mất mạng.
+   - Hỗ trợ **SOCKS5** (TCP-only v1), **SOCKS4 / SOCKS4a**, **HTTP CONNECT & Forward** (`Connection: close`, strip `Proxy-Authorization`, không thêm `X-Forwarded-For`/`Via`), và chế độ **`mixed`**.
+   - Quản trị IPv6 chuẩn Linux (`vishvananda/netlink` + Desired-State Reconciler + write-ahead `managed_addrs`): hỗ trợ **`onlink`** (`ValidLft=0xFFFFFFFF, PreferedLft=0, nodad, noprefixroute` chống lỗi RFC 6724) và **`routed`** (AnyIP + per-socket `IPV6_FREEBIND`, từ chối an toàn nếu default gateway nằm trong prefix).
+   - Xoay IPv6 delta theo từng port (`<5ms`, 0ms ảnh hưởng các port khác) kèm **Generation-Tracked Grace Drain 10s** (`--force` = deadline `0`).
+   - Bảo vệ SSRF toàn diện (`net.Dialer.Control` + `Addr.Unmap()` + kiểm tra IPv4 nhúng trong NAT64 `64:ff9b::/96` & 6to4 `2002::/16` + chặn mặc định SMTP port 25).
+2. **`v6node-hub` (Central Hub, `127.0.0.1:8038` + Embedded React/Tailwind v4 Web UI)**:
+   - Kết nối tới các VPS Node qua kênh outbound **`tcp4` WSS + yamux** xác thực **Ed25519** + pin `machine_id`/`boot_id` chống clone VPS.
+   - Mirror DB mã hóa mật khẩu bằng **AES-256-GCM** (`/etc/v6node-hub/master.key`, `0600`), đồng bộ theo `(db_epoch, rev)` outbox + `ack(rev)` + WAL Snapshot Staging Swap + read-your-writes.
+   - **Verified Auto-DDNS** (Cloudflare DNS A, Gray Cloud, TTL `60s`, đối chiếu `CF-Connecting-IP` + ổn định 2 lần liên tiếp).
+   - Fleet Search, Fleet Export (IPv4 hoặc Subdomain FQDN), Fleet Allocate, Dual Check, Telegram Bot, **Quick Rotate Link** (`/api/v1/r/{token}`), và khôi phục Node sau rebuild VPS (**`--restore-from-hub`**).
+
+---
+
+## 1. Cài đặt Nhanh 1 Dòng (Linux)
+
+> Lưu ý: Sau khi push code lên `v6nodego/v6node`, hãy tạo tag release đầu tiên (vd `git tag v1.0.0 && git push --tags`) để GitHub Actions tự động build và phát hành binary `amd64`/`arm64` lên GitHub Releases.
+
+### Bước 0 — Kiểm chứng mạng IPv6 trên VPS Node (khuyên chạy trước)
+```bash
+curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/probe-ipv6.sh | sudo bash
+```
+
+### Bước 1 — Cài Central Hub (`v6node-hub`, 127.0.0.1:8038)
+```bash
+curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-hub.sh | sudo bash
+```
+*(Script tự động tải binary `v6node-hub` từ GitHub Releases, sinh `/etc/v6node-hub/master.key`, tạo systemd service và cài `cloudflared` nếu bạn nhập Tunnel Token.)*
+
+### Cấu hình bắt buộc trên Cloudflare Dashboard
+1. **Tách 2 Public Hostname** trong Cloudflare Tunnel, cả hai trỏ về `http://127.0.0.1:8038`:
+   - `hub.domain.com` → **BẬT Cloudflare Access** để bảo vệ Web UI Admin.
+   - `api.domain.com` → **Bypass Cloudflare Access** + thêm **WAF Skip Rule** cho `/api/v1/agent/ws`, `/api/v1/agent/*`, `/api/v1/r/*`, `/api/v1/echo` và External API.
+2. **Tắt Pseudo IPv4**: Cloudflare Dashboard → **Network** → đặt **Pseudo IPv4 = Off** để `/api/v1/echo` trả đúng địa chỉ IPv6 thật khi kiểm tra egress.
+
+### Bước 2 — Cài VPS Node & Tự động Enroll vào Hub
+Mở Web UI → nhấn **Thêm VPS Node** → copy lệnh 1-liner và chạy trên VPS:
+```bash
+curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo HUB_URL=https://api.domain.com ENROLL_TOKEN=<ENROLL_TOKEN> PORT_START=60000 MAX_PROXIES=1000 bash
+```
+*(Chạy lại lệnh cài để nâng cấp binary sẽ tự động giữ nguyên danh tính Node, không enroll lại.)*
+
+---
+
+## 2. Di trú từ `3proxy` cũ & Khôi phục VPS
+
+### Di trú từ `3proxy` cũ (chạy bằng root qua SSH)
+```bash
+sudo v6node import-3proxy
+# Dọn luôn IPv6 mồ côi do script cũ để lại:
+sudo v6node import-3proxy --adopt-orphans
+```
+Tự động parse `user:pass` (hỗ trợ password chứa `:`/khoảng trắng), `-4`/`-64`/`-e<ipv6>`, đánh dấu `shared_base` cho `base+0`, dừng `3proxy.service` + `3proxy-autorun.service`, chuẩn hóa `preferred_lft 0`, và **tự động rollback bật lại `3proxy`** nếu bind port lỗi.
+
+### Khôi phục Node sau khi Rebuild VPS (`--restore-from-hub`)
+Vào trang Chi tiết Node trên Web UI → nhấn **Restore Token**, sau đó chạy 1-liner trên VPS mới:
+```bash
+curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo HUB_URL=https://api.domain.com RESTORE_FROM_HUB=<NODE_ID> RESTORE_TOKEN=<RESTORE_TOKEN> bash
+```
+Nếu VPS mới có `/64` prefix khác, `v6node` giữ nguyên 100% port + `user:pass` và tự sinh lại IPv6 trong prefix mới.
+
+### Gỡ cài đặt an toàn (có tự động backup)
+```bash
+curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/uninstall.sh | sudo bash -s -- node
+```
+
+### Backup Central Hub
+- Trong Web UI (**Cài đặt → Backup Hub DB (VACUUM INTO)**) hoặc `POST /api/v1/backup`.
+- **Bắt buộc backup kèm** `/etc/v6node-hub/master.key` (`0600`).
+
+---
+
+## 3. Demo Cục bộ trên Windows (`--driver=mock`)
+
+```powershell
+# Terminal 1: Central Hub (:8038)
+.\bin\v6node-hub.exe -listen 127.0.0.1:8038 -admin-pass Admin1234! -secure-cookies=false -public-api-url http://127.0.0.1:8038
+
+# Terminal 2: VPS Node mock
+.\bin\v6node.exe agent -driver mock -listen-host 127.0.0.1 -port-start 60000 -max-proxies 100 -socket tcp://127.0.0.1:18038
+
+# Terminal 3: CLI local
+$env:V6NODE_SOCKET="tcp://127.0.0.1:18038"
+.\bin\v6node.exe status
+.\bin\v6node.exe bulk --count 5 --proto mixed
+.\bin\v6node.exe rotate --ports 60000,60001
+```
+
+---
+
+## 4. Ví dụ REST API (`curl`)
+
+```bash
+# Cấp phát tự động 5 proxy trên các VPS gắn tag "sg"
+curl -X POST https://api.domain.com/api/v1/fleet/allocate \
+  -H "Authorization: Bearer v6k_YOUR_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"count":5,"tags":["sg"],"protocol":"mixed","username_prefix":"cust","random_password":true}'
+
+# Xoay IPv6 tức thì (<5ms) cho port 60001, 60002
+curl -X POST https://api.domain.com/api/v1/nodes/<NODE_ID>/proxies/rotate \
+  -H "Authorization: Bearer v6k_YOUR_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"ports":[60001,60002],"force":false}'
+
+# Export theo Subdomain FQDN (API key cần scope secrets:read)
+curl -H "Authorization: Bearer v6k_YOUR_KEY" \
+  "https://api.domain.com/api/v1/fleet/export?host_mode=fqdn&format=user:pass@host:port"
+
+# Quick Rotate Link (128-bit token, cooldown 15s, chống bot preview)
+curl -X POST https://api.domain.com/api/v1/r/<TOKEN>
+```
