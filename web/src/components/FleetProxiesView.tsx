@@ -1,6 +1,17 @@
 import React, { useEffect, useState } from 'react';
-import { Download, Layers, Search, Send, Eye, EyeOff } from 'lucide-react';
+import { Download, Layers, Search, Send, Eye, EyeOff, Copy, Check } from 'lucide-react';
 import { apiFetch, formatBytes } from '../api';
+import {
+  COPY_FORMAT_OPTIONS,
+  ProxyCopyFormat,
+  ProxyHostMode,
+  copyTextSafe,
+  formatProxyLine,
+  loadCopyFormat,
+  loadCopyHostMode,
+  saveCopyFormat,
+  saveCopyHostMode,
+} from '../proxyFormat';
 import { HubMirrorProxy } from '../types';
 
 export const FleetProxiesView: React.FC = () => {
@@ -8,6 +19,10 @@ export const FleetProxiesView: React.FC = () => {
   const [search, setSearch] = useState('');
   const [proto, setProto] = useState('');
   const [showPass, setShowPass] = useState(false);
+  const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const [copyFormat, setCopyFormat] = useState<ProxyCopyFormat>(() => loadCopyFormat());
+  const [copyHostMode, setCopyHostMode] = useState<ProxyHostMode>(() => loadCopyHostMode());
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   // Export modal
   const [showExport, setShowExport] = useState(false);
@@ -29,6 +44,31 @@ export const FleetProxiesView: React.FC = () => {
     if (proto) params.set('protocol', proto);
     const list = await apiFetch<HubMirrorProxy[]>(`/api/v1/fleet/proxies?${params.toString()}`);
     setProxies(list);
+    setSelectedKeys([]);
+  };
+
+  const proxyKey = (p: HubMirrorProxy) => `${p.node_id}:${p.port}`;
+
+  const toggleSelectKey = (key: string) => {
+    setSelectedKeys((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]));
+  };
+
+  const handleCopyOne = async (p: HubMirrorProxy) => {
+    const line = formatProxyLine(p, copyFormat, copyHostMode);
+    if (await copyTextSafe(line)) {
+      const k = proxyKey(p);
+      setCopiedKey(k);
+      setTimeout(() => setCopiedKey((cur) => (cur === k ? null : cur)), 1500);
+      setMsg(`Đã copy: ${line}`);
+    }
+  };
+
+  const handleCopyMany = async (list: HubMirrorProxy[]) => {
+    if (list.length === 0) return;
+    const text = list.map((p) => formatProxyLine(p, copyFormat, copyHostMode)).join('\n');
+    if (await copyTextSafe(text)) {
+      setMsg(`Đã copy ${list.length} proxy (${copyFormat})`);
+    }
   };
 
   useEffect(() => {
@@ -141,6 +181,53 @@ export const FleetProxiesView: React.FC = () => {
           {showPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
           {showPass ? 'Ẩn pass' : 'Hiện pass'}
         </button>
+        <select
+          value={copyFormat}
+          onChange={(e) => {
+            const v = e.target.value as ProxyCopyFormat;
+            setCopyFormat(v);
+            saveCopyFormat(v);
+          }}
+          className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-xs text-slate-200 font-mono"
+        >
+          {COPY_FORMAT_OPTIONS.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              Copy: {opt.label}
+            </option>
+          ))}
+        </select>
+        <select
+          value={copyHostMode}
+          onChange={(e) => {
+            const v = e.target.value as ProxyHostMode;
+            setCopyHostMode(v);
+            saveCopyHostMode(v);
+          }}
+          className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-xs text-emerald-300"
+        >
+          <option value="ipv4">Host: IPv4</option>
+          <option value="fqdn">Host: FQDN</option>
+        </select>
+        {selectedKeys.length > 0 ? (
+          <button
+            onClick={() => {
+              const selSet = new Set(selectedKeys);
+              void handleCopyMany(proxies.filter((p) => selSet.has(proxyKey(p))));
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-2 text-xs font-semibold text-white cursor-pointer"
+          >
+            <Copy className="h-3.5 w-3.5" /> Copy {selectedKeys.length} proxy
+          </button>
+        ) : (
+          proxies.length > 0 && (
+            <button
+              onClick={() => void handleCopyMany(proxies)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-3 py-2 text-xs font-medium text-emerald-300 cursor-pointer"
+            >
+              <Copy className="h-3.5 w-3.5" /> Copy ({proxies.length})
+            </button>
+          )
+        )}
       </div>
 
       <div className="rounded-xl border border-slate-800 bg-slate-900/70 overflow-hidden">
@@ -148,42 +235,69 @@ export const FleetProxiesView: React.FC = () => {
           <table className="w-full text-left text-xs">
             <thead className="bg-slate-950/60 uppercase text-slate-400">
               <tr>
+                <th className="px-3 py-3 w-8">
+                  <input
+                    type="checkbox"
+                    checked={proxies.length > 0 && selectedKeys.length === proxies.length}
+                    onChange={(e) => setSelectedKeys(e.target.checked ? proxies.map(proxyKey) : [])}
+                  />
+                </th>
                 <th className="px-4 py-3">Node</th>
                 <th className="px-4 py-3">Endpoint (Host:Port)</th>
                 <th className="px-4 py-3">Proto</th>
                 <th className="px-4 py-3">Credentials</th>
                 <th className="px-4 py-3">Egress IP</th>
                 <th className="px-4 py-3">Traffic</th>
+                <th className="px-4 py-3 text-right">Thao tác</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/80 font-mono">
               {proxies.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-8 text-center font-sans text-slate-400">
+                  <td colSpan={8} className="px-4 py-8 text-center font-sans text-slate-400">
                     Không có proxy nào phù hợp bộ lọc.
                   </td>
                 </tr>
               ) : (
-                proxies.map((p) => (
-                  <tr key={`${p.node_id}-${p.port}`} className="hover:bg-slate-800/30">
-                    <td className="px-4 py-2.5 font-sans">
-                      <span className="font-medium text-white">{p.node_name}</span>
-                      <span className={`ml-2 inline-block h-2 w-2 rounded-full ${p.node_online ? 'bg-emerald-400' : 'bg-slate-600'}`} />
-                    </td>
-                    <td className="px-4 py-2.5 text-slate-200">
-                      <div>{p.node_ipv4 || '—'}:{p.port}</div>
-                      {p.node_fqdn && <div className="text-[11px] text-emerald-400">{p.node_fqdn}:{p.port}</div>}
-                    </td>
-                    <td className="px-4 py-2.5 text-sky-300 uppercase">{p.protocol}</td>
-                    <td className="px-4 py-2.5 text-slate-300">
-                      {p.username}:{showPass ? p.password || '' : '••••••••'}
-                    </td>
-                    <td className="px-4 py-2.5 text-emerald-300">{p.egress_ip}</td>
-                    <td className="px-4 py-2.5 text-slate-400">
-                      {p.active_conns} conn · ↓{formatBytes(p.bytes_out)} ↑{formatBytes(p.bytes_in)}
-                    </td>
-                  </tr>
-                ))
+                proxies.map((p) => {
+                  const key = proxyKey(p);
+                  return (
+                    <tr key={key} className="hover:bg-slate-800/30">
+                      <td className="px-3 py-2.5">
+                        <input
+                          type="checkbox"
+                          checked={selectedKeys.includes(key)}
+                          onChange={() => toggleSelectKey(key)}
+                        />
+                      </td>
+                      <td className="px-4 py-2.5 font-sans">
+                        <span className="font-medium text-white">{p.node_name}</span>
+                        <span className={`ml-2 inline-block h-2 w-2 rounded-full ${p.node_online ? 'bg-emerald-400' : 'bg-slate-600'}`} />
+                      </td>
+                      <td className="px-4 py-2.5 text-slate-200">
+                        <div>{p.node_ipv4 || '—'}:{p.port}</div>
+                        {p.node_fqdn && <div className="text-[11px] text-emerald-400">{p.node_fqdn}:{p.port}</div>}
+                      </td>
+                      <td className="px-4 py-2.5 text-sky-300 uppercase">{p.protocol}</td>
+                      <td className="px-4 py-2.5 text-slate-300">
+                        {p.username}:{showPass ? p.password || '' : '••••••••'}
+                      </td>
+                      <td className="px-4 py-2.5 text-emerald-300">{p.egress_ip}</td>
+                      <td className="px-4 py-2.5 text-slate-400">
+                        {p.active_conns} conn · ↓{formatBytes(p.bytes_out)} ↑{formatBytes(p.bytes_in)}
+                      </td>
+                      <td className="px-4 py-2.5 text-right">
+                        <button
+                          onClick={() => void handleCopyOne(p)}
+                          title={`Copy proxy (${copyFormat})`}
+                          className="rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 p-1.5 text-emerald-300 cursor-pointer"
+                        >
+                          {copiedKey === key ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>

@@ -12,8 +12,20 @@ import {
   Eye,
   EyeOff,
   Copy,
+  Check,
 } from 'lucide-react';
 import { apiFetch, formatBytes } from '../api';
+import {
+  COPY_FORMAT_OPTIONS,
+  ProxyCopyFormat,
+  ProxyHostMode,
+  copyTextSafe,
+  formatProxyLine,
+  loadCopyFormat,
+  loadCopyHostMode,
+  saveCopyFormat,
+  saveCopyHostMode,
+} from '../proxyFormat';
 import { HubDomain, HubMirrorProxy, HubNode, ProxyCheckResult, RotationLog } from '../types';
 
 interface Props {
@@ -28,6 +40,11 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   const [selectedPorts, setSelectedPorts] = useState<number[]>([]);
   const [search, setSearch] = useState('');
   const [showPass, setShowPass] = useState(false);
+  const [copyFormat, setCopyFormat] = useState<ProxyCopyFormat>(() => loadCopyFormat());
+  const [copyHostMode, setCopyHostMode] = useState<ProxyHostMode>(() => loadCopyHostMode());
+  const [copiedPort, setCopiedPort] = useState<number | null>(null);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(100);
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -253,6 +270,57 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
     setSelectedPorts((prev) => (prev.includes(port) ? prev.filter((x) => x !== port) : [...prev, port]));
   };
 
+  const totalPages = pageSize > 0 ? Math.max(1, Math.ceil(filtered.length / pageSize)) : 1;
+  const safePage = Math.min(page, totalPages);
+  const visibleProxies =
+    pageSize > 0 ? filtered.slice((safePage - 1) * pageSize, safePage * pageSize) : filtered;
+  const allVisibleSelected =
+    visibleProxies.length > 0 && visibleProxies.every((p) => selectedPorts.includes(p.port));
+
+  const toggleSelectVisible = (checked: boolean) => {
+    const visibleSet = new Set(visibleProxies.map((p) => p.port));
+    if (checked) {
+      setSelectedPorts((prev) => Array.from(new Set([...prev, ...visibleProxies.map((p) => p.port)])));
+    } else {
+      setSelectedPorts((prev) => prev.filter((p) => !visibleSet.has(p)));
+    }
+  };
+
+  const handleChangeCopyFormat = (fmt: ProxyCopyFormat) => {
+    setCopyFormat(fmt);
+    saveCopyFormat(fmt);
+  };
+
+  const handleChangeCopyHostMode = (mode: ProxyHostMode) => {
+    setCopyHostMode(mode);
+    saveCopyHostMode(mode);
+  };
+
+  const handleCopyOne = async (p: HubMirrorProxy) => {
+    const fallbackHost = node ? (copyHostMode === 'fqdn' ? node.fqdn || node.ipv4_public : node.ipv4_public || node.fqdn) : '';
+    const line = formatProxyLine(p, copyFormat, copyHostMode, fallbackHost || '');
+    const ok = await copyTextSafe(line);
+    if (ok) {
+      setCopiedPort(p.port);
+      setTimeout(() => setCopiedPort((cur) => (cur === p.port ? null : cur)), 1500);
+      notify('ok', `Đã copy port ${p.port}: ${line}`);
+    } else {
+      notify('err', 'Không thể ghi vào clipboard');
+    }
+  };
+
+  const handleCopyMany = async (list: HubMirrorProxy[]) => {
+    if (list.length === 0) return;
+    const fallbackHost = node ? (copyHostMode === 'fqdn' ? node.fqdn || node.ipv4_public : node.ipv4_public || node.fqdn) : '';
+    const text = list.map((p) => formatProxyLine(p, copyFormat, copyHostMode, fallbackHost || '')).join('\n');
+    const ok = await copyTextSafe(text);
+    if (ok) {
+      notify('ok', `Đã copy ${list.length} proxy (${copyFormat})`);
+    } else {
+      notify('err', 'Không thể ghi vào clipboard');
+    }
+  };
+
   if (!node) {
     return <div className="text-slate-400">Đang tải thông tin Node...</div>;
   }
@@ -418,26 +486,61 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
 
       {/* Proxies Action Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <input
             type="text"
             placeholder="Tìm port, user, IPv6..."
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white w-60"
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setPage(1);
+            }}
+            className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white w-56"
           />
           <button
             onClick={() => setShowPass(!showPass)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-300 cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 px-3 py-2 text-xs text-slate-300 cursor-pointer"
           >
             {showPass ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
             {showPass ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}
           </button>
+          <select
+            value={copyFormat}
+            onChange={(e) => handleChangeCopyFormat(e.target.value as ProxyCopyFormat)}
+            title="Định dạng khi bấm Copy proxy"
+            className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-xs text-slate-200 font-mono"
+          >
+            {COPY_FORMAT_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                Copy: {opt.label}
+              </option>
+            ))}
+          </select>
+          {node.fqdn && (
+            <select
+              value={copyHostMode}
+              onChange={(e) => handleChangeCopyHostMode(e.target.value as ProxyHostMode)}
+              title="Host dùng khi Copy"
+              className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-xs text-emerald-300"
+            >
+              <option value="ipv4">Host: IPv4</option>
+              <option value="fqdn">Host: FQDN</option>
+            </select>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {selectedPorts.length > 0 && (
+          {selectedPorts.length > 0 ? (
             <>
+              <button
+                onClick={() => {
+                  const selSet = new Set(selectedPorts);
+                  void handleCopyMany(proxies.filter((p) => selSet.has(p.port)));
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600/90 hover:bg-emerald-500 px-3 py-2 text-xs font-semibold text-white cursor-pointer"
+              >
+                <Copy className="h-3.5 w-3.5" /> Copy {selectedPorts.length} proxy
+              </button>
               <button
                 onClick={() => void handleRotate(selectedPorts, false, false)}
                 disabled={!node.online || busy}
@@ -453,6 +556,15 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                 <Trash2 className="h-3.5 w-3.5" /> Xóa {selectedPorts.length}
               </button>
             </>
+          ) : (
+            filtered.length > 0 && (
+              <button
+                onClick={() => void handleCopyMany(filtered)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-3 py-2 text-xs font-medium text-emerald-300 cursor-pointer"
+              >
+                <Copy className="h-3.5 w-3.5" /> Copy tất cả ({filtered.length})
+              </button>
+            )
           )}
           <button
             onClick={() => void handleRotate([], true, false)}
@@ -471,6 +583,18 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         </div>
       </div>
 
+      {allVisibleSelected && filtered.length > visibleProxies.length && selectedPorts.length < filtered.length && (
+        <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3.5 py-2 text-xs text-sky-200 flex items-center justify-between">
+          <span>Đã chọn {selectedPorts.length} proxy trên trang hiện tại.</span>
+          <button
+            onClick={() => setSelectedPorts(filtered.map((p) => p.port))}
+            className="font-semibold underline hover:text-white cursor-pointer"
+          >
+            Chọn tất cả {filtered.length} proxy đang lọc
+          </button>
+        </div>
+      )}
+
       {/* Proxies Table */}
       <div className="rounded-xl border border-slate-800 bg-slate-900/70 overflow-hidden">
         <div className="overflow-x-auto">
@@ -480,8 +604,8 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                 <th className="px-3 py-3 w-8">
                   <input
                     type="checkbox"
-                    checked={filtered.length > 0 && selectedPorts.length === filtered.length}
-                    onChange={(e) => setSelectedPorts(e.target.checked ? filtered.map((p) => p.port) : [])}
+                    checked={allVisibleSelected}
+                    onChange={(e) => toggleSelectVisible(e.target.checked)}
                   />
                 </th>
                 <th className="px-3 py-3">Port</th>
@@ -493,14 +617,14 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/80">
-              {filtered.length === 0 ? (
+              {visibleProxies.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="px-4 py-8 text-center text-slate-400">
                     Chưa có proxy nào trên Node này. Nhấn <strong>Tạo Proxy</strong> để cấp phát.
                   </td>
                 </tr>
               ) : (
-                filtered.map((p) => (
+                visibleProxies.map((p) => (
                   <tr key={p.port} className="hover:bg-slate-800/30">
                     <td className="px-3 py-2.5">
                       <input
@@ -528,6 +652,13 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                       {p.active_conns} conn · ↓{formatBytes(p.bytes_out)} ↑{formatBytes(p.bytes_in)}
                     </td>
                     <td className="px-3 py-2.5 text-right space-x-1.5 whitespace-nowrap">
+                      <button
+                        onClick={() => void handleCopyOne(p)}
+                        title={`Copy proxy (${copyFormat})`}
+                        className="rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 p-1.5 text-emerald-300 cursor-pointer"
+                      >
+                        {copiedPort === p.port ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                      </button>
                       <button
                         onClick={() => void handleRotate([p.port], false, false)}
                         disabled={!node.online || busy}
@@ -566,6 +697,50 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
             </tbody>
           </table>
         </div>
+        {filtered.length > 0 && (
+          <div className="border-t border-slate-800 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 bg-slate-950/40">
+            <div>
+              Hiển thị {pageSize > 0 ? (safePage - 1) * pageSize + 1 : 1}–
+              {pageSize > 0 ? Math.min(safePage * pageSize, filtered.length) : filtered.length} / {filtered.length} proxy
+            </div>
+            <div className="flex items-center gap-2">
+              <select
+                value={pageSize}
+                onChange={(e) => {
+                  setPageSize(Number(e.target.value));
+                  setPage(1);
+                }}
+                className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-200"
+              >
+                <option value={50}>50 / trang</option>
+                <option value={100}>100 / trang</option>
+                <option value={250}>250 / trang</option>
+                <option value={0}>Tất cả</option>
+              </select>
+              {pageSize > 0 && totalPages > 1 && (
+                <>
+                  <button
+                    onClick={() => setPage(Math.max(1, safePage - 1))}
+                    disabled={safePage <= 1}
+                    className="rounded border border-slate-700 px-2.5 py-1 hover:bg-slate-800 disabled:opacity-40 text-slate-200 cursor-pointer"
+                  >
+                    Trước
+                  </button>
+                  <span className="font-mono">
+                    {safePage} / {totalPages}
+                  </span>
+                  <button
+                    onClick={() => setPage(Math.min(totalPages, safePage + 1))}
+                    disabled={safePage >= totalPages}
+                    className="rounded border border-slate-700 px-2.5 py-1 hover:bg-slate-800 disabled:opacity-40 text-slate-200 cursor-pointer"
+                  >
+                    Sau
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Bulk Create Modal */}
