@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Download, Layers, Search, Send, Eye, EyeOff, Copy, Check } from 'lucide-react';
 import { apiFetch, formatBytes } from '../api';
 import {
@@ -13,6 +13,7 @@ import {
   saveCopyHostMode,
 } from '../proxyFormat';
 import { HubMirrorProxy } from '../types';
+import { Toast } from './Toast';
 
 export const FleetProxiesView: React.FC = () => {
   const [proxies, setProxies] = useState<HubMirrorProxy[]>([]);
@@ -36,7 +37,14 @@ export const FleetProxiesView: React.FC = () => {
   const [allocTags, setAllocTags] = useState('');
   const [allocProto, setAllocProto] = useState('mixed');
   const [allocUser, setAllocUser] = useState('fleet');
-  const [msg, setMsg] = useState('');
+  const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const notify = (type: 'ok' | 'err', text: string) => {
+    setMsg({ type, text });
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setMsg(null), 3500);
+  };
 
   const load = async () => {
     const params = new URLSearchParams();
@@ -59,7 +67,7 @@ export const FleetProxiesView: React.FC = () => {
       const k = proxyKey(p);
       setCopiedKey(k);
       setTimeout(() => setCopiedKey((cur) => (cur === k ? null : cur)), 1500);
-      setMsg(`Đã copy: ${line}`);
+      notify('ok', `Đã copy: ${line}`);
     }
   };
 
@@ -67,7 +75,7 @@ export const FleetProxiesView: React.FC = () => {
     if (list.length === 0) return;
     const text = list.map((p) => formatProxyLine(p, copyFormat, copyHostMode)).join('\n');
     if (await copyTextSafe(text)) {
-      setMsg(`Đã copy ${list.length} proxy (${copyFormat})`);
+      notify('ok', `Đã copy ${list.length} proxy (${copyFormat})`);
     }
   };
 
@@ -86,9 +94,9 @@ export const FleetProxiesView: React.FC = () => {
     try {
       const txt = await apiFetch<string>(`/api/v1/fleet/export?${params.toString()}`, { rawText: true });
       setExpText(txt);
-      if (sendTelegram) setMsg('Đã gửi danh sách proxy lên Telegram!');
+      if (sendTelegram) notify('ok', 'Đã gửi danh sách proxy lên Telegram!');
     } catch (err) {
-      setMsg(err instanceof Error ? err.message : 'Export thất bại');
+      notify('err', err instanceof Error ? err.message : 'Export thất bại');
     }
   };
 
@@ -106,10 +114,10 @@ export const FleetProxiesView: React.FC = () => {
         },
       });
       setShowAlloc(false);
-      setMsg(`Đã tự động cấp phát ${res.allocated} proxy trên Fleet!`);
+      notify('ok', `Đã tự động cấp phát ${res.allocated} proxy trên Fleet!`);
       await load();
     } catch (err) {
-      setMsg(err instanceof Error ? err.message : 'Cấp phát thất bại');
+      notify('err', err instanceof Error ? err.message : 'Cấp phát thất bại');
     }
   };
 
@@ -139,11 +147,7 @@ export const FleetProxiesView: React.FC = () => {
         </div>
       </div>
 
-      {msg && (
-        <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-sm text-emerald-200">
-          {msg}
-        </div>
-      )}
+      <Toast message={msg} onClose={() => setMsg(null)} />
 
       <div className="flex flex-wrap items-center gap-2.5">
         <div className="relative flex-1 min-w-60">
@@ -287,13 +291,20 @@ export const FleetProxiesView: React.FC = () => {
                         {p.active_conns} conn · ↓{formatBytes(p.bytes_out)} ↑{formatBytes(p.bytes_in)}
                       </td>
                       <td className="px-4 py-2.5 text-right">
-                        <button
-                          onClick={() => void handleCopyOne(p)}
-                          title={`Copy proxy (${copyFormat})`}
-                          className="rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 p-1.5 text-emerald-300 cursor-pointer"
-                        >
-                          {copiedKey === key ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-                        </button>
+                        <span className="relative inline-block">
+                          <button
+                            onClick={() => void handleCopyOne(p)}
+                            title={`Copy proxy (${copyFormat})`}
+                            className="rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 p-1.5 text-emerald-300 cursor-pointer"
+                          >
+                            {copiedKey === key ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                          </button>
+                          {copiedKey === key && (
+                            <span className="pointer-events-none absolute -top-8 left-1/2 -translate-x-1/2 rounded bg-emerald-600 px-2 py-0.5 text-[10px] font-semibold text-white shadow-lg whitespace-nowrap">
+                              Đã copy!
+                            </span>
+                          )}
+                        </span>
                       </td>
                     </tr>
                   );

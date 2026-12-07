@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   RefreshCw,
@@ -29,6 +29,7 @@ import {
   saveCopyHostMode,
 } from '../proxyFormat';
 import { HubDomain, HubMirrorProxy, HubNode, ProxyCheckResult, RotationLog } from '../types';
+import { Toast } from './Toast';
 
 interface Props {
   nodeId: string;
@@ -48,6 +49,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(100);
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const [busy, setBusy] = useState(false);
 
   // Bulk create modal
@@ -107,7 +109,8 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
 
   const notify = (type: 'ok' | 'err', text: string) => {
     setMsg({ type, text });
-    setTimeout(() => setMsg(null), 5000);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setMsg(null), 3500);
   };
 
   const handleBulkCreate = async (e: React.FormEvent) => {
@@ -518,17 +521,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         </div>
       </div>
 
-      {msg && (
-        <div
-          className={`rounded-xl border px-4 py-3 text-sm ${
-            msg.type === 'ok'
-              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
-              : 'border-rose-500/40 bg-rose-500/10 text-rose-200'
-          }`}
-        >
-          {msg.text}
-        </div>
-      )}
+      <Toast message={msg} onClose={() => setMsg(null)} />
 
       {/* Node Config Cards: DNS + Quota */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -814,13 +807,20 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                       {p.active_conns} conn · ↓{formatBytes(p.bytes_out)} ↑{formatBytes(p.bytes_in)}
                     </td>
                     <td className="px-3 py-2.5 text-right space-x-1.5 whitespace-nowrap">
-                      <button
-                        onClick={() => void handleCopyOne(p)}
-                        title={`Copy proxy (${copyFormat})`}
-                        className="rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 p-1.5 text-emerald-300 cursor-pointer"
-                      >
-                        {copiedPort === p.port ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-                      </button>
+                      <span className="relative inline-block">
+                        <button
+                          onClick={() => void handleCopyOne(p)}
+                          title={`Copy proxy (${copyFormat})`}
+                          className="rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 p-1.5 text-emerald-300 cursor-pointer"
+                        >
+                          {copiedPort === p.port ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                        </button>
+                        {copiedPort === p.port && (
+                          <span className="pointer-events-none absolute -top-8 left-1/2 -translate-x-1/2 rounded bg-emerald-600 px-2 py-0.5 text-[10px] font-semibold text-white shadow-lg whitespace-nowrap">
+                            Đã copy!
+                          </span>
+                        )}
+                      </span>
                       <button
                         onClick={() => void handleRotate([p.port], false, false)}
                         disabled={!node.online || busy}
