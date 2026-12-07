@@ -161,6 +161,7 @@ cat > /etc/systemd/system/v6node.service <<EOF
 Description=v6node Headless IPv6 Proxy Daemon
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

@@ -27,13 +27,15 @@ const InfinityLifeTime = 0xFFFFFFFF
 
 // LinuxNetlinkDriver manages IPv6 proxy addresses on Linux using vishvananda/netlink.
 type LinuxNetlinkDriver struct {
-	mu       sync.RWMutex
-	handle   *netlink.Handle
-	ns       *netns.NsHandle
-	link     netlink.Link
-	info     NetInfo
-	mode     string // routed | onlink
-	setupRan bool
+	mu             sync.RWMutex
+	handle         *netlink.Handle
+	ns             *netns.NsHandle
+	link           netlink.Link
+	info           NetInfo
+	mode           string // routed | onlink
+	ifaceOverride  string
+	subnetOverride string
+	setupRan       bool
 }
 
 // SetNamespace pins netlink subscriptions (e.g. RTM_DELADDR) to a specific Linux netns.
@@ -59,8 +61,10 @@ func NewLinuxDriver(ctx context.Context, mode, ifaceOverride, subnetOverride str
 // NewLinuxDriverWithHandle allows injecting a netlink.Handle bound to a specific netns (used by netns tests).
 func NewLinuxDriverWithHandle(ctx context.Context, h *netlink.Handle, mode, ifaceOverride, subnetOverride string) (*LinuxNetlinkDriver, error) {
 	d := &LinuxNetlinkDriver{
-		handle: h,
-		mode:   mode,
+		handle:         h,
+		mode:           mode,
+		ifaceOverride:  ifaceOverride,
+		subnetOverride: subnetOverride,
 	}
 	if err := d.detectWithRetry(ctx, ifaceOverride, subnetOverride, 15*time.Second); err != nil {
 		h.Close()
@@ -306,8 +310,54 @@ func (d *LinuxNetlinkDriver) Setup(ctx context.Context) error {
 	return nil
 }
 
+// RefreshInfo re-probes the Linux network interface, LinkIndex, ipv6_base, and IPv6 prefix.
+// Handles both NIC resets (changed LinkIndex) and dynamic ISP/router IPv6 prefix changes.
+func (d *LinuxNetlinkDriver) RefreshInfo() (NetInfo, bool, error) {
+	d.mu.RLock()
+	oldInfo := d.info
+	mode := d.mode
+	ifaceOv := d.ifaceOverride
+	subnetOv := d.subnetOverride
+	d.mu.RUnlock()
+
+	if err := d.detectOnce(ifaceOv, subnetOv); err != nil {
+		return oldInfo, false, err
+	}
+
+	d.mu.RLock()
+	newInfo := d.info
+	d.mu.RUnlock()
+
+	subnetChanged := oldInfo.IPv6Subnet.IsValid() && newInfo.IPv6Subnet.IsValid() && oldInfo.IPv6Subnet != newInfo.IPv6Subnet
+	if subnetChanged && mode == model.DriverRouted {
+		// Swap AnyIP local route to the new dynamic prefix safely (F3 check first)
+		if err := ValidateRoutedSafe(newInfo.IPv6Subnet, newInfo.GatewayV6); err == nil {
+			if lo, err := d.handle.LinkByName("lo"); err == nil {
+				if _, oldNet, err := net.ParseCIDR(oldInfo.IPv6Subnet.String()); err == nil {
+					_ = d.handle.RouteDel(&netlink.Route{
+						LinkIndex: lo.Attrs().Index,
+						Dst:       oldNet,
+						Type:      unix.RTN_LOCAL,
+						Table:     unix.RT_TABLE_LOCAL,
+					})
+				}
+				if _, newNet, err := net.ParseCIDR(newInfo.IPv6Subnet.String()); err == nil {
+					_ = d.handle.RouteReplace(&netlink.Route{
+						LinkIndex: lo.Attrs().Index,
+						Dst:       newNet,
+						Type:      unix.RTN_LOCAL,
+						Table:     unix.RT_TABLE_LOCAL,
+					})
+				}
+			}
+		}
+	}
+	return newInfo, subnetChanged, nil
+}
+
 // AddIP adds or replaces an IPv6 proxy address on the NIC in onlink mode.
 // Uses ValidLft=0xFFFFFFFF, PreferedLft=0, IFA_F_NODAD|IFA_F_NOPREFIXROUTE (C1 & F2).
+// Automatically refreshes LinkIndex once if the NIC was recreated (ENODEV).
 func (d *LinuxNetlinkDriver) AddIP(ip netip.Addr) error {
 	ip = ip.Unmap()
 	if !ip.Is6() {
@@ -317,13 +367,6 @@ func (d *LinuxNetlinkDriver) AddIP(ip netip.Addr) error {
 		// Routed AnyIP uses per-socket IPV6_FREEBIND; no NIC address churn needed.
 		return nil
 	}
-	d.mu.RLock()
-	link := d.link
-	d.mu.RUnlock()
-	if link == nil {
-		return errors.New("netlink driver link not initialized")
-	}
-
 	addr := &netlink.Addr{
 		IPNet: &net.IPNet{
 			IP:   net.IP(ip.AsSlice()),
@@ -333,7 +376,27 @@ func (d *LinuxNetlinkDriver) AddIP(ip netip.Addr) error {
 		ValidLft:    InfinityLifeTime,
 		PreferedLft: 0,
 	}
-	if err := d.handle.AddrReplace(link, addr); err != nil {
+
+	d.mu.RLock()
+	link := d.link
+	d.mu.RUnlock()
+	if link == nil {
+		return errors.New("netlink driver link not initialized")
+	}
+
+	err := d.handle.AddrReplace(link, addr)
+	if err != nil && errors.Is(err, syscall.ENODEV) {
+		// Interface was reset / recreated with a new LinkIndex — re-detect and retry once
+		if _, _, refErr := d.RefreshInfo(); refErr == nil {
+			d.mu.RLock()
+			link = d.link
+			d.mu.RUnlock()
+			if link != nil {
+				err = d.handle.AddrReplace(link, addr)
+			}
+		}
+	}
+	if err != nil {
 		return fmt.Errorf("netlink AddrReplace %s/128 on %s: %w", ip, link.Attrs().Name, err)
 	}
 	return nil

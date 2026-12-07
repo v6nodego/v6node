@@ -24,6 +24,7 @@ type NetDriver interface {
 	Mode() string
 	Info() NetInfo
 	Setup(ctx context.Context) error
+	RefreshInfo() (NetInfo, bool, error)
 	AddIP(ip netip.Addr) error
 	DelIP(ip netip.Addr) error
 	ListGlobalIPv6() ([]netip.Addr, error)
@@ -35,14 +36,15 @@ type NetDriver interface {
 
 // MockNetDriver is a thread-safe in-memory NetDriver for Windows dev, demos, and unit tests.
 type MockNetDriver struct {
-	mu          sync.RWMutex
-	info        NetInfo
-	ips         map[netip.Addr]struct{}
-	localIPs    []netip.Addr
-	delSubs     []chan<- netip.Addr
-	addHook     func(ip netip.Addr) error
-	delHook     func(ip netip.Addr) error
-	setupCalled bool
+	mu            sync.RWMutex
+	info          NetInfo
+	subnetChanged bool
+	ips           map[netip.Addr]struct{}
+	localIPs      []netip.Addr
+	delSubs       []chan<- netip.Addr
+	addHook       func(ip netip.Addr) error
+	delHook       func(ip netip.Addr) error
+	setupCalled   bool
 }
 
 // NewMockNetDriver creates a MockNetDriver initialized with a realistic documentation prefix.
@@ -109,6 +111,48 @@ func (m *MockNetDriver) Setup(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.setupCalled = true
+	return nil
+}
+
+// RefreshInfo reports whether SimulateSubnetChange updated the mock subnet since the last check.
+func (m *MockNetDriver) RefreshInfo() (NetInfo, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	changed := m.subnetChanged
+	m.subnetChanged = false
+	return m.info, changed, nil
+}
+
+// SimulateSubnetChange simulates an ISP/router reset assigning a new dynamic IPv6 prefix.
+func (m *MockNetDriver) SimulateSubnetChange(newSubnetStr, newBaseStr string) error {
+	pfx, err := netip.ParsePrefix(newSubnetStr)
+	if err != nil {
+		return err
+	}
+	pfx = pfx.Masked()
+	if err := ValidatePrefix(pfx); err != nil {
+		return err
+	}
+	var base netip.Addr
+	if newBaseStr != "" {
+		base, err = netip.ParseAddr(newBaseStr)
+		if err != nil {
+			return err
+		}
+	} else {
+		b := pfx.Addr().As16()
+		b[15] = 1
+		base = netip.AddrFrom16(b)
+	}
+	m.mu.Lock()
+	oldBase := m.info.IPv6Base
+	delete(m.ips, oldBase)
+	m.ips[base] = struct{}{}
+	m.info.IPv6Base = base
+	m.info.IPv6Subnet = pfx
+	m.info.PrefixLen = pfx.Bits()
+	m.subnetChanged = true
+	m.mu.Unlock()
 	return nil
 }
 

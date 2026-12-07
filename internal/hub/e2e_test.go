@@ -20,6 +20,7 @@ import (
 	"v6node/internal/auth"
 	"v6node/internal/hub"
 	"v6node/internal/model"
+	"v6node/internal/netmgr"
 )
 
 type mockCFDNS struct {
@@ -428,6 +429,62 @@ func TestHubNodeE2EFullLifecycle(t *testing.T) {
 
 	// Rebuilt node2 must reconnect online with its new Ed25519 key!
 	waitOnline(nodeID)
+
+	// 11. Dynamic ISP/Router IPv6 Prefix Reset (2001:db8:bbbb::/64 -> 2001:db8:cccc::/64)
+	mockDrv, ok := node2.Driver().(*netmgr.MockNetDriver)
+	if !ok {
+		t.Fatal("expected MockNetDriver on node2")
+	}
+	if err := mockDrv.SimulateSubnetChange("2001:db8:cccc::/64", "2001:db8:cccc::1"); err != nil {
+		t.Fatalf("SimulateSubnetChange: %v", err)
+	}
+	rebound, err := node2.CheckAndRebindSubnet(ctx)
+	if err != nil {
+		t.Fatalf("CheckAndRebindSubnet: %v", err)
+	}
+	if rebound != 3 {
+		t.Fatalf("expected 3 proxies rebound to new ISP prefix, got %d", rebound)
+	}
+
+	// Wait for Hub to reflect new subnet & all 3 mirrored proxies in 2001:db8:cccc::/64
+	newISPPfx := netip.MustParsePrefix("2001:db8:cccc::/64")
+	syncedNewPrefix := false
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		nNow, _ := hubSvc.Repo().GetNode(ctx, nodeID)
+		if nNow != nil && nNow.IPv6Subnet == "2001:db8:cccc::/64" {
+			_, rawAfter := doJSON(t, cli, http.MethodGet, ts.URL+"/api/v1/nodes/"+nodeID+"/proxies", "", sessCookie, "", nil)
+			var afterList []model.HubMirrorProxy
+			_ = json.Unmarshal(rawAfter, &afterList)
+			if len(afterList) == 3 {
+				allInNew := true
+				for _, p := range afterList {
+					addr, err := netip.ParseAddr(p.EgressIP)
+					if err != nil || !newISPPfx.Contains(addr) || p.Password != "TopSecretPass!" {
+						allInNew = false
+						break
+					}
+				}
+				if allInNew {
+					syncedNewPrefix = true
+					break
+				}
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !syncedNewPrefix {
+		t.Fatal("Hub failed to sync new dynamic ISP IPv6 prefix and rebound proxies")
+	}
+
+	// Verify dead old-prefix IPs were cleaned from managed_addrs
+	managed, _ := node2.Repo().ListManagedAddrs(ctx)
+	for _, m := range managed {
+		addr := netip.MustParseAddr(m.IP)
+		if !newISPPfx.Contains(addr) {
+			t.Fatalf("stale old-prefix IP %s still left in managed_addrs", m.IP)
+		}
+	}
 }
 
 func TestAntiCloneDetection(t *testing.T) {

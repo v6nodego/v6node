@@ -213,6 +213,13 @@ func (s *Service) Start(ctx context.Context) error {
 	if err := s.driver.Setup(ctx); err != nil {
 		return fmt.Errorf("net driver setup: %w", err)
 	}
+	// If ISP/router changed the IPv6 prefix while VPS was powered off, rebind stale proxies on boot.
+	if nRebound, err := s.rebindStaleIPv6Locked(ctx, "boot-prefix-changed", false); err != nil {
+		s.logger.Warn("boot prefix rebind completed with warnings", "err", err)
+	} else if nRebound > 0 {
+		s.logger.Info("rebound IPv6 proxies to new subnet on boot", "count", nRebound, "subnet", s.driver.Info().IPv6Subnet.String())
+	}
+
 	if err := s.reconciler.ReconcileOnce(ctx); err != nil {
 		s.logger.Warn("initial reconcile completed with warnings", "err", err)
 	}
@@ -291,6 +298,159 @@ func (s *Service) Close() error {
 	_ = s.engine.Close()
 	_ = s.driver.Close()
 	return s.repo.Close()
+}
+
+// CheckAndRebindSubnet re-probes the OS interface for NIC resets or dynamic ISP IPv6 prefix changes.
+// If the IPv6 prefix changed (e.g. router reset / dynamic PD), all IPv6 proxies outside the new prefix
+// are automatically reassigned fresh IPv6 addresses while keeping 100% of ports and credentials intact.
+func (s *Service) CheckAndRebindSubnet(ctx context.Context) (int, error) {
+	oldSubnet := s.driver.Info().IPv6Subnet
+	newInfo, changed, err := s.driver.RefreshInfo()
+	if err != nil {
+		return 0, err
+	}
+	if !changed {
+		// Also catch any residual stale proxy if an earlier partial rebind occurred.
+		proxies, listErr := s.repo.ListProxies(ctx)
+		if listErr != nil {
+			return 0, listErr
+		}
+		hasStale := false
+		for _, p := range proxies {
+			if p.EgressFamily == model.FamilyIPv6 && p.EgressIP != "" {
+				if ip, perr := netip.ParseAddr(p.EgressIP); perr != nil || !newInfo.IPv6Subnet.Contains(ip.Unmap()) {
+					hasStale = true
+					break
+				}
+			}
+		}
+		if !hasStale {
+			return 0, nil
+		}
+	}
+
+	s.applyMu.Lock()
+	rebound, rebindErr := s.rebindStaleIPv6Locked(ctx, "prefix-changed", true)
+	s.applyMu.Unlock()
+
+	if rebound > 0 || changed {
+		s.logger.Info("dynamic IPv6 prefix change handled automatically",
+			"old_subnet", oldSubnet.String(),
+			"new_subnet", newInfo.IPv6Subnet.String(),
+			"rebound_proxies", rebound,
+		)
+		s.refreshSSRFLocalIPs()
+		s.pushSubnetMetaToHub(ctx, oldSubnet.String(), newInfo, rebound)
+		s.notifyHubOutbox()
+	}
+	return rebound, rebindErr
+}
+
+// rebindStaleIPv6Locked regenerates egress IPv6 addresses for proxies outside current driver subnet,
+// removes dead old-prefix managed_addrs, and preserves all ports/usernames/passwords.
+// Caller must hold applyMu (except during Start before concurrent access begins).
+func (s *Service) rebindStaleIPv6Locked(ctx context.Context, reason string, hotSwap bool) (int, error) {
+	info := s.driver.Info()
+	if !info.IPv6Subnet.IsValid() {
+		return 0, nil
+	}
+
+	proxies, err := s.repo.ListProxies(ctx)
+	if err != nil {
+		return 0, err
+	}
+	excl := s.buildExcludeSet(ctx)
+	rebound := 0
+	var firstErr error
+
+	for _, p := range proxies {
+		if p.EgressFamily != model.FamilyIPv6 {
+			continue
+		}
+		needsRebind := p.EgressIP == ""
+		if !needsRebind {
+			addr, perr := netip.ParseAddr(p.EgressIP)
+			if perr != nil || !info.IPv6Subnet.Contains(addr.Unmap()) {
+				needsRebind = true
+			}
+		}
+		if !needsRebind {
+			continue
+		}
+
+		newIP, genErr := netmgr.GenerateRandom(info.IPv6Subnet, excl)
+		if genErr != nil {
+			if firstErr == nil {
+				firstErr = genErr
+			}
+			continue
+		}
+		excl[newIP] = struct{}{}
+
+		if acqErr := s.reconciler.AcquireIP(ctx, p.Port, newIP); acqErr != nil {
+			if firstErr == nil {
+				firstErr = acqErr
+			}
+			continue
+		}
+
+		oldIPStr := p.EgressIP
+		oldGen := p.Generation
+		if oldGen <= 0 {
+			oldGen = 1
+		}
+		p.EgressIP = newIP.String()
+		p.SharedBase = false
+		p.Generation = oldGen + 1
+
+		if _, recErr := s.repo.RecordRotation(ctx, p, oldIPStr, reason); recErr != nil {
+			_ = s.reconciler.ReleaseIP(ctx, newIP)
+			if firstErr == nil {
+				firstErr = recErr
+			}
+			continue
+		}
+
+		if hotSwap && p.Enabled {
+			// Old ISP prefix is already dead; force-drop stale sockets immediately and release dead IP
+			_ = s.engine.RotatePort(p, oldGen, 0, func() {
+				if oldAddr, perr := netip.ParseAddr(oldIPStr); perr == nil {
+					_ = s.reconciler.ReleaseIP(context.Background(), oldAddr)
+				}
+			})
+		} else if oldAddr, perr := netip.ParseAddr(oldIPStr); perr == nil {
+			_ = s.reconciler.ReleaseIP(ctx, oldAddr)
+		}
+		rebound++
+	}
+
+	// Sweep any leftover managed_addrs outside the new subnet
+	if managed, merr := s.repo.ListManagedAddrs(ctx); merr == nil {
+		for _, ma := range managed {
+			if ip, perr := netip.ParseAddr(ma.IP); perr == nil && !info.IPv6Subnet.Contains(ip.Unmap()) {
+				_ = s.reconciler.ReleaseIP(ctx, ip)
+			}
+		}
+	}
+	return rebound, firstErr
+}
+
+func (s *Service) pushSubnetMetaToHub(ctx context.Context, oldSubnet string, info netmgr.NetInfo, rebound int) {
+	s.tunnelMu.RLock()
+	cli := s.tunnelCli
+	s.tunnelMu.RUnlock()
+	if cli == nil || !cli.IsConnected() {
+		return
+	}
+	nodeID, _ := s.repo.GetMeta(ctx, "node_id")
+	_ = cli.PushToHub(ctx, "/_tunnel/meta", map[string]any{
+		"node_id":         nodeID,
+		"old_subnet":      oldSubnet,
+		"ipv6_subnet":     info.IPv6Subnet.String(),
+		"ipv6_base":       info.IPv6Base.String(),
+		"prefix_len":      info.PrefixLen,
+		"rebound_proxies": rebound,
+	})
 }
 
 func (s *Service) Repo() *db.NodeRepo        { return s.repo }

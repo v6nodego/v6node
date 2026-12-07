@@ -13,13 +13,16 @@ import (
 	"v6node/internal/tunnel"
 )
 
-// runScheduler manages auto-rotation, tcp4 IPv4 watchdog, stats delta push (20s), and log retention.
+// runScheduler manages auto-rotation, dynamic IPv6 prefix watchdog (30s), tcp4 IPv4 watchdog,
+// stats delta push (20s), and log retention.
 func (s *Service) runScheduler(ctx context.Context) {
 	autoRotTicker := time.NewTicker(30 * time.Second)
+	prefixTicker := time.NewTicker(30 * time.Second)
 	statsTicker := time.NewTicker(20 * time.Second)
 	watchdogTicker := time.NewTicker(60 * time.Second)
 	retentionTicker := time.NewTicker(6 * time.Hour)
 	defer autoRotTicker.Stop()
+	defer prefixTicker.Stop()
 	defer statsTicker.Stop()
 	defer watchdogTicker.Stop()
 	defer retentionTicker.Stop()
@@ -28,6 +31,11 @@ func (s *Service) runScheduler(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+
+		case <-prefixTicker.C:
+			if _, err := s.CheckAndRebindSubnet(ctx); err != nil {
+				s.logger.Debug("ipv6 prefix refresh check skipped", "err", err)
+			}
 
 		case <-autoRotTicker.C:
 			s.runAutoRotatePass(ctx)

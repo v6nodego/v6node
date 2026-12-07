@@ -317,6 +317,28 @@ func (s *Service) tunnelPushHandler() http.Handler {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
+
+	mux.HandleFunc("POST /_tunnel/meta", func(w http.ResponseWriter, r *http.Request) {
+		nodeID := r.Header.Get("X-V6Node-ID")
+		var msg struct {
+			OldSubnet      string `json:"old_subnet"`
+			IPv6Subnet     string `json:"ipv6_subnet"`
+			IPv6Base       string `json:"ipv6_base"`
+			PrefixLen      int    `json:"prefix_len"`
+			ReboundProxies int    `json:"rebound_proxies"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&msg); err == nil && nodeID != "" && msg.IPv6Subnet != "" {
+			if node, err := s.repo.GetNode(r.Context(), nodeID); err == nil && node != nil {
+				_ = s.repo.UpdateNodeSessionInfo(r.Context(), nodeID, "", "", msg.IPv6Subnet, msg.IPv6Base, "", node.SessionEpoch)
+				alertMsg := fmt.Sprintf("Node %s tự phục hồi sau khi ISP đổi IPv6 prefix: %s -> %s (đã tái cấp phát %d proxy, giữ nguyên port & user:pass)",
+					node.Name, msg.OldSubnet, msg.IPv6Subnet, msg.ReboundProxies)
+				_ = s.repo.RecordAlert(r.Context(), "warning", "prefix", nodeID, alertMsg)
+				s.notifyTelegram(r.Context(), "🔄 "+alertMsg)
+			}
+			go func() { _ = s.SyncNodeNow(context.Background(), nodeID) }()
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	return mux
 }
 
