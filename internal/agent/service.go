@@ -393,6 +393,8 @@ func (s *Service) Status(ctx context.Context) model.NodeStatus {
 }
 
 // UpdateQuota enforces single-owner quota control: after enroll, Hub owns quota unless --force-local + audit.
+// When called remotely from Hub, port_start is locked to prevent UFW / ip_local_reserved_ports drift,
+// and the new range must continue covering all currently allocated proxies.
 func (s *Service) UpdateQuota(ctx context.Context, portStart, maxProxies int, fromHub, forceLocal bool) error {
 	if err := netmgr.ValidatePortRange(portStart, maxProxies); err != nil {
 		return err
@@ -403,6 +405,26 @@ func (s *Service) UpdateQuota(ctx context.Context, portStart, maxProxies int, fr
 	if s.isEnrolled(ctx) && !fromHub && !forceLocal {
 		return errors.New("node is enrolled with Central Hub; change quota from Hub or pass --force-local")
 	}
+
+	curStart, _ := s.getQuota(ctx)
+	if fromHub && portStart != curStart {
+		return fmt.Errorf("port_start cố định (%d) theo cấu hình lúc cài VPS — không thể đổi từ xa qua Hub", curStart)
+	}
+
+	existing, err := s.repo.ListProxies(ctx)
+	if err != nil {
+		return err
+	}
+	if maxProxies < len(existing) {
+		return fmt.Errorf("max_proxies (%d) không thể nhỏ hơn số proxy hiện có (%d)", maxProxies, len(existing))
+	}
+	portEnd := portStart + maxProxies - 1
+	for _, p := range existing {
+		if p.Port < portStart || p.Port > portEnd {
+			return fmt.Errorf("dải port mới %d-%d không bao phủ proxy đang chạy trên port %d", portStart, portEnd, p.Port)
+		}
+	}
+
 	if err := s.repo.SetMeta(ctx, "port_start", strconv.Itoa(portStart)); err != nil {
 		return err
 	}

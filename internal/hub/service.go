@@ -915,14 +915,24 @@ func (s *Service) EnrichProxies(proxies []model.HubMirrorProxy) []model.HubMirro
 	return proxies
 }
 
-// UpdateNodeQuota updates quota on Hub AND propagates to Node over yamux (if online).
+// UpdateNodeQuota updates max_proxies/meta on Hub AND propagates to Node over yamux (if online).
+// port_start is locked after enrollment to keep UFW and Linux ip_local_reserved_ports consistent.
 func (s *Service) UpdateNodeQuota(ctx context.Context, nodeID, name string, tags []string, portStart, maxProxies int) (*model.HubNode, int, error) {
-	if err := netmgr.ValidatePortRange(portStart, maxProxies); err != nil {
-		return nil, http.StatusBadRequest, err
-	}
 	node, err := s.repo.GetNode(ctx, nodeID)
 	if err != nil || node == nil {
 		return nil, http.StatusNotFound, errors.New("node not found")
+	}
+	if portStart == 0 {
+		portStart = node.PortStart
+	}
+	if portStart != node.PortStart {
+		return nil, http.StatusBadRequest, fmt.Errorf("port_start cố định (%d) theo lúc cài VPS, chỉ được thay đổi max_proxies trên Hub", node.PortStart)
+	}
+	if maxProxies < node.ProxyCount {
+		return nil, http.StatusBadRequest, fmt.Errorf("max_proxies (%d) không thể nhỏ hơn số proxy hiện có (%d)", maxProxies, node.ProxyCount)
+	}
+	if err := netmgr.ValidatePortRange(portStart, maxProxies); err != nil {
+		return nil, http.StatusBadRequest, err
 	}
 	if name == "" {
 		name = node.Name
@@ -931,7 +941,7 @@ func (s *Service) UpdateNodeQuota(ctx context.Context, nodeID, name string, tags
 		tags = node.Tags
 	}
 	// Propagate to Node if online (required when quota changes)
-	if portStart != node.PortStart || maxProxies != node.MaxProxies {
+	if maxProxies != node.MaxProxies {
 		code, err := s.CallNodeJSON(ctx, nodeID, http.MethodPut, "/agent/v1/quota", map[string]int{
 			"port_start":  portStart,
 			"max_proxies": maxProxies,

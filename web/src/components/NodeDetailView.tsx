@@ -190,9 +190,9 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
     try {
       await apiFetch(`/api/v1/nodes/${nodeId}`, {
         method: 'PATCH',
-        body: { port_start: Number(portStart), max_proxies: Number(maxProxies) },
+        body: { max_proxies: Number(maxProxies) },
       });
-      notify('ok', 'Đã cập nhật Quota port cho Node');
+      notify('ok', 'Đã cập nhật trần Max Proxies cho Node');
       await loadAll();
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Cập nhật Quota thất bại');
@@ -370,23 +370,29 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         </form>
 
         <form onSubmit={handleSaveQuota} className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
-          <div className="text-sm font-semibold text-white">
-            Hạn mức Port (Quota: {node.proxy_count}/{node.max_proxies})
+          <div className="flex items-center justify-between text-sm font-semibold text-white">
+            <span>Hạn mức Port (Quota: {node.proxy_count}/{node.max_proxies})</span>
+            <span className="text-[11px] font-mono font-normal text-slate-400">
+              {node.port_start}–{Math.min(65535, node.port_start + Math.max(1, maxProxies) - 1)}
+            </span>
           </div>
           <div className="grid grid-cols-3 gap-2.5">
             <div>
-              <label className="block text-[11px] text-slate-400 mb-1">Port bắt đầu</label>
+              <label className="block text-[11px] text-slate-400 mb-1">Port bắt đầu (cố định)</label>
               <input
                 type="number"
                 value={portStart}
-                onChange={(e) => setPortStart(Number(e.target.value))}
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                disabled
+                title="Port bắt đầu cố định theo lúc cài VPS để tránh lệch UFW và ip_local_reserved_ports"
+                className="w-full rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-1.5 text-xs text-slate-400 cursor-not-allowed"
               />
             </div>
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">Max Proxies</label>
               <input
                 type="number"
+                min={Math.max(1, node.proxy_count)}
+                max={65535 - node.port_start + 1}
                 value={maxProxies}
                 onChange={(e) => setMaxProxies(Number(e.target.value))}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
@@ -398,10 +404,15 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                 disabled={!node.online}
                 className="w-full rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 px-3 py-2 text-xs font-medium text-white cursor-pointer"
               >
-                Cập nhật Quota
+                Cập nhật
               </button>
             </div>
           </div>
+          {maxProxies > node.max_proxies && (
+            <div className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg px-2.5 py-1.5">
+              Lưu ý: Tăng trần vượt dải lúc cài ({node.port_start}–{node.port_start + maxProxies - 1}) cần mở thêm UFW / chạy lại install-node.sh với MAX_PROXIES mới trên VPS.
+            </div>
+          )}
         </form>
       </div>
 
