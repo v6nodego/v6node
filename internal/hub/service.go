@@ -956,6 +956,7 @@ func (s *Service) UpdateNodeQuota(ctx context.Context, nodeID, name string, tags
 	if err := netmgr.ValidatePortRange(portStart, maxProxies); err != nil {
 		return nil, http.StatusBadRequest, err
 	}
+	name = strings.TrimSpace(name)
 	if name == "" {
 		name = node.Name
 	}
@@ -973,6 +974,9 @@ func (s *Service) UpdateNodeQuota(ctx context.Context, nodeID, name string, tags
 		}
 	}
 	if err := s.repo.UpdateNodeQuotaAndMeta(ctx, nodeID, name, tags, portStart, maxProxies); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			return nil, http.StatusConflict, fmt.Errorf("tên node %q đã tồn tại", name)
+		}
 		return nil, http.StatusInternalServerError, err
 	}
 	updated, _ := s.repo.GetNode(ctx, nodeID)

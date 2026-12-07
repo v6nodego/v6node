@@ -13,6 +13,8 @@ import {
   EyeOff,
   Copy,
   Check,
+  Pencil,
+  X,
 } from 'lucide-react';
 import { apiFetch, formatBytes } from '../api';
 import {
@@ -67,6 +69,11 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   const [portStart, setPortStart] = useState(60000);
   const [maxProxies, setMaxProxies] = useState(1000);
 
+  // Rename / tags edit
+  const [editingMeta, setEditingMeta] = useState(false);
+  const [editName, setEditName] = useState('');
+  const [editTags, setEditTags] = useState('');
+
   // Quick rotate link / restore / check / logs popups
   const [rotateLinkInfo, setRotateLinkInfo] = useState<{ port: number; url: string; post_url: string } | null>(null);
   const [restoreInfo, setRestoreInfo] = useState<{ restore_token: string; command: string } | null>(null);
@@ -87,6 +94,8 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
       setDnsSub(n.subdomain || '');
       setPortStart(n.port_start);
       setMaxProxies(n.max_proxies);
+      setEditName(n.name);
+      setEditTags((n.tags || []).join(', '));
     } catch (err) {
       setMsg({ type: 'err', text: err instanceof Error ? err.message : 'Lỗi tải dữ liệu' });
     }
@@ -258,6 +267,32 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
     }
   };
 
+  const handleSaveMeta = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = editName.trim();
+    if (!trimmed) {
+      notify('err', 'Tên Node không được để trống');
+      return;
+    }
+    setBusy(true);
+    try {
+      await apiFetch(`/api/v1/nodes/${nodeId}`, {
+        method: 'PATCH',
+        body: {
+          name: trimmed,
+          tags: editTags.split(',').map((s) => s.trim()).filter(Boolean),
+        },
+      });
+      setEditingMeta(false);
+      notify('ok', `Đã đổi tên Node thành "${trimmed}"`);
+      await loadAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Đổi tên Node thất bại');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleGenerateRestore = async () => {
     try {
       const res = await apiFetch<{ restore_token: string; command: string }>(`/api/v1/nodes/${nodeId}/restore-token`, {
@@ -379,18 +414,75 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
             <ArrowLeft className="h-4 w-4" />
           </button>
           <div>
-            <div className="flex items-center gap-2.5">
-              <h2 className="text-2xl font-bold text-white">{node.name}</h2>
-              <span
-                className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${
-                  node.online
-                    ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                    : 'bg-slate-800 text-slate-400'
-                }`}
-              >
-                {node.online ? 'Online' : 'Offline (chỉ đọc Mirror)'}
-              </span>
-            </div>
+            {editingMeta ? (
+              <form onSubmit={handleSaveMeta} className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={editName}
+                  onChange={(e) => setEditName(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Escape' && setEditingMeta(false)}
+                  placeholder="Tên Node"
+                  autoFocus
+                  required
+                  className="rounded-lg border border-emerald-500/60 bg-slate-950 px-2.5 py-1 text-sm font-semibold text-white w-48"
+                />
+                <input
+                  type="text"
+                  value={editTags}
+                  onChange={(e) => setEditTags(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Escape' && setEditingMeta(false)}
+                  placeholder="Tags (vd: sg, prod)"
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 w-44"
+                />
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-2.5 py-1 text-xs font-semibold text-white cursor-pointer"
+                >
+                  <Check className="h-3.5 w-3.5" /> Lưu
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditName(node.name);
+                    setEditTags((node.tags || []).join(', '));
+                    setEditingMeta(false);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 px-2 py-1 text-xs text-slate-300 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" /> Hủy
+                </button>
+              </form>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-2xl font-bold text-white">{node.name}</h2>
+                <button
+                  onClick={() => {
+                    setEditName(node.name);
+                    setEditTags((node.tags || []).join(', '));
+                    setEditingMeta(true);
+                  }}
+                  title="Đổi tên Node & Tags"
+                  className="rounded-lg border border-slate-800 bg-slate-900 hover:bg-slate-800 p-1.5 text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <Pencil className="h-3.5 w-3.5" />
+                </button>
+                <span
+                  className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${
+                    node.online
+                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                      : 'bg-slate-800 text-slate-400'
+                  }`}
+                >
+                  {node.online ? 'Online' : 'Offline (chỉ đọc Mirror)'}
+                </span>
+                {node.tags?.map((t) => (
+                  <span key={t} className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300">
+                    {t}
+                  </span>
+                ))}
+              </div>
+            )}
             <p className="text-xs text-slate-400 font-mono mt-0.5">
               ID: {node.id} · Driver: {node.driver} · IPv4: {node.ipv4_public || '—'} · Subnet: {node.ipv6_subnet || '—'} · Rev: #{node.last_applied_rev}
             </p>
