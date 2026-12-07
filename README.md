@@ -48,6 +48,15 @@ curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/instal
 ```
 *(Chạy lại lệnh cài để nâng cấp binary sẽ tự động giữ nguyên danh tính Node, không enroll lại.)*
 
+### Cách khác — Chạy Hub + `cloudflared` bằng Docker / Kiri (trên máy tính cá nhân hoặc VPS)
+```bash
+cp .env.hub.example .env.hub
+# Điền domain & CF_TUNNEL_TOKEN vào .env.hub, sau đó chạy:
+docker compose --env-file .env.hub -f docker-compose.hub.yml up -d --build
+```
+- `cloudflared` dùng chung network namespace (`network_mode: service:v6node-hub`) nên trên Cloudflare Tunnel bạn vẫn trỏ Public Hostname về **`http://127.0.0.1:8038`**.
+- Toàn bộ `hub.db` + `master.key` lưu bền vững trong volume `v6node_hub_data`.
+
 ---
 
 ## 2. Di trú từ `3proxy` cũ & Khôi phục VPS

@@ -1,0 +1,33 @@
+# Stage 1: Build embedded React + Tailwind v4 Web UI
+FROM node:22-alpine AS ui-builder
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
+
+# Stage 2: Build static pure-Go v6node-hub binary
+FROM golang:1.24-alpine AS go-builder
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
+COPY --from=ui-builder /src/internal/webui/dist ./internal/webui/dist
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/v6node-hub ./cmd/v6node-hub
+
+# Stage 3: Minimal runtime image
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates tzdata \
+ && adduser -D -H -s /sbin/nologin v6node-hub \
+ && mkdir -p /data \
+ && chown -R v6node-hub:v6node-hub /data
+
+COPY --from=go-builder /out/v6node-hub /usr/local/bin/v6node-hub
+
+USER v6node-hub
+VOLUME ["/data"]
+EXPOSE 8038
+
+ENTRYPOINT ["/usr/local/bin/v6node-hub"]
+CMD ["-listen", "0.0.0.0:8038", "-data-dir", "/data", "-master-key", "/data/master.key"]

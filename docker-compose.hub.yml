@@ -1,0 +1,46 @@
+services:
+  v6node-hub:
+    build:
+      context: .
+      dockerfile: Dockerfile.hub
+    container_name: v6node-hub
+    restart: unless-stopped
+    ports:
+      # Chỉ mở ra localhost máy bạn (không lộ ra LAN/Internet)
+      - "127.0.0.1:8038:8038"
+    environment:
+      V6NODE_PUBLIC_UI_URL: "${V6NODE_PUBLIC_UI_URL:-https://hub.example.com}"
+      V6NODE_PUBLIC_API_URL: "${V6NODE_PUBLIC_API_URL:-https://hub.example.com}"
+      V6NODE_ADMIN_PASS: "${V6NODE_ADMIN_PASS:-}"
+    command:
+      - "-listen"
+      - "0.0.0.0:8038"
+      - "-data-dir"
+      - "/data"
+      - "-master-key"
+      - "/data/master.key"
+      - "-admin-user"
+      - "${V6NODE_ADMIN_USER:-admin}"
+      - "-secure-cookies=${V6NODE_SECURE_COOKIES:-true}"
+    volumes:
+      # Lưu hub.db, backups và master.key bền vững ngoài container
+      - v6node_hub_data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8038/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: v6node-cloudflared
+    restart: unless-stopped
+    # Dùng chung network namespace với v6node-hub -> Cloudflare Public Hostname trỏ thẳng http://127.0.0.1:8038
+    network_mode: "service:v6node-hub"
+    depends_on:
+      v6node-hub:
+        condition: service_healthy
+    command: tunnel --no-autoupdate run --token ${CF_TUNNEL_TOKEN}
+
+volumes:
+  v6node_hub_data:
