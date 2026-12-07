@@ -599,8 +599,11 @@ func (s *Service) EnrollNode(ctx context.Context, req model.EnrollRequest, obser
 	}
 
 	ipv4Pub := req.IPv4Public
-	if parsed, err := netip.ParseAddr(observedIP); err == nil && parsed.Unmap().Is4() {
-		ipv4Pub = parsed.Unmap().String()
+	if parsed, err := netip.ParseAddr(observedIP); err == nil {
+		u := parsed.Unmap()
+		if u.Is4() && (!u.IsLoopback() && !u.IsPrivate() || ipv4Pub == "") {
+			ipv4Pub = u.String()
+		}
 	}
 
 	node, err := s.repo.CreateNode(ctx, model.HubNode{
@@ -653,8 +656,11 @@ func (s *Service) RestoreNode(ctx context.Context, req model.RestoreNodeRequest,
 	s.broker.Disconnect(req.NodeID)
 
 	ipv4Pub := req.IPv4Public
-	if parsed, err := netip.ParseAddr(observedIP); err == nil && parsed.Unmap().Is4() {
-		ipv4Pub = parsed.Unmap().String()
+	if parsed, err := netip.ParseAddr(observedIP); err == nil {
+		u := parsed.Unmap()
+		if u.Is4() && (!u.IsLoopback() && !u.IsPrivate() || ipv4Pub == "") {
+			ipv4Pub = u.String()
+		}
 	}
 
 	prevSubnet := node.IPv6Subnet

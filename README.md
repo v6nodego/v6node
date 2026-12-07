@@ -31,18 +31,20 @@ curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/probe-
 ```bash
 curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-hub.sh | sudo bash
 ```
-*(Script tự động tải binary `v6node-hub` từ GitHub Releases, sinh `/etc/v6node-hub/master.key`, tạo systemd service và cài `cloudflared` nếu bạn nhập Tunnel Token.)*
+*(Script tự tải binary từ GitHub Releases, sinh `/etc/v6node-hub/master.key`, tạo systemd service và cài `cloudflared` nếu bạn nhập Tunnel Token.)*
 
-### Cấu hình bắt buộc trên Cloudflare Dashboard
-1. **Tách 2 Public Hostname** trong Cloudflare Tunnel, cả hai trỏ về `http://127.0.0.1:8038`:
-   - `hub.domain.com` → **BẬT Cloudflare Access** để bảo vệ Web UI Admin.
-   - `api.domain.com` → **Bypass Cloudflare Access** + thêm **WAF Skip Rule** cho `/api/v1/agent/ws`, `/api/v1/agent/*`, `/api/v1/r/*`, `/api/v1/echo` và External API.
-2. **Tắt Pseudo IPv4**: Cloudflare Dashboard → **Network** → đặt **Pseudo IPv4 = Off** để `/api/v1/echo` trả đúng địa chỉ IPv6 thật khi kiểm tra egress.
+#### Thiết lập Cloudflare Tunnel (làm 1 lần duy nhất)
+- **Cách đơn giản nhất (1 domain duy nhất)**: Tạo 1 Public Hostname (vd `hub.domain.com`) trỏ về `http://127.0.0.1:8038`. Dùng luôn trang đăng nhập sẵn có của `v6node-hub` (bcrypt + HttpOnly cookie + CSRF + rate-limit). *(Mặc định Cloudflare đã đặt **Pseudo IPv4 = Off**, chỉ cần kiểm tra nếu bạn từng tự bật lên.)*
+- **Tùy chọn nâng cao (nếu muốn bật thêm Cloudflare Access/OTP trước Web UI)**: Tách 2 Public Hostname cùng trỏ về `http://127.0.0.1:8038`:
+  - `hub.domain.com` → Bật Cloudflare Access cho Web UI.
+  - `api.domain.com` → Bypass Access + WAF Skip Rule cho `/api/v1/agent/*`, `/api/v1/r/*`, `/api/v1/echo`.
 
-### Bước 2 — Cài VPS Node & Tự động Enroll vào Hub
-Mở Web UI → nhấn **Thêm VPS Node** → copy lệnh 1-liner và chạy trên VPS:
+### Bước 2 — Cài VPS Node & Tự động Enroll vào Hub (hỗ trợ chạy chung ngay trên VPS Hub!)
+> **Chỉ có 1 VPS?** Bạn hoàn toàn có thể cài `v6node` (Node) **ngay trên chính VPS đang chạy `v6node-hub`** (tổng RAM cả Hub + Node + `cloudflared` chỉ ~40–60 MB, tách biệt user & port nên không xung đột).
+
+Mở Web UI → nhấn **Thêm VPS Node** → copy lệnh 1-liner và chạy trên VPS (kể cả chính VPS Hub):
 ```bash
-curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo HUB_URL=https://api.domain.com ENROLL_TOKEN=<ENROLL_TOKEN> PORT_START=60000 MAX_PROXIES=1000 bash
+curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo HUB_URL=https://hub.domain.com ENROLL_TOKEN=<ENROLL_TOKEN> PORT_START=60000 MAX_PROXIES=1000 bash
 ```
 *(Chạy lại lệnh cài để nâng cấp binary sẽ tự động giữ nguyên danh tính Node, không enroll lại.)*
 

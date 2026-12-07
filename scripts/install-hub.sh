@@ -54,8 +54,8 @@ echo "======================================================================"
 echo "  v6node Central Hub Installer (${GITHUB_REPO} @ ${VERSION})"
 echo "======================================================================"
 
-[[ -z "$PUBLIC_UI_URL" ]] && prompt_tty "Web UI URL (bật Cloudflare Access)" "https://hub.example.com" PUBLIC_UI_URL
-[[ -z "$PUBLIC_API_URL" ]] && prompt_tty "API URL (Agent WSS + External API)" "https://api.example.com" PUBLIC_API_URL
+[[ -z "$PUBLIC_UI_URL" ]] && prompt_tty "Domain Hub của bạn (vd: https://hub.domain.com)" "https://hub.example.com" PUBLIC_UI_URL
+[[ -z "$PUBLIC_API_URL" ]] && prompt_tty "API URL cho Agent/API (Enter để dùng chung ${PUBLIC_UI_URL})" "${PUBLIC_UI_URL}" PUBLIC_API_URL
 [[ -z "$ADMIN_PASS" && "$NON_INTERACTIVE" != true ]] && prompt_tty "Mật khẩu Admin (Enter = random)" "" ADMIN_PASS
 [[ -z "$CF_TUNNEL_TOKEN" && "$NON_INTERACTIVE" != true ]] && prompt_tty "Cloudflare Tunnel Token (Enter = bỏ qua)" "" CF_TUNNEL_TOKEN
 
@@ -164,9 +164,12 @@ echo "======================================================================"
 echo "Xem mật khẩu admin khởi tạo lần đầu:"
 echo "  journalctl -u v6node-hub -n 15 --no-pager"
 echo ""
-echo "⚠️  Cấu hình Cloudflare Zero Trust & DNS:"
-echo "  1. Trỏ ${PUBLIC_UI_URL} -> http://127.0.0.1:8038 (BẬT Cloudflare Access)"
-echo "  2. Trỏ ${PUBLIC_API_URL} -> http://127.0.0.1:8038 (BYPASS Access + WAF Skip cho /api/v1/agent/*, /api/v1/r/*, /api/v1/echo)"
-echo "  3. Cloudflare Dashboard -> Network -> TẮT Pseudo IPv4 (Off)"
-echo "  4. Backup định kỳ: VACUUM INTO + /etc/v6node-hub/master.key"
+echo "📋 Thiết lập Cloudflare Tunnel (chỉ làm 1 lần, mất ~1 phút):"
+echo "  - Cách đơn giản (khuyên dùng): Trỏ ${PUBLIC_UI_URL} -> http://127.0.0.1:8038 (dùng login sẵn có của Hub)."
+echo "  - Nâng cao (nếu bật Cloudflare Access cho UI): tách riêng ${PUBLIC_API_URL} bypass Access + WAF Skip cho /api/v1/agent/*, /api/v1/r/*, /api/v1/echo."
+echo "  - Đảm bảo Cloudflare Network -> Pseudo IPv4 đang ở mức Off (mặc định sẵn là Off)."
+echo ""
+echo "💡 Dùng chung 1 VPS làm cả Hub + Node Proxy:"
+echo "  Mở Web UI -> Thêm VPS Node -> copy lệnh 1-liner chạy ngay trên chính VPS này!"
+echo "  (Backup định kỳ: dùng nút VACUUM INTO trong Settings + giữ file /etc/v6node-hub/master.key)"
 echo "======================================================================"
