@@ -109,6 +109,7 @@ func TestLinuxNetnsIPv6OnlinkAndRouted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewLinuxDriverWithHandle: %v", err)
 	}
+	drv.SetNamespace(testNS)
 	if drv.Info().IPv6Base != baseIP {
 		t.Fatalf("detected base %s, want %s", drv.Info().IPv6Base, baseIP)
 	}

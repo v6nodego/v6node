@@ -45,7 +45,7 @@ jobs:
           go test -fuzz=FuzzSOCKS5AndHTTPParsers -fuzztime=5s ./internal/proxyengine
 
       - name: Run Real Linux Netns + Veth + IPv6 Integration Tests (C1/F2/F3/C2)
-        run: sudo -E $(which go) test -v -tags=integration ./internal/netmgr/...
+        run: sudo env "PATH=$PATH" "GOPATH=$(go env GOPATH)" "GOMODCACHE=$(go env GOMODCACHE)" go test -v -tags=integration ./internal/netmgr/...
 
       - name: Cross-compile static Linux amd64 & arm64 binaries
         run: |

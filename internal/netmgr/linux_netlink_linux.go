@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
 
 	"v6node/internal/model"
@@ -28,10 +29,19 @@ const InfinityLifeTime = 0xFFFFFFFF
 type LinuxNetlinkDriver struct {
 	mu       sync.RWMutex
 	handle   *netlink.Handle
+	ns       *netns.NsHandle
 	link     netlink.Link
 	info     NetInfo
 	mode     string // routed | onlink
 	setupRan bool
+}
+
+// SetNamespace pins netlink subscriptions (e.g. RTM_DELADDR) to a specific Linux netns.
+func (d *LinuxNetlinkDriver) SetNamespace(ns netns.NsHandle) {
+	d.mu.Lock()
+	nsCopy := ns
+	d.ns = &nsCopy
+	d.mu.Unlock()
 }
 
 // NewLinuxDriver creates and initializes a LinuxNetlinkDriver for mode ("auto", "routed", "onlink").
@@ -414,12 +424,15 @@ func (d *LinuxNetlinkDriver) SubscribeAddrDeletes(ctx context.Context, ch chan<-
 	if d.link != nil {
 		linkIdx = d.link.Attrs().Index
 	}
+	nsPtr := d.ns
 	d.mu.RUnlock()
 
 	updates := make(chan netlink.AddrUpdate, 128)
 	done := make(chan struct{})
-	if err := netlink.AddrSubscribe(updates, done); err != nil {
-		return fmt.Errorf("netlink AddrSubscribe: %w", err)
+	if err := netlink.AddrSubscribeWithOptions(updates, done, netlink.AddrSubscribeOptions{
+		Namespace: nsPtr,
+	}); err != nil {
+		return fmt.Errorf("netlink AddrSubscribeWithOptions: %w", err)
 	}
 	go func() {
 		defer close(done)
