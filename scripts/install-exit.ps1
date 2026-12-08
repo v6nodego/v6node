@@ -1,9 +1,9 @@
-﻿# =============================================================================
-# v6node — Windows NAT Exit Node 1-Liner Installer (Windows Service + System Tray)
-# Usage (PowerShell Administrator - khuyên dùng để hỗ trợ đa IPv6 & tự chạy nền):
+# =============================================================================
+# v6node - Windows NAT Exit Node 1-Liner Installer (Windows Service + System Tray)
+# Usage (PowerShell Administrator - khuyen dung de ho tro da IPv6 & chay nen):
 #   $env:HUB_URL='https://api.domain.com'; $env:ENROLL_TOKEN='<tok>'; irm https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-exit.ps1 | iex
 #
-# Chế độ Portable (không cần quyền Admin, chạy IPv4-only + System Tray):
+# Portable mode (khong can Admin, chay IPv4-only + System Tray):
 #   $env:PORTABLE='1'; $env:HUB_URL='https://api.domain.com'; $env:ENROLL_TOKEN='<tok>'; irm https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-exit.ps1 | iex
 # =============================================================================
 
@@ -22,16 +22,16 @@ $LocalBin        = if ($env:V6NODE_BIN_LOCAL) { $env:V6NODE_BIN_LOCAL } else { '
 $SocketAddr      = 'tcp://127.0.0.1:18039'
 
 if ($RelayTransport -notin @('auto', 'quic', 'tcp')) {
-    throw "RELAY_TRANSPORT không hợp lệ (chỉ hỗ trợ auto | quic | tcp): $RelayTransport"
+    throw "RELAY_TRANSPORT khong hop le (chi ho tro auto | quic | tcp): $RelayTransport"
 }
 
 if ($HubUrl -ne '') {
     if ($HubUrl -notmatch '^https?://[A-Za-z0-9._:@\[\]-]+(/[A-Za-z0-9._~:/?#@!%+=-]*)?$') {
-        throw "HUB_URL không hợp lệ: $HubUrl"
+        throw "HUB_URL khong hop le: $HubUrl"
     }
     if ($HubUrl -like 'http://*' -and -not $AllowInsecure) {
         if ($HubUrl -notmatch '^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/|$)') {
-            throw "HUB_URL dùng HTTP không mã hóa bị từ chối (dùng HTTPS hoặc bật `$env:ALLOW_INSECURE_HUB='1'): $HubUrl"
+            throw "HUB_URL dung HTTP khong ma hoa bi tu choi (dung HTTPS hoac dat `$env:ALLOW_INSECURE_HUB='1'): $HubUrl"
         }
     }
 }
@@ -40,8 +40,8 @@ $CurrentPrincipal = New-Object Security.Principal.WindowsPrincipal([Security.Pri
 $IsAdmin = $CurrentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
 if (-not $IsAdmin -and -not $PortableMode) {
-    Write-Host "[!] PowerShell không chạy với quyền Administrator — tự động chuyển sang chế độ Portable (IPv4-only + System Tray)." -ForegroundColor Yellow
-    Write-Host "    (Để chạy Windows Service nền & cấp phát nhiều IPv6 qua iphlpapi.dll, hãy mở PowerShell 'Run as Administrator' rồi chạy lại lệnh này.)" -ForegroundColor Yellow
+    Write-Host "[!] PowerShell khong chay voi quyen Administrator - tu dong chuyen sang che do Portable (IPv4-only + System Tray)." -ForegroundColor Yellow
+    Write-Host "    (De chay Windows Service nen & cap phat nhieu IPv6 qua iphlpapi.dll, hay mo PowerShell 'Run as Administrator' roi chay lai.)" -ForegroundColor Yellow
     $PortableMode = $true
 }
 
@@ -64,15 +64,15 @@ $DataDir = if ($env:DATA_DIR) {
 $ExePath = Join-Path $InstallDir 'v6node.exe'
 
 Write-Host "======================================================================" -ForegroundColor Cyan
-Write-Host "  v6node — Windows NAT Exit Node Installer ($Repo @ $Version)" -ForegroundColor Cyan
-Write-Host "  Mode: $(if ($PortableMode) { 'Portable Tray (IPv4-only)' } else { 'Windows Service + System Tray (Hỗ trợ đa IPv6)' })" -ForegroundColor Cyan
+Write-Host "  v6node - Windows NAT Exit Node Installer ($Repo @ $Version)" -ForegroundColor Cyan
+Write-Host "  Mode: $(if ($PortableMode) { 'Portable Tray (IPv4-only)' } else { 'Windows Service + System Tray (Ho tro da IPv6)' })" -ForegroundColor Cyan
 Write-Host "  Dir : $InstallDir | Data: $DataDir" -ForegroundColor Cyan
 Write-Host "======================================================================" -ForegroundColor Cyan
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 
-# 1. Tải & verify SHA-256 binary v6node-windows-amd64.exe
+# 1. Tai va xac thuc SHA-256 binary v6node-windows-amd64.exe
 $AssetName = 'v6node-windows-amd64.exe'
 $TempDir   = Join-Path ([System.IO.Path]::GetTempPath()) ("v6node-install-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
@@ -81,10 +81,10 @@ try {
     $StagedBin = Join-Path $TempDir $AssetName
     if ($LocalBin -ne '') {
         if (-not (Test-Path $LocalBin)) {
-            throw "Không tìm thấy binary local V6NODE_BIN_LOCAL: $LocalBin"
+            throw "Khong tim thay binary local V6NODE_BIN_LOCAL: $LocalBin"
         }
         Copy-Item -Path $LocalBin -Destination $StagedBin -Force
-        Write-Host "[*] Sử dụng binary local: $LocalBin" -ForegroundColor Green
+        Write-Host "[*] Su dung binary local: $LocalBin" -ForegroundColor Green
     } else {
         $BaseUrl = if ($Version -eq 'latest') {
             "https://github.com/$Repo/releases/latest/download"
@@ -94,13 +94,14 @@ try {
         $BinUrl  = "$BaseUrl/$AssetName"
         $SumsUrl = "$BaseUrl/SHA256SUMS.txt"
 
-        Write-Host "[1/4] Đang tải $AssetName từ $BinUrl ..."
+        Write-Host "[1/4] Dang tai $AssetName tu $BinUrl ..."
         Invoke-WebRequest -Uri $BinUrl -OutFile $StagedBin -UseBasicParsing
 
-        Write-Host "[2/4] Đang xác thực chữ ký SHA-256 từ SHA256SUMS.txt ..."
-        $SumsText = (Invoke-WebRequest -Uri $SumsUrl -UseBasicParsing).Content
+        Write-Host "[2/4] Dang xac thuc chu ky SHA-256 tu SHA256SUMS.txt ..."
+        $SumsFile = Join-Path $TempDir 'SHA256SUMS.txt'
+        Invoke-WebRequest -Uri $SumsUrl -OutFile $SumsFile -UseBasicParsing
         $ExpectedHash = ''
-        foreach ($line in ($SumsText -split "`r?`n")) {
+        foreach ($line in (Get-Content -Path $SumsFile)) {
             $trim = $line.Trim()
             if ($trim -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
                 if ($Matches[2].Trim() -eq $AssetName) {
@@ -110,17 +111,17 @@ try {
             }
         }
         if ($ExpectedHash -eq '') {
-            throw "Không tìm thấy checksum SHA-256 cho $AssetName trong SHA256SUMS.txt — hủy cài đặt!"
+            throw "Khong tim thay checksum SHA-256 cho $AssetName trong SHA256SUMS.txt - huy cai dat!"
         }
         $ActualHash = (Get-FileHash -Path $StagedBin -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($ActualHash -ne $ExpectedHash) {
-            throw "SHA-256 KHÔNG KHỚP cho $AssetName! (kỳ vọng=$ExpectedHash, thực tế=$ActualHash)"
+            throw "SHA-256 KHONG KHOP cho $AssetName! (ky vong=$ExpectedHash, thuc te=$ActualHash)"
         }
-        Write-Host "      SHA-256 hợp lệ ($($ActualHash.Substring(0, 16))...)" -ForegroundColor Green
+        Write-Host "      SHA-256 hop le ($($ActualHash.Substring(0, 16))...)" -ForegroundColor Green
     }
 
-    # Dừng các tiến trình v6node cũ (Service & Tray) trước khi thay file .exe
-    Write-Host "[3/4] Đang cài đặt binary vào $ExePath ..."
+    # Dung cac tien trinh v6node cu (Service & Tray) truoc khi thay file .exe
+    Write-Host "[3/4] Dang cai dat binary vao $ExePath ..."
     if (-not $PortableMode) {
         $svc = Get-Service -Name 'v6node-exit' -ErrorAction SilentlyContinue
         if ($null -ne $svc -and $svc.Status -ne 'Stopped') {
@@ -142,18 +143,19 @@ if (-not (Test-Path $RunRegPath)) {
 }
 
 if (-not $PortableMode) {
-    Write-Host "[4/4] Đang cài Windows Service 'v6node-exit' & System Tray Companion..."
+    Write-Host "[4/4] Dang cai Windows Service 'v6node-exit' & System Tray Companion..."
     & $ExePath service install -data-dir $DataDir -socket $SocketAddr -relay-transport $RelayTransport
     if ($LASTEXITCODE -ne 0) {
-        throw "Cài Windows Service v6node-exit thất bại (exit=$LASTEXITCODE)"
+        throw "Cai Windows Service v6node-exit that bai (exit=$LASTEXITCODE)"
     }
     & $ExePath service start
     if ($LASTEXITCODE -ne 0) {
-        throw "Khởi động Windows Service v6node-exit thất bại (exit=$LASTEXITCODE)"
+        throw "Khoi dong Windows Service v6node-exit that bai (exit=$LASTEXITCODE)"
     }
 
-    # Chờ loopback control socket 127.0.0.1:18039 sẵn sàng
+    # Cho loopback control socket 127.0.0.1:18039 san sang
     $Ready = $false
+    $stOut = $null
     for ($i = 0; $i -lt 30; $i++) {
         Start-Sleep -Milliseconds 250
         $TokenFile = Join-Path $DataDir 'local.token'
@@ -173,14 +175,14 @@ if (-not $PortableMode) {
 
     if ($HubUrl -ne '' -and $EnrollToken -ne '') {
         if (-not $Ready) {
-            Write-Warning "Dịch vụ v6node-exit khởi động chậm — thử ghi danh ngay..."
+            Write-Warning "Dich vu v6node-exit khoi dong cham - thu ghi danh ngay..."
         }
         $NeedEnroll = $true
         if (-not $ForceReenroll -and $Ready) {
             try {
-                $stObj = ($stOut | ConvertFrom-Json)
+                $stObj = (($stOut -join "`n") | ConvertFrom-Json)
                 if ($stObj.enrolled -eq $true -and $stObj.hub_connected -eq $true) {
-                    Write-Host "[*] Máy này đã kết nối Hub bình thường — giữ nguyên danh tính cũ." -ForegroundColor Cyan
+                    Write-Host "[*] May nay da ket noi Hub binh thuong - giu nguyen danh tinh cu." -ForegroundColor Cyan
                     $NeedEnroll = $false
                 }
             } catch {
@@ -188,48 +190,56 @@ if (-not $PortableMode) {
             }
         }
         if ($NeedEnroll) {
-            Write-Host "      Đang ghi danh NAT Exit Node vào Central Hub ($HubUrl)..."
+            Write-Host "      Dang ghi danh NAT Exit Node vao Central Hub ($HubUrl)..."
             & $ExePath enroll -socket $SocketAddr -hub-url $HubUrl -token $EnrollToken
             if ($LASTEXITCODE -ne 0) {
-                throw "Ghi danh (enroll) thất bại! Kiểm tra lại HUB_URL và ENROLL_TOKEN."
+                throw "Ghi danh (enroll) that bai! Kiem tra lai HUB_URL va ENROLL_TOKEN."
             }
         }
     }
 
-    # Đăng ký tự mở System Tray Companion khi đăng nhập Windows & khởi chạy ngay
-    $TrayCmd = "`"$ExePath`" tray -data-dir `"$DataDir`" -socket `"$SocketAddr`""
+    # Dang ky tu mo System Tray Companion khi dang nhap Windows & khoi chay ngay
+    $TrayArgStr = "tray -data-dir `"$DataDir`" -socket `"$SocketAddr`""
+    $TrayCmd = "`"$ExePath`" $TrayArgStr"
     Set-ItemProperty -Path $RunRegPath -Name 'v6nodeExitTray' -Value $TrayCmd
-    Start-Process -FilePath $ExePath -ArgumentList @('tray', '-data-dir', $DataDir, '-socket', $SocketAddr) -WindowStyle Hidden
+    Start-Process -FilePath $ExePath -ArgumentList $TrayArgStr -WindowStyle Hidden
 
     Write-Host ""
     Write-Host "======================================================================" -ForegroundColor Green
-    Write-Host "  CÀI ĐẶT v6node NAT EXIT NODE (WINDOWS SERVICE + TRAY) HOÀN TẤT!" -ForegroundColor Green
-    Write-Host "  • Service : v6node-exit (chạy nền LocalSystem, tự mở khi khởi động)" -ForegroundColor Green
-    Write-Host "  • Tray UI : Biểu tượng xanh/vàng/đỏ đã xuất hiện ở khay hệ thống" -ForegroundColor Green
-    Write-Host "  • Firewall: Mở 0 port inbound (chỉ kết nối outbound QUIC/TCP)" -ForegroundColor Green
+    Write-Host "  CAI DAT v6node NAT EXIT NODE (WINDOWS SERVICE + TRAY) HOAN TAT!" -ForegroundColor Green
+    Write-Host "  * Service : v6node-exit (chay nen LocalSystem, tu mo khi khoi dong)" -ForegroundColor Green
+    Write-Host "  * Tray UI : Bieu tuong xanh/vang/do da xuat hien o khay he thong" -ForegroundColor Green
+    Write-Host "  * Firewall: Mo 0 port inbound (chi ket noi outbound QUIC/TCP)" -ForegroundColor Green
     Write-Host "======================================================================" -ForegroundColor Green
 } else {
-    Write-Host "[4/4] Đang khởi chạy v6node NAT Exit ở chế độ Portable Tray..."
-    $TrayArgs = @('exit-agent', '-data-dir', $DataDir, '-socket', $SocketAddr, '-relay-transport', $RelayTransport, '-tray')
+    Write-Host "[4/4] Dang khoi chay v6node NAT Exit o che do Portable Tray..."
+    $BaseArgParts = @(
+        'exit-agent',
+        "-data-dir `"$DataDir`"",
+        "-socket `"$SocketAddr`"",
+        "-relay-transport $RelayTransport",
+        '-tray'
+    )
     if ($HubUrl -ne '') {
-        $TrayArgs += @('-hub-url', $HubUrl)
+        $BaseArgParts += "-hub-url `"$HubUrl`""
     }
     if ($AllowInsecure) {
-        $TrayArgs += '-allow-insecure-hub'
+        $BaseArgParts += '-allow-insecure-hub'
     }
-    $RunCmd = "`"$ExePath`" " + ($TrayArgs -join ' ')
+    $RunArgStr = $BaseArgParts -join ' '
+    $RunCmd = "`"$ExePath`" $RunArgStr"
     Set-ItemProperty -Path $RunRegPath -Name 'v6nodeExitTray' -Value $RunCmd
 
-    $LaunchArgs = @($TrayArgs)
+    $LaunchArgStr = $RunArgStr
     if ($EnrollToken -ne '') {
-        $LaunchArgs += @('-enroll-token', $EnrollToken)
+        $LaunchArgStr = "$LaunchArgStr -enroll-token `"$EnrollToken`""
     }
-    Start-Process -FilePath $ExePath -ArgumentList $LaunchArgs -WindowStyle Hidden
+    Start-Process -FilePath $ExePath -ArgumentList $LaunchArgStr -WindowStyle Hidden
 
     Write-Host ""
     Write-Host "======================================================================" -ForegroundColor Green
-    Write-Host "  KHỞI CHẠY v6node NAT EXIT (PORTABLE TRAY) HOÀN TẤT!" -ForegroundColor Green
-    Write-Host "  • Biểu tượng v6node đã xuất hiện ở khay hệ thống góc dưới bên phải." -ForegroundColor Green
-    Write-Host "  • Lưu ý: Chế độ Portable không có quyền Admin nên chạy ở IPv4-only." -ForegroundColor Yellow
+    Write-Host "  KHOI CHAY v6node NAT EXIT (PORTABLE TRAY) HOAN TAT!" -ForegroundColor Green
+    Write-Host "  * Bieu tuong v6node da xuat hien o khay he thong goc duoi ben phai." -ForegroundColor Green
+    Write-Host "  * Luu y: Che do Portable khong co quyen Admin nen chay o IPv4-only." -ForegroundColor Yellow
     Write-Host "======================================================================" -ForegroundColor Green
 }
