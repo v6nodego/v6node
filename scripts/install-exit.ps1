@@ -8,7 +8,25 @@
 # =============================================================================
 
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+function Download-FastFile {
+    param([string]$Uri, [string]$OutFile)
+    $curlCmd = Get-Command 'curl.exe' -ErrorAction SilentlyContinue
+    if ($null -ne $curlCmd) {
+        & $curlCmd.Source -fsSL --tlsv1.2 -o $OutFile $Uri
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $OutFile)) {
+            return
+        }
+    }
+    $wc = New-Object System.Net.WebClient
+    try {
+        $wc.DownloadFile($Uri, $OutFile)
+    } finally {
+        $wc.Dispose()
+    }
+}
 
 $Repo            = if ($env:GITHUB_REPO)     { $env:GITHUB_REPO }     else { 'v6nodego/v6node' }
 $Version         = if ($env:VERSION)         { $env:VERSION }         else { 'latest' }
@@ -95,11 +113,11 @@ try {
         $SumsUrl = "$BaseUrl/SHA256SUMS.txt"
 
         Write-Host "[1/4] Dang tai $AssetName tu $BinUrl ..."
-        Invoke-WebRequest -Uri $BinUrl -OutFile $StagedBin -UseBasicParsing
+        Download-FastFile -Uri $BinUrl -OutFile $StagedBin
 
         Write-Host "[2/4] Dang xac thuc chu ky SHA-256 tu SHA256SUMS.txt ..."
         $SumsFile = Join-Path $TempDir 'SHA256SUMS.txt'
-        Invoke-WebRequest -Uri $SumsUrl -OutFile $SumsFile -UseBasicParsing
+        Download-FastFile -Uri $SumsUrl -OutFile $SumsFile
         $ExpectedHash = ''
         foreach ($line in (Get-Content -Path $SumsFile)) {
             $trim = $line.Trim()
