@@ -92,14 +92,14 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   const [vpnRotateScope, setVpnRotateScope] = useState<'' | 'same_location' | 'same_country' | 'any_geo'>('');
   const [vpnLocLoading, setVpnLocLoading] = useState(false);
 
-  // Node-level default rotation & idle-sleep policies
+  // Node-level default rotation & idle-sleep policies (VPN defaults to 15 min idle sleep + Wake-on-Demand)
   const [nodeDefaults, setNodeDefaults] = useState<NodeDefaults>({
     default_auto_rotate_min: 0,
     default_vpn_rotate_scope: 'same_location',
-    default_idle_disconnect_min: 0,
+    default_idle_disconnect_min: 15,
   });
   const [defAutoRot, setDefAutoRot] = useState(0);
-  const [defIdleDisc, setDefIdleDisc] = useState(0);
+  const [defIdleDisc, setDefIdleDisc] = useState(15);
   const [defRotScope, setDefRotScope] = useState<'same_location' | 'same_country' | 'any_geo'>('same_location');
   const [defApplyExisting, setDefApplyExisting] = useState(false);
   const defaultsLoadedRef = useRef(false);

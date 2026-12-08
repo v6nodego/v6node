@@ -2232,10 +2232,15 @@ func (s *VPNService) hubEchoURL(ctx context.Context) string {
 
 // --- Node Defaults, Idle Tunnel Sleep & Wake-on-Demand ---
 
+// DefaultVPNIdleDisconnectMin is the out-of-the-box idle sleep timeout (minutes) for VPN nodes
+// so unused tunnels don't waste RAM or provider seats (Wake-on-Demand brings them back automatically).
+const DefaultVPNIdleDisconnectMin = 15
+
 // GetDefaults returns node-wide default rotation & idle-disconnect policies stored in node_meta.
 func (s *VPNService) GetDefaults(ctx context.Context) model.NodeDefaults {
 	d := model.NodeDefaults{
-		DefaultVPNRotateScope: model.VPNRotateSameLocation,
+		DefaultVPNRotateScope:    model.VPNRotateSameLocation,
+		DefaultIdleDisconnectMin: DefaultVPNIdleDisconnectMin,
 	}
 	if v, _ := s.repo.GetMeta(ctx, "default_auto_rotate_min"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n >= 0 {

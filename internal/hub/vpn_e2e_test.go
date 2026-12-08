@@ -1343,6 +1343,17 @@ func TestHubVPNPortGeoSwitchAndRotateStrategiesE2E(t *testing.T) {
 	var lease model.VPNAccountLease
 	_ = json.Unmarshal(rawLease, &lease)
 
+	// 0. Verify out-of-the-box VPN node defaults enable 15-minute Idle Auto-Sleep (Wake-on-Demand)
+	respDef0, rawDef0 := doJSON(t, cli, http.MethodGet, ts.URL+"/api/v1/nodes/"+enr.NodeID+"/defaults", "", sessCookie, "", nil)
+	if respDef0.StatusCode != http.StatusOK {
+		t.Fatalf("GET defaults failed: %d %s", respDef0.StatusCode, string(rawDef0))
+	}
+	var def0 model.NodeDefaults
+	_ = json.Unmarshal(rawDef0, &def0)
+	if def0.DefaultIdleDisconnectMin != agent.DefaultVPNIdleDisconnectMin {
+		t.Fatalf("expected default_idle_disconnect_min=%d out of the box, got %+v", agent.DefaultVPNIdleDisconnectMin, def0)
+	}
+
 	// 1. Create port 61800 on surfshark:us-nyc with same_country strategy
 	rot15 := 15
 	idleOff := 0
