@@ -217,9 +217,10 @@ func cmdAgent(args []string) error {
 		hubURL          string
 		enrollToken     string
 		restoreNodeID   string
-		restoreToken    string
-		insecureTLS     bool
-		zeroCopy        bool
+		restoreToken     string
+		insecureTLS      bool
+		allowInsecureHub bool
+		zeroCopy         bool
 		blockPort25     bool
 		idleTimeoutSec  int
 		graceDrainSec   int
@@ -245,6 +246,7 @@ func cmdAgent(args []string) error {
 	fs.StringVar(&restoreNodeID, "restore-from-hub", "", "Node ID cần khôi phục từ Hub")
 	fs.StringVar(&restoreToken, "restore-token", "", "Restore token 1 lần từ Hub")
 	fs.BoolVar(&insecureTLS, "insecure", false, "Bỏ qua verify TLS khi kết nối Hub (chỉ dùng dev/local)")
+	fs.BoolVar(&allowInsecureHub, "allow-insecure-hub", false, "Cho phép hub_url dùng http/ws không mã hóa cho host ngoài localhost (chỉ dùng dev)")
 	fs.BoolVar(&zeroCopy, "zero-copy", false, "Bật chế độ splice(2) zero-copy cho VPS RAM thấp")
 	fs.BoolVar(&blockPort25, "block-port-25", true, "Chặn outbound SMTP port 25")
 	fs.IntVar(&idleTimeoutSec, "idle-timeout", 300, "Idle timeout giây (300-1800)")
@@ -282,6 +284,7 @@ func cmdAgent(args []string) error {
 		MaxProxies:         maxProxies,
 		HubURL:             hubURL,
 		InsecureSkipVerify: insecureTLS,
+		AllowInsecureHub:   allowInsecureHub,
 		ZeroCopy:           zeroCopy,
 		BlockPort25:        blockPort25,
 		IdleTimeoutSec:     idleTimeoutSec,
@@ -345,9 +348,10 @@ func cmdVPNAgent(args []string) error {
 		hubURL          string
 		enrollToken     string
 		restoreNodeID   string
-		restoreToken    string
-		insecureTLS     bool
-		zeroCopy        bool
+		restoreToken     string
+		insecureTLS      bool
+		allowInsecureHub bool
+		zeroCopy         bool
 		blockPort25     bool
 		idleTimeoutSec  int
 		graceDrainSec   int
@@ -371,6 +375,7 @@ func cmdVPNAgent(args []string) error {
 	fs.StringVar(&restoreNodeID, "restore-node-id", "", "Node ID cần khôi phục khi dựng lại VPN VPS")
 	fs.StringVar(&restoreToken, "restore-token", "", "Restore token 1 lần để khôi phục VPN node từ Hub")
 	fs.BoolVar(&insecureTLS, "insecure", false, "Bỏ qua verify TLS khi kết nối Hub (chỉ dùng dev/local)")
+	fs.BoolVar(&allowInsecureHub, "allow-insecure-hub", false, "Cho phép hub_url dùng http/ws không mã hóa cho host ngoài localhost (chỉ dùng dev)")
 	fs.BoolVar(&zeroCopy, "zero-copy", false, "Bật chế độ splice(2) zero-copy")
 	fs.BoolVar(&blockPort25, "block-port-25", true, "Chặn outbound SMTP port 25")
 	fs.IntVar(&idleTimeoutSec, "idle-timeout", 300, "Idle timeout giây")
@@ -406,6 +411,7 @@ func cmdVPNAgent(args []string) error {
 		MaxProxies:         maxProxies,
 		HubURL:             hubURL,
 		InsecureSkipVerify: insecureTLS,
+		AllowInsecureHub:   allowInsecureHub,
 		ZeroCopy:           zeroCopy,
 		BlockPort25:        blockPort25,
 		IdleTimeoutSec:     idleTimeoutSec,

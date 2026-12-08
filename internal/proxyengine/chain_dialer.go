@@ -107,8 +107,12 @@ func socks5ClientHandshake(ctx context.Context, c net.Conn, user, pass, dstHost 
 	if _, err := io.ReadFull(c, methodRep[:]); err != nil {
 		return fmt.Errorf("upstream socks5 greeting reply: %w", err)
 	}
-	if methodRep[0] != 0x05 || methodRep[1] == 0xFF {
-		return fmt.Errorf("upstream socks5 rejected auth method: 0x%02x", methodRep[1])
+	wantMethod := byte(0x00)
+	if useAuth {
+		wantMethod = 0x02
+	}
+	if methodRep[0] != 0x05 || methodRep[1] != wantMethod {
+		return fmt.Errorf("upstream socks5 unexpected auth method: 0x%02x (want 0x%02x)", methodRep[1], wantMethod)
 	}
 
 	// 2. Username/Password auth (RFC 1929)

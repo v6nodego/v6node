@@ -406,12 +406,17 @@ func (s *Service) buildMux() *http.ServeMux {
 			HubURL       string `json:"hub_url"`
 			NodeID       string `json:"node_id"`
 			RestoreToken string `json:"restore_token"`
+			Token        string `json:"token"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		res, err := s.RestoreFromHub(r.Context(), body.HubURL, body.NodeID, body.RestoreToken)
+		tok := body.RestoreToken
+		if tok == "" {
+			tok = body.Token
+		}
+		res, err := s.RestoreFromHub(r.Context(), body.HubURL, body.NodeID, tok)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return

@@ -180,20 +180,50 @@ func LoadOrCreateEd25519Key(path string) (ed25519.PublicKey, ed25519.PrivateKey,
 	return RegenerateEd25519Key(path)
 }
 
-// RegenerateEd25519Key generates a brand-new Ed25519 keypair and saves it with mode 0600.
+// GenerateEd25519Key generates a new Ed25519 keypair in memory without touching disk.
+func GenerateEd25519Key() (ed25519.PublicKey, ed25519.PrivateKey, error) {
+	return ed25519.GenerateKey(rand.Reader)
+}
+
+// SaveEd25519KeyAtomic atomically writes an Ed25519 private key to path with mode 0600 (tmp + fsync + rename).
+func SaveEd25519KeyAtomic(path string, priv ed25519.PrivateKey) error {
+	if path == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	encoded := base64.StdEncoding.EncodeToString(priv) + "\n"
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(encoded); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// RegenerateEd25519Key generates a brand-new Ed25519 keypair and saves it atomically with mode 0600.
 func RegenerateEd25519Key(path string) (ed25519.PublicKey, ed25519.PrivateKey, error) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, nil, err
 	}
-	if path != "" {
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return nil, nil, err
-		}
-		encoded := base64.StdEncoding.EncodeToString(priv) + "\n"
-		if err := os.WriteFile(path, []byte(encoded), 0o600); err != nil {
-			return nil, nil, err
-		}
+	if err := SaveEd25519KeyAtomic(path, priv); err != nil {
+		return nil, nil, err
 	}
 	return pub, priv, nil
 }

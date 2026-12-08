@@ -48,6 +48,7 @@ type Config struct {
 	MaxProxies         int
 	HubURL             string
 	InsecureSkipVerify bool
+	AllowInsecureHub   bool
 	ZeroCopy           bool
 	BlockPort25        bool
 	IdleTimeoutSec     int
@@ -69,6 +70,7 @@ type Service struct {
 	dialer     *proxyengine.EgressDialer
 	engine     *proxyengine.Engine
 
+	keyMu     sync.RWMutex
 	pubKey    ed25519.PublicKey
 	privKey   ed25519.PrivateKey
 	machineID string
@@ -266,15 +268,21 @@ func (s *Service) StartTunnelIfEnrolled(ctx context.Context) error {
 	if s.tunnelCancel != nil {
 		s.tunnelCancel()
 	}
+	s.keyMu.RLock()
+	pub := s.pubKey
+	priv := s.privKey
+	s.keyMu.RUnlock()
+
 	tCtx, cancel := context.WithCancel(ctx)
 	cli := tunnel.NewAgentClient(tunnel.AgentClientConfig{
 		HubURL:             hubURL,
 		NodeID:             nodeID,
-		PubKey:             s.pubKey,
-		PrivKey:            s.privKey,
+		PubKey:             pub,
+		PrivKey:            priv,
 		MachineID:          s.machineID,
 		BootID:             s.bootID,
 		InsecureSkipVerify: s.cfg.InsecureSkipVerify,
+		AllowInsecureHub:   s.cfg.AllowInsecureHub,
 		StatusProvider: func(c context.Context) model.NodeStatus {
 			return s.Status(c)
 		},
@@ -458,7 +466,12 @@ func (s *Service) Repo() *db.NodeRepo        { return s.repo }
 func (s *Service) Engine() *proxyengine.Engine { return s.engine }
 func (s *Service) Driver() netmgr.NetDriver    { return s.driver }
 func (s *Service) SSRF() *proxyengine.SSRFGuard { return s.ssrf }
-func (s *Service) PublicKeyB64() string        { return base64.StdEncoding.EncodeToString(s.pubKey) }
+func (s *Service) PublicKeyB64() string {
+	s.keyMu.RLock()
+	pub := s.pubKey
+	s.keyMu.RUnlock()
+	return base64.StdEncoding.EncodeToString(pub)
+}
 
 func (s *Service) notifyHubOutbox() {
 	s.tunnelMu.RLock()
@@ -1678,15 +1691,20 @@ func dialSOCKS5Client(ctx context.Context, proxyAddr, user, pass, dstHost string
 		return nil, err
 	}
 	_ = c.SetDeadline(time.Now().Add(8 * time.Second))
-	if user != "" || pass != "" {
+	useAuth := user != "" || pass != ""
+	if useAuth {
 		_, _ = c.Write([]byte{0x05, 0x01, 0x02})
 	} else {
 		_, _ = c.Write([]byte{0x05, 0x01, 0x00})
 	}
 	var mrep [2]byte
-	if _, err := io.ReadFull(c, mrep[:]); err != nil || mrep[0] != 0x05 || mrep[1] == 0xFF {
+	wantMethod := byte(0x00)
+	if useAuth {
+		wantMethod = 0x02
+	}
+	if _, err := io.ReadFull(c, mrep[:]); err != nil || mrep[0] != 0x05 || mrep[1] != wantMethod {
 		_ = c.Close()
-		return nil, fmt.Errorf("socks5 greeting failed: %v", err)
+		return nil, fmt.Errorf("socks5 greeting failed (method=0x%02x want=0x%02x): %v", mrep[1], wantMethod, err)
 	}
 	if mrep[1] == 0x02 {
 		buf := make([]byte, 0, 3+len(user)+len(pass))
@@ -1818,6 +1836,9 @@ func (s *Service) Enroll(ctx context.Context, hubURL, token string) (*model.Enro
 	if hubURL == "" || token == "" {
 		return nil, errors.New("hub_url and enroll token are required")
 	}
+	if err := tunnel.ValidateHubURL(hubURL, s.cfg.AllowInsecureHub); err != nil {
+		return nil, err
+	}
 	st := s.Status(ctx)
 	reqBody := model.EnrollRequest{
 		Token:        token,
@@ -1875,14 +1896,15 @@ func (s *Service) RestoreFromHub(ctx context.Context, hubURL, nodeID, restoreTok
 	if hubURL == "" || nodeID == "" || restoreToken == "" {
 		return nil, errors.New("hub_url, node_id, and restore_token are required")
 	}
-
-	// Generate fresh Ed25519 keypair for the rebuilt VPS
-	pub, priv, err := auth.RegenerateEd25519Key(filepath.Join(s.cfg.DataDir, "identity.key"))
-	if err != nil {
-		return nil, fmt.Errorf("regenerate ed25519 key: %w", err)
+	if err := tunnel.ValidateHubURL(hubURL, s.cfg.AllowInsecureHub); err != nil {
+		return nil, err
 	}
-	s.pubKey = pub
-	s.privKey = priv
+
+	// M6: Generate fresh Ed25519 keypair in memory; persist atomically ONLY after Hub accepts 2xx!
+	pub, priv, err := auth.GenerateEd25519Key()
+	if err != nil {
+		return nil, fmt.Errorf("generate ed25519 key: %w", err)
+	}
 
 	info := s.driver.Info()
 	s.ipv4Mu.RLock()
@@ -1892,7 +1914,7 @@ func (s *Service) RestoreFromHub(ctx context.Context, hubURL, nodeID, restoreTok
 	reqBody := model.RestoreNodeRequest{
 		NodeID:       nodeID,
 		RestoreToken: restoreToken,
-		PublicKeyB64: s.PublicKeyB64(),
+		PublicKeyB64: base64.StdEncoding.EncodeToString(pub),
 		MachineID:    s.machineID,
 		BootID:       s.bootID,
 		IPv4Public:   ipv4Pub,
@@ -1912,7 +1934,7 @@ func (s *Service) RestoreFromHub(ctx context.Context, hubURL, nodeID, restoreTok
 		return nil, fmt.Errorf("restore request failed: %w", err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("hub restore failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
@@ -1920,6 +1942,14 @@ func (s *Service) RestoreFromHub(ctx context.Context, hubURL, nodeID, restoreTok
 	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, err
 	}
+
+	if err := auth.SaveEd25519KeyAtomic(filepath.Join(s.cfg.DataDir, "identity.key"), priv); err != nil {
+		return nil, fmt.Errorf("persist ed25519 key: %w", err)
+	}
+	s.keyMu.Lock()
+	s.pubKey = pub
+	s.privKey = priv
+	s.keyMu.Unlock()
 
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()

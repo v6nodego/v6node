@@ -4,15 +4,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
+	"strings"
+
+	"v6node/internal/proxyengine"
 )
 
 // RenderInput holds everything required to produce one verified sing-box 1.14.2 stdin JSON config.
 type RenderInput struct {
-	ListenHost string         // Must be in 127.0.0.0/8 (e.g. 127.66.x.y)
-	ListenPort int            // e.g. 19080
-	AuthUser   string         // Random per-process username (M2)
-	AuthPass   string         // Random per-process password (M2)
-	Endpoint   map[string]any // WireGuard or OpenVPN endpoint fields (keys/certs inlined, never paths)
+	ListenHost       string         // Must be in 127.0.0.0/8 (e.g. 127.66.x.y)
+	ListenPort       int            // e.g. 19080
+	AuthUser         string         // Random per-process username (M2)
+	AuthPass         string         // Random per-process password (M2)
+	Endpoint         map[string]any // WireGuard or OpenVPN endpoint fields (keys/certs inlined, never paths)
+	ExtraDeniedCIDRs []string       // Optional additional CIDRs to reject (e.g. host public IPv4/32 — M8)
 }
 
 // RenderSingBoxConfig builds a hardened sing-box 1.14.2 JSON configuration using pure Go maps
@@ -38,6 +43,41 @@ func RenderSingBoxConfig(in RenderInput) ([]byte, error) {
 	}
 	ep["tag"] = EndpointTag
 	ep["system"] = false
+
+	// Build canonical SSRF ip_cidr deny list: DefaultDeniedCIDRs + optional host public IP CIDRs (M8)
+	baseCIDRs := proxyengine.DefaultDeniedCIDRs()
+	deniedCIDRs := make([]string, 0, len(baseCIDRs)+len(in.ExtraDeniedCIDRs))
+	seenCIDR := make(map[string]bool, len(baseCIDRs)+len(in.ExtraDeniedCIDRs))
+	for _, c := range baseCIDRs {
+		if !seenCIDR[c] {
+			seenCIDR[c] = true
+			deniedCIDRs = append(deniedCIDRs, c)
+		}
+	}
+	for _, rawC := range in.ExtraDeniedCIDRs {
+		c := strings.TrimSpace(rawC)
+		if c == "" {
+			continue
+		}
+		if pfx, perr := netip.ParsePrefix(c); perr == nil {
+			cs := pfx.Masked().String()
+			if !seenCIDR[cs] {
+				seenCIDR[cs] = true
+				deniedCIDRs = append(deniedCIDRs, cs)
+			}
+		} else if addr, aerr := netip.ParseAddr(c); aerr == nil {
+			addr = addr.Unmap()
+			bits := 32
+			if addr.Is6() {
+				bits = 128
+			}
+			cs := netip.PrefixFrom(addr, bits).String()
+			if !seenCIDR[cs] {
+				seenCIDR[cs] = true
+				deniedCIDRs = append(deniedCIDRs, cs)
+			}
+		}
+	}
 
 	cfg := map[string]any{
 		"log": map[string]any{
@@ -77,7 +117,7 @@ func RenderSingBoxConfig(in RenderInput) ([]byte, error) {
 				"tag":  BlockTag,
 			},
 		},
-		// C4: Resolve inside tunnel first, then reject private VPN subnets & SMTP port 25 BEFORE routing to ep!
+		// C4/M8: Resolve inside tunnel first, then reject private/CGNAT/reserved/host CIDRs & SMTP port 25 BEFORE routing to ep!
 		"route": map[string]any{
 			"rules": []map[string]any{
 				{
@@ -87,6 +127,10 @@ func RenderSingBoxConfig(in RenderInput) ([]byte, error) {
 				{
 					"ip_is_private": true,
 					"action":        "reject",
+				},
+				{
+					"ip_cidr": deniedCIDRs,
+					"action":  "reject",
 				},
 				{
 					"port":   []int{25},

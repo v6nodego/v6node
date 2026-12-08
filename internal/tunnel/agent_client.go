@@ -13,6 +13,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -34,6 +35,7 @@ type AgentClientConfig struct {
 	MachineID          string
 	BootID             string
 	InsecureSkipVerify bool
+	AllowInsecureHub   bool
 	StatusProvider     func(ctx context.Context) model.NodeStatus
 	RPCHandler         http.Handler // Serves Hub -> Node RPC requests over yamux streams
 	OnConnected        func(ctx context.Context)
@@ -216,7 +218,7 @@ func (c *AgentClient) setSession(sess *yamux.Session, obsIP string) {
 }
 
 func (c *AgentClient) connectAndServe(ctx context.Context) error {
-	wsURL, err := buildAgentWSURL(c.cfg.HubURL)
+	wsURL, err := buildAgentWSURL(c.cfg.HubURL, c.cfg.AllowInsecureHub)
 	if err != nil {
 		return err
 	}
@@ -344,12 +346,42 @@ func (c *AgentClient) connectAndServe(ctx context.Context) error {
 	return nil
 }
 
-func buildAgentWSURL(hubURL string) (string, error) {
+// ValidateHubURL enforces HTTPS/WSS for remote Hub URLs to prevent MITM credential/lease interception (M10).
+// Plaintext http:// or ws:// is permitted only for loopback hosts (local dev/demo) or when allowInsecure is true.
+func ValidateHubURL(hubURL string, allowInsecure bool) error {
+	u, err := url.Parse(strings.TrimSpace(hubURL))
+	if err != nil {
+		return fmt.Errorf("hub_url không hợp lệ %q: %w", hubURL, err)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("hub_url thiếu host: %q", hubURL)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https", "wss":
+		return nil
+	case "http", "ws":
+		host := u.Hostname()
+		if allowInsecure || strings.EqualFold(host, "localhost") {
+			return nil
+		}
+		if ip, perr := netip.ParseAddr(host); perr == nil && ip.Unmap().IsLoopback() {
+			return nil
+		}
+		return fmt.Errorf("hub_url không dùng HTTPS/WSS (%q) bị từ chối để chống MITM (chỉ cho phép http/ws với localhost hoặc khi bật --allow-insecure-hub)", hubURL)
+	default:
+		return fmt.Errorf("scheme hub_url không được hỗ trợ: %q", u.Scheme)
+	}
+}
+
+func buildAgentWSURL(hubURL string, allowInsecure bool) (string, error) {
+	if err := ValidateHubURL(hubURL, allowInsecure); err != nil {
+		return "", err
+	}
 	u, err := url.Parse(strings.TrimRight(hubURL, "/"))
 	if err != nil {
 		return "", fmt.Errorf("invalid hub url %q: %w", hubURL, err)
 	}
-	switch u.Scheme {
+	switch strings.ToLower(u.Scheme) {
 	case "https":
 		u.Scheme = "wss"
 	case "http":

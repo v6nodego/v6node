@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"v6node/internal/proxyengine"
 )
 
 // AssertConfigInvariants exhaustively validates a rendered sing-box JSON config
@@ -164,18 +166,19 @@ func assertInbound(cfg map[string]any) error {
 	return nil
 }
 
-// assertRoute enforces C4: resolve(ipv4_only) -> ip_is_private reject -> port 25 reject BEFORE outbound ep, and final=block.
+// assertRoute enforces C4/M8: resolve(ipv4_only) -> ip_is_private reject -> extended ip_cidr SSRF reject -> port 25 reject BEFORE outbound ep, and final=block.
 func assertRoute(cfg map[string]any) error {
 	route, _ := cfg["route"].(map[string]any)
 	if route == nil || route["final"] != BlockTag {
 		return errors.New("invariants: route.final must be \"block\"")
 	}
 	rules, _ := route["rules"].([]any)
-	if len(rules) < 4 {
-		return errors.New("invariants: route.rules missing mandatory C4 SSRF/Port-25 guard rules")
+	if len(rules) < 5 {
+		return errors.New("invariants: route.rules missing mandatory C4/M8 SSRF/Port-25 guard rules")
 	}
 
-	resolveIdx, privRejectIdx, port25RejectIdx, epIdx := -1, -1, -1, -1
+	requiredCIDRs := proxyengine.DefaultDeniedCIDRs()
+	resolveIdx, privRejectIdx, cidrRejectIdx, port25RejectIdx, epIdx := -1, -1, -1, -1, -1
 	for i, rawRule := range rules {
 		r, _ := rawRule.(map[string]any)
 		if r == nil {
@@ -196,6 +199,9 @@ func assertRoute(cfg map[string]any) error {
 		if priv, _ := r["ip_is_private"].(bool); priv && r["action"] == "reject" && privRejectIdx == -1 {
 			privRejectIdx = i
 		}
+		if r["action"] == "reject" && containsAllCIDRs(r["ip_cidr"], requiredCIDRs) && cidrRejectIdx == -1 {
+			cidrRejectIdx = i
+		}
 		if r["action"] == "reject" && containsPort25(r["port"]) && port25RejectIdx == -1 {
 			port25RejectIdx = i
 		}
@@ -210,10 +216,32 @@ func assertRoute(cfg map[string]any) error {
 	if privRejectIdx == -1 || privRejectIdx >= epIdx {
 		return errors.New("invariants: C4 requires ip_is_private reject rule before endpoint rule")
 	}
+	if cidrRejectIdx == -1 || cidrRejectIdx <= resolveIdx || cidrRejectIdx >= epIdx {
+		return errors.New("invariants: M8 requires ip_cidr SSRF reject rule after resolve and before endpoint rule")
+	}
 	if port25RejectIdx == -1 || port25RejectIdx >= epIdx {
 		return errors.New("invariants: C4 requires port 25 reject rule before endpoint rule")
 	}
 	return nil
+}
+
+func containsAllCIDRs(v any, required []string) bool {
+	arr, ok := v.([]any)
+	if !ok || len(arr) < len(required) {
+		return false
+	}
+	present := make(map[string]bool, len(arr))
+	for _, item := range arr {
+		if s, ok := item.(string); ok {
+			present[s] = true
+		}
+	}
+	for _, req := range required {
+		if !present[req] {
+			return false
+		}
+	}
+	return true
 }
 
 func containsPort25(v any) bool {

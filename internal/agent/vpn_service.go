@@ -67,6 +67,7 @@ type VPNConfig struct {
 	MaxProxies         int
 	HubURL             string
 	InsecureSkipVerify bool
+	AllowInsecureHub   bool
 	ZeroCopy           bool
 	BlockPort25        bool
 	IdleTimeoutSec     int
@@ -140,6 +141,7 @@ type VPNService struct {
 	singBoxVersion string
 	memAvailFn     func() int64
 
+	keyMu     sync.RWMutex
 	pubKey    ed25519.PublicKey
 	privKey   ed25519.PrivateKey
 	machineID string
@@ -428,7 +430,12 @@ func (s *VPNService) Close() error {
 
 func (s *VPNService) Repo() *db.NodeRepo          { return s.repo }
 func (s *VPNService) Engine() *proxyengine.Engine { return s.engine }
-func (s *VPNService) PublicKeyB64() string        { return base64.StdEncoding.EncodeToString(s.pubKey) }
+func (s *VPNService) PublicKeyB64() string {
+	s.keyMu.RLock()
+	pub := s.pubKey
+	s.keyMu.RUnlock()
+	return base64.StdEncoding.EncodeToString(pub)
+}
 
 func (s *VPNService) isEnrolled(ctx context.Context) bool {
 	id, _ := s.repo.GetMeta(ctx, "node_id")
@@ -474,6 +481,27 @@ func (s *VPNService) refreshSSRFLocalIPs() {
 	s.ssrf.SetLocalIPs(ips)
 }
 
+// isNodeOwnIP returns true if exitIP is invalid, private/loopback, or matches any local/public IP of this VPS (M7).
+func (s *VPNService) isNodeOwnIP(exitIP string) bool {
+	addr, err := netip.ParseAddr(strings.TrimSpace(exitIP))
+	if err != nil {
+		return true
+	}
+	addr = addr.Unmap()
+	if s.ssrf != nil && s.ssrf.CheckAddr(addr, 443) != nil {
+		return true
+	}
+	s.ipv4Mu.RLock()
+	pub := s.ipv4Public
+	s.ipv4Mu.RUnlock()
+	if pub != "" {
+		if pubAddr, perr := netip.ParseAddr(pub); perr == nil && pubAddr.Unmap() == addr {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *VPNService) notifyHubOutbox() {
 	s.tunnelMu.RLock()
 	cli := s.tunnelCli
@@ -494,15 +522,21 @@ func (s *VPNService) StartTunnelIfEnrolled(ctx context.Context) error {
 	if s.tunnelCancel != nil {
 		s.tunnelCancel()
 	}
+	s.keyMu.RLock()
+	pub := s.pubKey
+	priv := s.privKey
+	s.keyMu.RUnlock()
+
 	tCtx, cancel := context.WithCancel(s.ctx)
 	cli := tunnel.NewAgentClient(tunnel.AgentClientConfig{
 		HubURL:             hubURL,
 		NodeID:             nodeID,
-		PubKey:             s.pubKey,
-		PrivKey:            s.privKey,
+		PubKey:             pub,
+		PrivKey:            priv,
 		MachineID:          s.machineID,
 		BootID:             s.bootID,
 		InsecureSkipVerify: s.cfg.InsecureSkipVerify,
+		AllowInsecureHub:   s.cfg.AllowInsecureHub,
 		StatusProvider: func(c context.Context) model.NodeStatus {
 			return s.Status(c)
 		},
@@ -1391,8 +1425,10 @@ func (s *VPNService) portSupervisorLoop(ctx context.Context, port int) {
 			_ = s.repo.MarkVPNServerHealth(ctx, lease.AccountID, srvIP, "cooldown", startErr.Error(), 10*time.Minute)
 			if lease.Provider != model.VPNProviderFile {
 				if alt, err := s.pickServerForLease(ctx, *lease, p.VPNLocation, s.activeServersForAccount(lease.AccountID, port)); err == nil {
-					p.VPNServerIP = alt
-					_, _ = s.repo.UpsertProxy(ctx, *p)
+					if freshP, gerr := s.repo.GetProxy(ctx, port); gerr == nil && freshP != nil && freshP.Enabled && freshP.VPNLeaseID == lease.ID {
+						freshP.VPNServerIP = alt
+						_, _ = s.repo.UpsertProxy(ctx, *freshP)
+					}
 				}
 			}
 			failures++
@@ -1402,22 +1438,36 @@ func (s *VPNService) portSupervisorLoop(ctx context.Context, port int) {
 			continue
 		}
 
-		// Tunnel verified online!
+		// Tunnel verified online! Re-check cancellation, fresh proxy, and lease before attaching (M9).
+		if ctx.Err() != nil {
+			_ = slot.proc.Stop()
+			return
+		}
+		curP, gerr := s.repo.GetProxy(ctx, port)
+		if gerr != nil || curP == nil || !curP.Enabled || curP.VPNLeaseID != lease.ID {
+			_ = slot.proc.Stop()
+			return
+		}
+		curLease, lerr := s.repo.GetVPNLease(ctx, curP.VPNLeaseID)
+		if lerr != nil || curLease == nil {
+			_ = slot.proc.Stop()
+			return
+		}
+
 		failures = 0
+		var oldSlot *runningVPNSlot
 		s.rtMu.Lock()
 		rt := s.runtimes[port]
-		if rt == nil {
+		if rt == nil || ctx.Err() != nil {
 			s.rtMu.Unlock()
 			_ = slot.proc.Stop()
 			return
 		}
-		if rt.slot != nil && rt.slot.proc != nil {
-			_ = rt.slot.proc.Stop()
-		}
+		oldSlot = rt.slot
 		rt.slot = slot
 		rt.state = model.VPNStateOnline
 		rt.exitIP = probeRes.ExitIP
-		rt.exitCountry = fallback(probeRes.Country, locationCountryCode(p.VPNLocation))
+		rt.exitCountry = fallback(probeRes.Country, locationCountryCode(curP.VPNLocation))
 		rt.latencyMs = probeRes.LatencyMs
 		rt.lastError = ""
 		rt.retryAt = nil
@@ -1427,22 +1477,27 @@ func (s *VPNService) portSupervisorLoop(ctx context.Context, port int) {
 		rt.updatedAt = nowUTC
 		s.rtMu.Unlock()
 
-		// Persist observed exit IP / server IP if changed so Hub Mirror reflects it
-		if p.EgressIP != probeRes.ExitIP || p.VPNServerIP != srvIP {
-			p.EgressIP = probeRes.ExitIP
-			p.VPNServerIP = srvIP
-			_, _ = s.repo.UpsertProxy(ctx, *p)
+		// Stop displaced process outside rtMu so other ports are never stalled (M9)
+		if oldSlot != nil && oldSlot.proc != nil {
+			_ = oldSlot.proc.Stop()
+		}
+
+		// Persist observed exit IP / server IP using fresh curP so concurrent edits are never clobbered
+		if curP.EgressIP != probeRes.ExitIP || curP.VPNServerIP != srvIP {
+			curP.EgressIP = probeRes.ExitIP
+			curP.VPNServerIP = srvIP
+			_, _ = s.repo.UpsertProxy(ctx, *curP)
 			s.notifyHubOutbox()
 		}
-		_ = s.engine.UpsertProxyWithUpstream(*p, slot.upstream)
+		_ = s.engine.UpsertProxyWithUpstream(*curP, slot.upstream)
 		go s.pushVPNStats(context.Background(), true)
 
 		// Watch live slot health until process exits, health probe fails twice, or slot is replaced by rotation
-		if !s.monitorSlotUntilUnhealthy(ctx, port, slot, *lease) {
+		if !s.monitorSlotUntilUnhealthy(ctx, port, slot, *curLease) {
 			return
 		}
 		// Unhealthy: clear slot & detach upstream (kill-switch active), then loop to recover
-		s.detachSlotIfCurrent(port, slot, *p)
+		s.detachSlotIfCurrent(port, slot, *curP)
 		failures++
 		if !s.sleepRetryBackoff(ctx, port, failures, "tunnel mất kết nối, đang thử nối lại") {
 			return
@@ -1552,12 +1607,19 @@ func (s *VPNService) startAndVerifySlot(ctx context.Context, p model.Proxy, leas
 	if err != nil {
 		return nil, vpnbackend.ProbeResult{}, false, err
 	}
+	var extraDenied []string
+	s.ipv4Mu.RLock()
+	if s.ipv4Public != "" {
+		extraDenied = append(extraDenied, s.ipv4Public)
+	}
+	s.ipv4Mu.RUnlock()
 	cfgJSON, err := vpnbackend.RenderSingBoxConfig(vpnbackend.RenderInput{
-		ListenHost: host,
-		ListenPort: lport,
-		AuthUser:   authUser,
-		AuthPass:   authPass,
-		Endpoint:   ep,
+		ListenHost:       host,
+		ListenPort:       lport,
+		AuthUser:         authUser,
+		AuthPass:         authPass,
+		Endpoint:         ep,
+		ExtraDeniedCIDRs: extraDenied,
 	})
 	if err != nil {
 		return nil, vpnbackend.ProbeResult{}, false, err
@@ -1598,19 +1660,27 @@ func (s *VPNService) startAndVerifySlot(ctx context.Context, p model.Proxy, leas
 		pr := s.prober.ProbeExitIP(pCtx, upstream, hubEcho)
 		pCancel()
 		if pr.OK {
-			slot := &runningVPNSlot{
-				id:        uuid.NewString(),
-				port:      p.Port,
-				accountID: lease.AccountID,
-				leaseID:   lease.ID,
-				serverIP:  serverIP,
-				green:     green,
-				proc:      proc,
-				upstream:  upstream,
+			// M7: Reject exit IP that matches the VPS's own public/local IP (guards against local upstream hijack/direct leak)
+			if s.isNodeOwnIP(pr.ExitIP) {
+				pr.OK = false
+				pr.Err = fmt.Errorf("exit IP %s trùng IP local/public của VPS (nghi rò rỉ hoặc chiếm loopback)", pr.ExitIP)
+				lastProbe = pr
+			} else {
+				slot := &runningVPNSlot{
+					id:        uuid.NewString(),
+					port:      p.Port,
+					accountID: lease.AccountID,
+					leaseID:   lease.ID,
+					serverIP:  serverIP,
+					green:     green,
+					proc:      proc,
+					upstream:  upstream,
+				}
+				return slot, pr, false, nil
 			}
-			return slot, pr, false, nil
+		} else {
+			lastProbe = pr
 		}
-		lastProbe = pr
 
 		select {
 		case <-ctx.Done():
@@ -2722,6 +2792,9 @@ func (s *VPNService) Enroll(ctx context.Context, hubURL, token string) (*model.E
 	if hubURL == "" || token == "" {
 		return nil, errors.New("hub_url and enroll token are required")
 	}
+	if err := tunnel.ValidateHubURL(hubURL, s.cfg.AllowInsecureHub); err != nil {
+		return nil, err
+	}
 	st := s.Status(ctx)
 	reqBody := model.EnrollRequest{
 		Token:          token,
@@ -2777,13 +2850,15 @@ func (s *VPNService) RestoreFromHub(ctx context.Context, hubURL, nodeID, restore
 	if hubURL == "" || nodeID == "" || restoreToken == "" {
 		return nil, errors.New("hub_url, node_id, and restore_token are required")
 	}
-
-	pub, priv, err := auth.RegenerateEd25519Key(filepath.Join(s.cfg.DataDir, "identity.key"))
-	if err != nil {
-		return nil, fmt.Errorf("regenerate ed25519 key: %w", err)
+	if err := tunnel.ValidateHubURL(hubURL, s.cfg.AllowInsecureHub); err != nil {
+		return nil, err
 	}
-	s.pubKey = pub
-	s.privKey = priv
+
+	// M6: Generate new keypair in memory ONLY; persist atomically only after Hub accepts 2xx!
+	pub, priv, err := auth.GenerateEd25519Key()
+	if err != nil {
+		return nil, fmt.Errorf("generate ed25519 key: %w", err)
+	}
 
 	s.ipv4Mu.RLock()
 	ipv4Pub := s.ipv4Public
@@ -2792,7 +2867,7 @@ func (s *VPNService) RestoreFromHub(ctx context.Context, hubURL, nodeID, restore
 	reqBody := model.RestoreNodeRequest{
 		NodeID:       nodeID,
 		RestoreToken: restoreToken,
-		PublicKeyB64: s.PublicKeyB64(),
+		PublicKeyB64: base64.StdEncoding.EncodeToString(pub),
 		MachineID:    s.machineID,
 		BootID:       s.bootID,
 		IPv4Public:   ipv4Pub,
@@ -2809,7 +2884,7 @@ func (s *VPNService) RestoreFromHub(ctx context.Context, hubURL, nodeID, restore
 		return nil, fmt.Errorf("vpn restore request failed: %w", err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("hub restore failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
@@ -2817,6 +2892,15 @@ func (s *VPNService) RestoreFromHub(ctx context.Context, hubURL, nodeID, restore
 	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, err
 	}
+
+	// Hub accepted restore -> atomically persist new identity.key before adopting in memory (M6)
+	if err := auth.SaveEd25519KeyAtomic(filepath.Join(s.cfg.DataDir, "identity.key"), priv); err != nil {
+		return nil, fmt.Errorf("persist ed25519 key: %w", err)
+	}
+	s.keyMu.Lock()
+	s.pubKey = pub
+	s.privKey = priv
+	s.keyMu.Unlock()
 
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
@@ -3324,15 +3408,20 @@ func (s *VPNService) buildMux() *http.ServeMux {
 			return
 		}
 		var body struct {
-			HubURL string `json:"hub_url"`
-			NodeID string `json:"node_id"`
-			Token  string `json:"token"`
+			HubURL       string `json:"hub_url"`
+			NodeID       string `json:"node_id"`
+			RestoreToken string `json:"restore_token"`
+			Token        string `json:"token"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		res, err := s.RestoreFromHub(r.Context(), body.HubURL, body.NodeID, body.Token)
+		tok := body.RestoreToken
+		if tok == "" {
+			tok = body.Token
+		}
+		res, err := s.RestoreFromHub(r.Context(), body.HubURL, body.NodeID, tok)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return

@@ -44,6 +44,17 @@ var (
 	sixToFour   = netip.MustParsePrefix("2002::/16")
 )
 
+// DefaultDeniedCIDRs returns the canonical SSRF deny-list CIDR strings (including NAT64 & 6to4)
+// so both native SSRFGuard and sing-box route rules enforce identical destination restrictions (M8).
+func DefaultDeniedCIDRs() []string {
+	out := make([]string, 0, len(defaultDeniedPrefixes)+2)
+	for _, p := range defaultDeniedPrefixes {
+		out = append(out, p.String())
+	}
+	out = append(out, nat64Prefix.String(), sixToFour.String())
+	return out
+}
+
 // SSRFGuard enforces post-resolution outbound destination filtering across all protocols (C3).
 type SSRFGuard struct {
 	mu                 sync.RWMutex

@@ -67,17 +67,21 @@ func TestRenderConfigAndInvariantsC4(t *testing.T) {
 		t.Fatalf("BuildEndpoint WG: %v", err)
 	}
 	raw, err := vpnbackend.RenderSingBoxConfig(vpnbackend.RenderInput{
-		ListenHost: "127.66.0.1",
-		ListenPort: 19080,
-		AuthUser:   "sb_u1",
-		AuthPass:   "sb_p1",
-		Endpoint:   epWG,
+		ListenHost:       "127.66.0.1",
+		ListenPort:       19080,
+		AuthUser:         "sb_u1",
+		AuthPass:         "sb_p1",
+		Endpoint:         epWG,
+		ExtraDeniedCIDRs: []string{"198.51.100.5"},
 	})
 	if err != nil {
 		t.Fatalf("RenderSingBoxConfig WG: %v", err)
 	}
 	if err := vpnbackend.AssertConfigInvariants(raw); err != nil {
 		t.Fatalf("AssertConfigInvariants WG failed: %v", err)
+	}
+	if !strings.Contains(string(raw), `"198.51.100.5/32"`) || !strings.Contains(string(raw), `"100.64.0.0/10"`) {
+		t.Fatalf("expected host public IP and CGNAT CIDR in rendered sing-box route rules: %s", string(raw))
 	}
 
 	// OpenVPN multi-remote
@@ -125,6 +129,25 @@ func TestRenderConfigAndInvariantsC4(t *testing.T) {
 		r := m["route"].(map[string]any)
 		r["rules"] = []any{
 			map[string]any{"action": "resolve", "strategy": "ipv4_only"},
+			map[string]any{"port": []int{25}, "action": "reject"},
+			map[string]any{"inbound": []string{"in"}, "outbound": "ep"},
+		}
+	})
+	mutateAndExpectFail("missing ip_cidr extended SSRF reject (M8)", func(m map[string]any) {
+		r := m["route"].(map[string]any)
+		r["rules"] = []any{
+			map[string]any{"action": "resolve", "strategy": "ipv4_only"},
+			map[string]any{"ip_is_private": true, "action": "reject"},
+			map[string]any{"port": []int{25}, "action": "reject"},
+			map[string]any{"inbound": []string{"in"}, "outbound": "ep"},
+		}
+	})
+	mutateAndExpectFail("ip_cidr SSRF reject missing CGNAT 100.64.0.0/10 (M8)", func(m map[string]any) {
+		r := m["route"].(map[string]any)
+		r["rules"] = []any{
+			map[string]any{"action": "resolve", "strategy": "ipv4_only"},
+			map[string]any{"ip_is_private": true, "action": "reject"},
+			map[string]any{"ip_cidr": []string{"10.0.0.0/8"}, "action": "reject"},
 			map[string]any{"port": []int{25}, "action": "reject"},
 			map[string]any{"inbound": []string{"in"}, "outbound": "ep"},
 		}
