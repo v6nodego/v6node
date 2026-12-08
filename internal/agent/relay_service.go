@@ -225,8 +225,11 @@ func NewRelayService(ctx context.Context, cfg RelayConfig) (*RelayService, error
 	if pubV4 == "" {
 		pubV4, _ = repo.GetMeta(ctx, "ipv4_public")
 	}
-	if pubV4 == "" {
+	if pubV4 == "" && s.ipv4LAN != "" && s.ipv4LAN != "127.0.0.1" {
 		pubV4 = s.ipv4LAN
+	}
+	if cfg.IPv4Public == "" && pubV4 == "127.0.0.1" {
+		pubV4 = ""
 	}
 	s.ipv4Public = pubV4
 
@@ -327,8 +330,8 @@ func (s *RelayService) effectiveRelayPublicAddr() string {
 	s.ipv4Mu.RLock()
 	ip := s.ipv4Public
 	s.ipv4Mu.RUnlock()
-	if ip == "" || ip == "0.0.0.0" {
-		return bound
+	if ip == "" || ip == "0.0.0.0" || (ip == "127.0.0.1" && s.cfg.IPv4Public == "") {
+		return net.JoinHostPort("0.0.0.0", port)
 	}
 	return net.JoinHostPort(ip, port)
 }

@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -14,6 +16,63 @@ import (
 	"v6node/internal/netmgr"
 	"v6node/internal/relaytunnel"
 )
+
+func isNonPublicHost(host string) bool {
+	host = strings.TrimSpace(host)
+	if host == "" || host == "0.0.0.0" || host == "::" || strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	ip = ip.Unmap()
+	return ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()
+}
+
+// normalizeRelayPublicAddr ensures a Relay Node's advertised tunnel endpoint uses its verified public IPv4/FQDN
+// instead of loopback/unspecified addresses (while still preserving 127.0.0.1:<port> in local loopback E2E tests).
+func normalizeRelayPublicAddr(reported, observedIP, ipv4Pub, fqdn string) string {
+	reported = strings.TrimSpace(reported)
+	observedIP = strings.TrimSpace(observedIP)
+	ipv4Pub = strings.TrimSpace(ipv4Pub)
+	fqdn = strings.TrimSpace(fqdn)
+
+	port := "8443"
+	host := ""
+	if reported != "" {
+		if h, p, err := net.SplitHostPort(reported); err == nil {
+			host = h
+			if p != "" {
+				port = p
+			}
+		} else {
+			return reported
+		}
+	}
+	if host != "" && !isNonPublicHost(host) {
+		return net.JoinHostPort(host, port)
+	}
+	if fqdn != "" {
+		return net.JoinHostPort(fqdn, port)
+	}
+	if observedIP != "" && !isNonPublicHost(observedIP) {
+		return net.JoinHostPort(observedIP, port)
+	}
+	if ipv4Pub != "" && !isNonPublicHost(ipv4Pub) {
+		return net.JoinHostPort(ipv4Pub, port)
+	}
+	if host != "" && host != "0.0.0.0" && host != "::" {
+		return net.JoinHostPort(host, port)
+	}
+	if observedIP != "" {
+		return net.JoinHostPort(observedIP, port)
+	}
+	if ipv4Pub != "" {
+		return net.JoinHostPort(ipv4Pub, port)
+	}
+	return reported
+}
 
 // SyncRelayPeers pushes the current authorized Exit Node public-key allowlist to an online Relay Node.
 func (s *Service) SyncRelayPeers(ctx context.Context, relayNodeID string) error {
@@ -130,6 +189,11 @@ func (s *Service) ListRelayAttachmentsEnriched(ctx context.Context, relayNodeID,
 
 // EnrichNodesWithRelayState populates live relay/exit attachment & tunnel indicators on HubNode objects for Web UI.
 func (s *Service) EnrichNodesWithRelayState(ctx context.Context, nodes []model.HubNode) {
+	for i := range nodes {
+		if nodes[i].NodeKind == model.NodeKindRelay {
+			nodes[i].RelayPublicAddr = normalizeRelayPublicAddr(nodes[i].RelayPublicAddr, "", nodes[i].IPv4Public, nodes[i].FQDN)
+		}
+	}
 	atts, err := s.ListRelayAttachmentsEnriched(ctx, "", "")
 	if err != nil || len(atts) == 0 {
 		return

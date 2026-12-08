@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -187,16 +188,45 @@ func (r *HubRepo) ListAssignedRelaysForExit(ctx context.Context, exitNodeID stri
 	return out, rows.Err()
 }
 
+func isNonPublicRelayHost(host string) bool {
+	host = strings.TrimSpace(host)
+	if host == "" || host == "0.0.0.0" || host == "::" || strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		// Hostname/FQDN -> considered public
+		return false
+	}
+	ip = ip.Unmap()
+	return ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()
+}
+
 func resolveRelayPublicAddr(relayPubAddr, ipv4Pub, fqdn string) string {
 	relayPubAddr = strings.TrimSpace(relayPubAddr)
+	fqdn = strings.TrimSpace(fqdn)
+	ipv4Pub = strings.TrimSpace(ipv4Pub)
+
+	port := "8443"
 	if relayPubAddr != "" {
-		host, port, err := net.SplitHostPort(relayPubAddr)
-		if err == nil && host != "" && host != "0.0.0.0" && host != "::" {
-			return relayPubAddr
-		}
-		if err == nil && port != "" {
+		host, p, err := net.SplitHostPort(relayPubAddr)
+		if err == nil {
+			if p != "" {
+				port = p
+			}
+			if !isNonPublicRelayHost(host) {
+				return relayPubAddr
+			}
+			// Self-heal loopback/unspecified/private relay_public_addr when Relay has a real public IPv4 or FQDN!
 			if fqdn != "" {
 				return net.JoinHostPort(fqdn, port)
+			}
+			if ipv4Pub != "" && !isNonPublicRelayHost(ipv4Pub) {
+				return net.JoinHostPort(ipv4Pub, port)
+			}
+			// Preserve loopback addr in local E2E tests when observed IP is also loopback
+			if host != "" && host != "0.0.0.0" && host != "::" {
+				return relayPubAddr
 			}
 			if ipv4Pub != "" {
 				return net.JoinHostPort(ipv4Pub, port)
@@ -205,10 +235,10 @@ func resolveRelayPublicAddr(relayPubAddr, ipv4Pub, fqdn string) string {
 		return relayPubAddr
 	}
 	if fqdn != "" {
-		return net.JoinHostPort(fqdn, "8443")
+		return net.JoinHostPort(fqdn, port)
 	}
 	if ipv4Pub != "" {
-		return net.JoinHostPort(ipv4Pub, "8443")
+		return net.JoinHostPort(ipv4Pub, port)
 	}
 	return ""
 }

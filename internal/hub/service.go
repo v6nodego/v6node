@@ -310,8 +310,10 @@ func (s *Service) AuthenticateNode(ctx context.Context, req model.TunnelAuthRequ
 	if req.SingBoxVersion != "" {
 		_ = s.repo.UpdateNodeSingBoxVersion(ctx, node.ID, req.SingBoxVersion)
 	}
-	if node.NodeKind == model.NodeKindRelay && req.RelayPublicAddr != "" {
-		_ = s.repo.UpdateNodeRelayMeta(ctx, node.ID, req.RelayPublicAddr)
+	if node.NodeKind == model.NodeKindRelay {
+		if norm := normalizeRelayPublicAddr(req.RelayPublicAddr, observedIP, node.IPv4Public, node.FQDN); norm != "" {
+			_ = s.repo.UpdateNodeRelayMeta(ctx, node.ID, norm)
+		}
 	}
 	if node.NodeKind == model.NodeKindExit {
 		_ = s.repo.UpdateNodeExitCapabilities(ctx, node.ID, req.OSType, req.Arch, req.IPv6Subnet, req.IPv6Base,
@@ -345,6 +347,12 @@ func (s *Service) OnNodeConnected(ctx context.Context, nodeID string, req model.
 		case model.NodeKindRelay:
 			if err := s.SyncRelayPeers(ctx, nodeID); err != nil {
 				s.logger.Warn("initial relay peers sync failed", "node_id", nodeID, "err", err)
+			}
+			// Also refresh attached Exit Nodes in case Relay's public IPv4/relay_public_addr changed
+			if atts, aerr := s.repo.ListRelayAttachments(ctx, nodeID, ""); aerr == nil {
+				for _, att := range atts {
+					go func(eid string) { _ = s.SyncExitRelays(context.Background(), eid) }(att.ExitNodeID)
+				}
 			}
 		case model.NodeKindExit:
 			if err := s.SyncExitRelays(ctx, nodeID); err != nil {
@@ -778,7 +786,7 @@ func (s *Service) EnrollNode(ctx context.Context, req model.EnrollRequest, obser
 		PortStart:       tokRec.PortStart,
 		MaxProxies:      tokRec.MaxProxies,
 		Version:         req.Version,
-		RelayPublicAddr: req.RelayPublicAddr,
+		RelayPublicAddr: normalizeRelayPublicAddr(req.RelayPublicAddr, observedIP, ipv4Pub, ""),
 		OSType:          req.OSType,
 		Arch:            req.Arch,
 		IPv4Ready:       req.IPv4Ready,
