@@ -27,5 +27,6 @@ type Snapshot struct {
 type Callbacks struct {
 	FetchStatus func(ctx context.Context) Snapshot
 	OnProbeIPv6 func(ctx context.Context) string
+	OnUninstall func() (cancelled bool, err error)
 	OnQuit      func()
 }

@@ -67,6 +67,8 @@ func RunCLI(args []string) int {
 		err = cmdTray(subArgs)
 	case "service":
 		err = cmdService(subArgs)
+	case "uninstall-exit":
+		err = cmdUninstallExit(subArgs)
 	case "status":
 		err = cmdStatus(subArgs)
 	case "quota":
@@ -130,6 +132,7 @@ Lệnh chính:
   exit-agent     Chạy daemon v6node-exit trên Windows/Linux sau router NAT (0 port mở, hỗ trợ đa IPv6 & IPv4)
   tray           Mở Windows System Tray icon theo dõi dịch vụ v6node-exit chạy nền
   service        Quản lý Windows Service v6node-exit (install | uninstall | start | stop)
+  uninstall-exit Gỡ cài đặt hoàn toàn v6node Exit trên Windows (Service + Startup + dữ liệu)
   status         Xem trạng thái node, driver, subnet, quota, kết nối Hub
   quota          Xem hoặc cập nhật giới hạn port (--port-start, --max-proxies, --force-local)
   list           Liệt kê toàn bộ proxy đang quản lý trên node

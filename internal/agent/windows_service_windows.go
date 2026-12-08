@@ -7,14 +7,30 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"time"
+	"unsafe"
 
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
-const windowsExitServiceName = "v6node-exit"
+const (
+	windowsExitServiceName = "v6node-exit"
+	trayRunRegistryPath    = `Software\Microsoft\Windows\CurrentVersion\Run`
+	trayRunRegistryValue   = "v6nodeExitTray"
+	winCreateNoWindow      = 0x08000000
+)
+
+var (
+	modShell32Svc     = windows.NewLazySystemDLL("shell32.dll")
+	procShellExecuteW = modShell32Svc.NewProc("ShellExecuteW")
+)
 
 // IsRunningAsWindowsService reports whether the process was launched by the Windows Service Control Manager (SCM).
 func IsRunningAsWindowsService() bool {
@@ -87,11 +103,6 @@ func InstallWindowsExitService(exePath, dataDir, socketPath, transport string) e
 	}
 	defer m.Disconnect()
 
-	if existing, err := m.OpenService(windowsExitServiceName); err == nil {
-		_ = existing.Close()
-		return fmt.Errorf("dịch vụ %s đã tồn tại (hãy chạy 'v6node service uninstall' trước)", windowsExitServiceName)
-	}
-
 	args := []string{"exit-agent", "-data-dir", dataDir}
 	if socketPath != "" {
 		args = append(args, "-socket", socketPath)
@@ -99,6 +110,16 @@ func InstallWindowsExitService(exePath, dataDir, socketPath, transport string) e
 	if transport != "" {
 		args = append(args, "-relay-transport", transport)
 	}
+
+	if existing, err := m.OpenService(windowsExitServiceName); err == nil {
+		// Idempotent upgrade: stop if running, delete old registration, recreate cleanly with updated binary path & args
+		_, _ = existing.Control(svc.Stop)
+		time.Sleep(800 * time.Millisecond)
+		_ = existing.Delete()
+		_ = existing.Close()
+		time.Sleep(600 * time.Millisecond)
+	}
+
 	s, err := m.CreateService(windowsExitServiceName, exePath, mgr.Config{
 		DisplayName: "v6node NAT Exit Node",
 		Description: "v6node NAT Exit Node — trung chuyển proxy IPv4/IPv6 qua Relay Node không cần mở port router",
@@ -152,4 +173,117 @@ func ControlWindowsExitService(start bool) error {
 	}
 	_, err = s.Control(svc.Stop)
 	return err
+}
+
+func isProcessElevated() bool {
+	return windows.GetCurrentProcessToken().IsElevated()
+}
+
+func windowsExitServiceExists() bool {
+	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseServiceHandle(scm)
+	namePtr, err := windows.UTF16PtrFromString(windowsExitServiceName)
+	if err != nil {
+		return false
+	}
+	h, err := windows.OpenService(scm, namePtr, windows.SERVICE_QUERY_STATUS)
+	if err != nil {
+		return false
+	}
+	_ = windows.CloseServiceHandle(h)
+	return true
+}
+
+func removeTrayStartupRegistry() {
+	k, err := registry.OpenKey(registry.CURRENT_USER, trayRunRegistryPath, registry.SET_VALUE)
+	if err != nil {
+		return
+	}
+	defer k.Close()
+	_ = k.DeleteValue(trayRunRegistryValue)
+}
+
+func isProtectedInstallPath(p string) bool {
+	lower := strings.ToLower(filepath.Clean(p))
+	for _, envName := range []string{"ProgramFiles", "ProgramFiles(x86)", "ProgramData"} {
+		if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
+			if strings.HasPrefix(lower, strings.ToLower(filepath.Clean(v))) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// UninstallWindowsExitAll completely uninstalls v6node Exit on Windows:
+// removes HKCU Startup registry key, stops/deletes v6node-exit Windows Service (auto-requesting UAC if needed),
+// removes DataDir, and schedules self-deletion of v6node.exe after process exit.
+func UninstallWindowsExitAll(dataDir string, requestElevation bool) (cancelled bool, err error) {
+	exePath, err := os.Executable()
+	if err != nil {
+		return false, err
+	}
+	exePath, _ = filepath.Abs(exePath)
+	if dataDir == "" {
+		dataDir = defaultExitDataDir()
+	}
+	dataDir, _ = filepath.Abs(dataDir)
+
+	// Always remove the logged-in user's startup entry first (before any UAC switch)
+	removeTrayStartupRegistry()
+
+	needsAdmin := windowsExitServiceExists() || isProtectedInstallPath(exePath) || isProtectedInstallPath(dataDir)
+	if needsAdmin && !isProcessElevated() {
+		if !requestElevation {
+			return false, errors.New("cần quyền Administrator để gỡ Windows Service v6node-exit và thư mục cài đặt")
+		}
+		verbPtr, _ := windows.UTF16PtrFromString("runas")
+		filePtr, _ := windows.UTF16PtrFromString(exePath)
+		argsStr := fmt.Sprintf(`uninstall-exit -data-dir "%s"`, dataDir)
+		argsPtr, _ := windows.UTF16PtrFromString(argsStr)
+		ret, _, callErr := procShellExecuteW.Call(
+			0,
+			uintptr(unsafe.Pointer(verbPtr)),
+			uintptr(unsafe.Pointer(filePtr)),
+			uintptr(unsafe.Pointer(argsPtr)),
+			0,
+			uintptr(windows.SW_HIDE),
+		)
+		if ret <= 32 {
+			if callErr == windows.ERROR_CANCELLED || ret == 5 {
+				return true, nil
+			}
+			return false, fmt.Errorf("không thể nâng quyền Administrator (ShellExecuteW code=%d): %v", ret, callErr)
+		}
+		return false, nil
+	}
+
+	// Stop & delete Windows Service if installed
+	if windowsExitServiceExists() {
+		if uerr := UninstallWindowsExitService(); uerr != nil {
+			return false, uerr
+		}
+	}
+
+	// Stop any other running v6node.exe instances (e.g. tray companion) so file locks are released
+	killCmd := exec.Command("taskkill.exe", "/F", "/FI", fmt.Sprintf("PID ne %d", os.Getpid()), "/IM", "v6node.exe")
+	killCmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: winCreateNoWindow}
+	_ = killCmd.Run()
+	time.Sleep(500 * time.Millisecond)
+
+	// Remove data directory (SQLite DB, identity.key, local.token)
+	if dataDir != "" && dataDir != `\` && len(dataDir) > 4 {
+		_ = os.RemoveAll(dataDir)
+	}
+
+	// Schedule detached self-deletion of v6node.exe (and installDir ONLY if empty via rmdir /q without /s)
+	installDir := filepath.Dir(exePath)
+	script := fmt.Sprintf(`ping -n 3 127.0.0.1 >nul & del /f /q "%s" >nul 2>&1 & rmdir /q "%s" >nul 2>&1`, exePath, installDir)
+	cleanCmd := exec.Command("cmd.exe", "/C", script)
+	cleanCmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: winCreateNoWindow}
+	_ = cleanCmd.Start()
+	return false, nil
 }

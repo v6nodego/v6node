@@ -40,6 +40,7 @@ var (
 	procSetForegroundWindow     = modUser32.NewProc("SetForegroundWindow")
 	procCreateIconFromResourceEx = modUser32.NewProc("CreateIconFromResourceEx")
 	procDestroyIcon             = modUser32.NewProc("DestroyIcon")
+	procMessageBoxW             = modUser32.NewProc("MessageBoxW")
 	procShellNotifyIconW        = modShell32.NewProc("Shell_NotifyIconW")
 )
 
@@ -74,6 +75,15 @@ const (
 	cmdOpenDir   = 1002
 	cmdOpenHub   = 1003
 	cmdQuit      = 1004
+	cmdUninstall = 1005
+
+	mbOK          = 0x00000000
+	mbYesNo       = 0x00000004
+	mbIconError   = 0x00000010
+	mbIconWarning = 0x00000030
+	mbDefButton2  = 0x00000100
+	mbTopMost     = 0x00040000
+	idYes         = 6
 )
 
 type wndClassExW struct {
@@ -322,12 +332,15 @@ func (r *trayRunner) showPopupMenu() {
 	appendItem(mfSeparator, 0, "")
 	appendItem(mfString, cmdProbeIPv6, "Kiểm tra IPv6 ngay")
 	if snap.DataDir != "" {
-		appendItem(mfString, cmdOpenDir, "Mở thư mục cấu hình & Logs")
+		appendItem(mfString, cmdOpenDir, "Mở thư mục cấu hình && Logs")
 	}
 	if snap.HubURL != "" {
 		appendItem(mfString, cmdOpenHub, "Mở Web UI Central Hub")
 	}
 	appendItem(mfSeparator, 0, "")
+	if r.cb.OnUninstall != nil {
+		appendItem(mfString, cmdUninstall, "Gỡ cài đặt v6node Exit...")
+	}
 	appendItem(mfString, cmdQuit, snap.QuitLabel)
 
 	var pt point
@@ -371,12 +384,53 @@ func (r *trayRunner) handleCommand(cmd uint32) {
 		if strings.HasPrefix(snap.HubURL, "http://") || strings.HasPrefix(snap.HubURL, "https://") {
 			_ = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", snap.HubURL).Start()
 		}
+	case cmdUninstall:
+		if r.cb.OnUninstall != nil {
+			go func() {
+				confirmed := showMessageBox(
+					"Gỡ cài đặt v6node Exit",
+					"Bạn có chắc muốn gỡ hoàn toàn v6node Exit khỏi máy Windows này?\n\nHệ thống sẽ:\n- Dừng và gỡ Windows Service 'v6node-exit' (nếu có)\n- Xóa mục tự khởi động cùng Windows\n- Xóa thư mục dữ liệu và file v6node.exe",
+					mbYesNo|mbIconWarning|mbDefButton2|mbTopMost,
+				) == idYes
+				if !confirmed {
+					return
+				}
+				cancelled, err := r.cb.OnUninstall()
+				if cancelled {
+					return
+				}
+				if err != nil {
+					showMessageBox(
+						"Gỡ cài đặt v6node Exit — Lỗi",
+						"Không thể hoàn tất gỡ cài đặt:\n\n"+err.Error(),
+						mbOK|mbIconError|mbTopMost,
+					)
+					return
+				}
+				if r.cb.OnQuit != nil {
+					r.cb.OnQuit()
+				}
+				_, _, _ = procPostMessageW.Call(uintptr(r.hwnd), wmDestroy, 0, 0)
+			}()
+		}
 	case cmdQuit:
 		if r.cb.OnQuit != nil {
 			r.cb.OnQuit()
 		}
 		_, _, _ = procPostQuitMessage.Call(0)
 	}
+}
+
+func showMessageBox(title, body string, flags uint32) int32 {
+	tPtr, _ := windows.UTF16PtrFromString(title)
+	bPtr, _ := windows.UTF16PtrFromString(body)
+	ret, _, _ := procMessageBoxW.Call(
+		0,
+		uintptr(unsafe.Pointer(bPtr)),
+		uintptr(unsafe.Pointer(tPtr)),
+		uintptr(flags),
+	)
+	return int32(ret)
 }
 
 func trayWndProc(hwnd windows.Handle, uMsg uint32, wParam, lParam uintptr) uintptr {

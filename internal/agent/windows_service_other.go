@@ -21,3 +21,7 @@ func UninstallWindowsExitService() error {
 func ControlWindowsExitService(start bool) error {
 	return errors.New("windows service chỉ hỗ trợ trên Windows")
 }
+
+func UninstallWindowsExitAll(dataDir string, requestElevation bool) (bool, error) {
+	return false, errors.New("gỡ cài đặt tự động này chỉ hỗ trợ trên Windows (trên Linux dùng: sudo bash uninstall.sh exit)")
+}

@@ -217,6 +217,11 @@ func cmdExitAgent(args []string) error {
 				}
 				return "Chưa bật đa IPv6: " + caps.IPv6MultiReason
 			},
+			OnUninstall: func() (bool, error) {
+				// Release in-process ExitService first so managed IPv6 addresses & SQLite lock close cleanly
+				_ = svc.Close()
+				return UninstallWindowsExitAll(*dataDir, true)
+			},
 			OnQuit: func() { cancel() },
 		})
 	}
@@ -303,6 +308,9 @@ func cmdTray(args []string) error {
 				return fmt.Sprintf("Đa IPv6 SẴN SÀNG (%s trên %s)!", caps.IPv6Subnet, caps.Iface)
 			}
 			return "Chưa bật đa IPv6: " + caps.IPv6MultiReason
+		},
+		OnUninstall: func() (bool, error) {
+			return UninstallWindowsExitAll(*dataDir, true)
 		},
 		OnQuit: func() { cancel() },
 	})
@@ -408,4 +416,20 @@ func cmdService(args []string) error {
 	default:
 		return fmt.Errorf("hành động service không hợp lệ %q (hỗ trợ: install, uninstall, start, stop)", action)
 	}
+}
+
+func cmdUninstallExit(args []string) error {
+	fs := flag.NewFlagSet("uninstall-exit", flag.ExitOnError)
+	dataDir := fs.String("data-dir", defaultExitDataDir(), "Thư mục dữ liệu v6node-exit cần xóa")
+	_ = fs.Parse(args)
+
+	cancelled, err := UninstallWindowsExitAll(*dataDir, false)
+	if err != nil {
+		return err
+	}
+	if cancelled {
+		return nil
+	}
+	fmt.Println("Đã gỡ cài đặt hoàn toàn v6node Exit khỏi Windows.")
+	return nil
 }
