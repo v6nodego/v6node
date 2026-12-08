@@ -111,6 +111,36 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 	detail TEXT NOT NULL,
 	created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS authorized_exits (
+	exit_node_id TEXT PRIMARY KEY,
+	public_key_b64 TEXT NOT NULL,
+	name TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS assigned_relays (
+	relay_node_id TEXT PRIMARY KEY,
+	relay_addr TEXT NOT NULL,
+	relay_pubkey_b64 TEXT NOT NULL,
+	relay_name TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS exit_slots (
+	slot_id TEXT PRIMARY KEY,
+	relay_node_id TEXT NOT NULL DEFAULT '',
+	relay_port INTEGER NOT NULL DEFAULT 0,
+	egress_ip TEXT NOT NULL DEFAULT '',
+	egress_family TEXT NOT NULL DEFAULT 'ipv4',
+	ipv4_fallback INTEGER NOT NULL DEFAULT 1,
+	shared_base INTEGER NOT NULL DEFAULT 0,
+	auto_rotate_min INTEGER NOT NULL DEFAULT 0,
+	generation INTEGER NOT NULL DEFAULT 1,
+	last_rotated_at TEXT,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
 `
 
 // NodeRepo manages all SQLite state for a VPS Node.
@@ -139,6 +169,8 @@ func OpenNodeRepo(path string) (*NodeRepo, error) {
 		{"vpn_rotate_scope", "TEXT NOT NULL DEFAULT ''"},
 		{"vpn_rotate_pool_json", "TEXT NOT NULL DEFAULT ''"},
 		{"idle_disconnect_min", "INTEGER NOT NULL DEFAULT 0"},
+		{"relay_exit_node_id", "TEXT NOT NULL DEFAULT ''"},
+		{"relay_exit_slot_id", "TEXT NOT NULL DEFAULT ''"},
 	}); err != nil {
 		_ = sqldb.Close()
 		return nil, fmt.Errorf("migrate node proxies columns: %w", err)
@@ -322,8 +354,9 @@ func upsertProxyTx(ctx context.Context, tx *sql.Tx, p model.Proxy) error {
 			ipv4_fallback, shared_base, enabled, auto_rotate_min, idle_disconnect_min, generation,
 			note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
 			vpn_rotate_scope, vpn_rotate_pool_json,
+			relay_exit_node_id, relay_exit_slot_id,
 			last_rotated_at, created_at, updated_at
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(port) DO UPDATE SET
 			backend=excluded.backend,
 			protocol=excluded.protocol,
@@ -344,6 +377,8 @@ func upsertProxyTx(ctx context.Context, tx *sql.Tx, p model.Proxy) error {
 			vpn_server_ip=excluded.vpn_server_ip,
 			vpn_rotate_scope=excluded.vpn_rotate_scope,
 			vpn_rotate_pool_json=excluded.vpn_rotate_pool_json,
+			relay_exit_node_id=excluded.relay_exit_node_id,
+			relay_exit_slot_id=excluded.relay_exit_slot_id,
 			last_rotated_at=excluded.last_rotated_at,
 			updated_at=excluded.updated_at
 	`,
@@ -352,6 +387,7 @@ func upsertProxyTx(ctx context.Context, tx *sql.Tx, p model.Proxy) error {
 		p.AutoRotateMin, p.IdleDisconnectMin, p.Generation, p.Note,
 		p.VPNLeaseID, p.VPNProvider, p.VPNLocation, p.VPNServerIP,
 		p.VPNRotateScope, poolJSON,
+		p.RelayExitNodeID, p.RelayExitSlotID,
 		lastRot,
 		p.CreatedAt.UTC().Format(time.RFC3339Nano),
 		p.UpdatedAt.UTC().Format(time.RFC3339Nano),
@@ -409,6 +445,7 @@ func (r *NodeRepo) GetProxy(ctx context.Context, port int) (*model.Proxy, error)
 		       ipv4_fallback, shared_base, enabled, auto_rotate_min, idle_disconnect_min, generation,
 		       note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
 		       vpn_rotate_scope, vpn_rotate_pool_json,
+		       relay_exit_node_id, relay_exit_slot_id,
 		       last_rotated_at, created_at, updated_at
 		FROM proxies WHERE port = ?
 	`, port)
@@ -429,6 +466,7 @@ func (r *NodeRepo) ListProxies(ctx context.Context) ([]model.Proxy, error) {
 		       ipv4_fallback, shared_base, enabled, auto_rotate_min, idle_disconnect_min, generation,
 		       note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
 		       vpn_rotate_scope, vpn_rotate_pool_json,
+		       relay_exit_node_id, relay_exit_slot_id,
 		       last_rotated_at, created_at, updated_at
 		FROM proxies ORDER BY port ASC
 	`)
@@ -466,6 +504,7 @@ func (r *NodeRepo) SnapshotAllProxies(ctx context.Context) (string, int64, []mod
 		       ipv4_fallback, shared_base, enabled, auto_rotate_min, idle_disconnect_min, generation,
 		       note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
 		       vpn_rotate_scope, vpn_rotate_pool_json,
+		       relay_exit_node_id, relay_exit_slot_id,
 		       last_rotated_at, created_at, updated_at
 		FROM proxies ORDER BY port ASC
 	`)
@@ -741,6 +780,7 @@ func scanProxy(s rowScanner) (model.Proxy, error) {
 		&v4fb, &shared, &enabled, &p.AutoRotateMin, &p.IdleDisconnectMin, &p.Generation,
 		&p.Note, &p.VPNLeaseID, &p.VPNProvider, &p.VPNLocation, &p.VPNServerIP,
 		&p.VPNRotateScope, &poolJSON,
+		&p.RelayExitNodeID, &p.RelayExitSlotID,
 		&lastRot, &created, &updated,
 	)
 	if err != nil {
@@ -995,4 +1035,231 @@ func boolInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// --- Relay Node & NAT Exit Node persistence ---
+
+// ReplaceAuthorizedExits atomically replaces the Hub-synced Exit Node allowlist on a Relay Node.
+func (r *NodeRepo) ReplaceAuthorizedExits(ctx context.Context, peers []model.RelayPeerSyncItem) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM authorized_exits`); err != nil {
+		return err
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, p := range peers {
+		if p.ExitNodeID == "" || p.PublicKeyB64 == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO authorized_exits(exit_node_id, public_key_b64, name, updated_at) VALUES(?, ?, ?, ?)`,
+			p.ExitNodeID, p.PublicKeyB64, p.Name, now,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ListAuthorizedExits loads all persisted Exit Node peers authorized on this Relay Node.
+func (r *NodeRepo) ListAuthorizedExits(ctx context.Context) ([]model.RelayPeerSyncItem, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT exit_node_id, public_key_b64, name FROM authorized_exits ORDER BY exit_node_id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.RelayPeerSyncItem
+	for rows.Next() {
+		var p model.RelayPeerSyncItem
+		if err := rows.Scan(&p.ExitNodeID, &p.PublicKeyB64, &p.Name); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// ReplaceAssignedRelays atomically replaces the Hub-synced Relay Node targets on a NAT Exit Node.
+func (r *NodeRepo) ReplaceAssignedRelays(ctx context.Context, relays []model.ExitRelaySyncItem) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM assigned_relays`); err != nil {
+		return err
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, rel := range relays {
+		if rel.RelayNodeID == "" || rel.RelayAddr == "" || rel.RelayPubKeyB64 == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO assigned_relays(relay_node_id, relay_addr, relay_pubkey_b64, relay_name, updated_at) VALUES(?, ?, ?, ?, ?)`,
+			rel.RelayNodeID, rel.RelayAddr, rel.RelayPubKeyB64, rel.RelayName, now,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ListAssignedRelays loads all persisted Relay targets on this NAT Exit Node.
+func (r *NodeRepo) ListAssignedRelays(ctx context.Context) ([]model.ExitRelaySyncItem, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT relay_node_id, relay_addr, relay_pubkey_b64, relay_name FROM assigned_relays ORDER BY relay_node_id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.ExitRelaySyncItem
+	for rows.Next() {
+		var item model.ExitRelaySyncItem
+		if err := rows.Scan(&item.RelayNodeID, &item.RelayAddr, &item.RelayPubKeyB64, &item.RelayName); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// UpsertExitSlot persists a single ExitSlot on a NAT Exit Node.
+func (r *NodeRepo) UpsertExitSlot(ctx context.Context, s model.ExitSlot) error {
+	return r.UpsertExitSlotsBatch(ctx, []model.ExitSlot{s})
+}
+
+// UpsertExitSlotsBatch persists multiple ExitSlots atomically.
+func (r *NodeRepo) UpsertExitSlotsBatch(ctx context.Context, slots []model.ExitSlot) error {
+	if len(slots) == 0 {
+		return nil
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().UTC()
+	for _, s := range slots {
+		if s.CreatedAt.IsZero() {
+			s.CreatedAt = now
+		}
+		s.UpdatedAt = now
+		if s.Generation <= 0 {
+			s.Generation = 1
+		}
+		var lastRot any
+		if s.LastRotatedAt != nil {
+			lastRot = s.LastRotatedAt.UTC().Format(time.RFC3339Nano)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO exit_slots(
+				slot_id, relay_node_id, relay_port, egress_ip, egress_family,
+				ipv4_fallback, shared_base, auto_rotate_min, generation,
+				last_rotated_at, created_at, updated_at
+			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(slot_id) DO UPDATE SET
+				relay_node_id=excluded.relay_node_id,
+				relay_port=excluded.relay_port,
+				egress_ip=excluded.egress_ip,
+				egress_family=excluded.egress_family,
+				ipv4_fallback=excluded.ipv4_fallback,
+				shared_base=excluded.shared_base,
+				auto_rotate_min=excluded.auto_rotate_min,
+				generation=excluded.generation,
+				last_rotated_at=excluded.last_rotated_at,
+				updated_at=excluded.updated_at
+		`,
+			s.SlotID, s.RelayNodeID, s.RelayPort, s.EgressIP, s.EgressFamily,
+			boolInt(s.IPv4Fallback), boolInt(s.SharedBase), s.AutoRotateMin, s.Generation,
+			lastRot, s.CreatedAt.UTC().Format(time.RFC3339Nano), s.UpdatedAt.UTC().Format(time.RFC3339Nano),
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// GetExitSlot fetches a single ExitSlot by slot_id.
+func (r *NodeRepo) GetExitSlot(ctx context.Context, slotID string) (*model.ExitSlot, error) {
+	row := r.db.QueryRowContext(ctx, `
+		SELECT slot_id, relay_node_id, relay_port, egress_ip, egress_family,
+		       ipv4_fallback, shared_base, auto_rotate_min, generation,
+		       last_rotated_at, created_at, updated_at
+		FROM exit_slots WHERE slot_id = ?
+	`, slotID)
+	s, err := scanExitSlot(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &s, nil
+}
+
+// ListExitSlots returns all persisted ExitSlots on this NAT Exit Node.
+func (r *NodeRepo) ListExitSlots(ctx context.Context) ([]model.ExitSlot, error) {
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT slot_id, relay_node_id, relay_port, egress_ip, egress_family,
+		       ipv4_fallback, shared_base, auto_rotate_min, generation,
+		       last_rotated_at, created_at, updated_at
+		FROM exit_slots ORDER BY created_at ASC, slot_id ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.ExitSlot
+	for rows.Next() {
+		s, err := scanExitSlot(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// DeleteExitSlotsBatch removes ExitSlots by slot_id.
+func (r *NodeRepo) DeleteExitSlotsBatch(ctx context.Context, slotIDs []string) error {
+	if len(slotIDs) == 0 {
+		return nil
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, id := range slotIDs {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM exit_slots WHERE slot_id = ?`, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func scanExitSlot(s rowScanner) (model.ExitSlot, error) {
+	var e model.ExitSlot
+	var v4fb, shared int
+	var lastRot sql.NullString
+	var created, updated string
+	if err := s.Scan(
+		&e.SlotID, &e.RelayNodeID, &e.RelayPort, &e.EgressIP, &e.EgressFamily,
+		&v4fb, &shared, &e.AutoRotateMin, &e.Generation,
+		&lastRot, &created, &updated,
+	); err != nil {
+		return e, err
+	}
+	e.IPv4Fallback = v4fb != 0
+	e.SharedBase = shared != 0
+	if lastRot.Valid && lastRot.String != "" {
+		if t, err := time.Parse(time.RFC3339Nano, lastRot.String); err == nil {
+			e.LastRotatedAt = &t
+		}
+	}
+	e.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
+	e.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
+	return e, nil
 }

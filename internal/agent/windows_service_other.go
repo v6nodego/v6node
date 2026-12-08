@@ -1,0 +1,23 @@
+//go:build !windows
+
+package agent
+
+import "errors"
+
+func IsRunningAsWindowsService() bool { return false }
+
+func RunExitAsWindowsService(cfg ExitConfig, socketPath string) error {
+	return errors.New("windows service chỉ hỗ trợ trên Windows")
+}
+
+func InstallWindowsExitService(exePath, dataDir, socketPath, transport string) error {
+	return errors.New("windows service chỉ hỗ trợ trên Windows (Linux dùng systemd v6node-exit.service)")
+}
+
+func UninstallWindowsExitService() error {
+	return errors.New("windows service chỉ hỗ trợ trên Windows")
+}
+
+func ControlWindowsExitService(start bool) error {
+	return errors.New("windows service chỉ hỗ trợ trên Windows")
+}

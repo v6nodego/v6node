@@ -264,37 +264,50 @@ func (s *Service) Handler() http.Handler {
 
 	mux.HandleFunc("POST /api/v1/nodes/enroll-token", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
 		var body struct {
-			Name       string   `json:"name"`
-			NodeKind   string   `json:"node_kind"`
-			Tags       []string `json:"tags"`
-			PortStart  int      `json:"port_start"`
-			MaxProxies int      `json:"max_proxies"`
+			Name        string   `json:"name"`
+			NodeKind    string   `json:"node_kind"`
+			RelayNodeID string   `json:"relay_node_id"`
+			Tags        []string `json:"tags"`
+			PortStart   int      `json:"port_start"`
+			MaxProxies  int      `json:"max_proxies"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Name) == "" {
 			writeErr(w, http.StatusBadRequest, "tên node không được để trống")
 			return
 		}
 		nodeKind := strings.ToLower(strings.TrimSpace(body.NodeKind))
-		if nodeKind != model.NodeKindVPN {
+		switch nodeKind {
+		case model.NodeKindVPN, model.NodeKindRelay, model.NodeKindExit:
+		default:
 			nodeKind = model.NodeKindIPv6
 		}
 		ps := body.PortStart
-		if ps < 1024 {
-			if nodeKind == model.NodeKindVPN {
-				ps = 61000
-			} else {
-				ps = 60000
-			}
-		}
 		mp := body.MaxProxies
-		if mp < 1 {
-			if nodeKind == model.NodeKindVPN {
-				mp = 30
-			} else {
-				mp = 1000
+		if nodeKind == model.NodeKindExit {
+			ps = 0
+			if mp < 1 {
+				mp = 500
+			}
+		} else {
+			if ps < 1024 {
+				switch nodeKind {
+				case model.NodeKindVPN:
+					ps = 61000
+				case model.NodeKindRelay:
+					ps = 50000
+				default:
+					ps = 60000
+				}
+			}
+			if mp < 1 {
+				if nodeKind == model.NodeKindVPN {
+					mp = 30
+				} else {
+					mp = 1000
+				}
 			}
 		}
-		tok, exp, err := s.repo.CreateEnrollTokenWithKind(r.Context(), strings.TrimSpace(body.Name), nodeKind, body.Tags, ps, mp, time.Hour)
+		tok, exp, err := s.repo.CreateEnrollTokenFull(r.Context(), strings.TrimSpace(body.Name), nodeKind, strings.TrimSpace(body.RelayNodeID), body.Tags, ps, mp, time.Hour)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
@@ -307,20 +320,33 @@ func (s *Service) Handler() http.Handler {
 		} else {
 			apiURL = "https://api.domain.com"
 		}
-		var oneLiner string
-		if nodeKind == model.NodeKindVPN {
+		var oneLiner, winOneLiner string
+		switch nodeKind {
+		case model.NodeKindVPN:
 			oneLiner = fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo VPN_ONLY=1 HUB_URL=%s VPN_ENROLL_TOKEN=%s VPN_PORT_START=%d VPN_MAX_PROXIES=%d bash",
 				shellSingleQuote(apiURL), shellSingleQuote(tok), ps, mp)
-		} else {
+		case model.NodeKindRelay:
+			oneLiner = fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo RELAY_ONLY=1 HUB_URL=%s RELAY_ENROLL_TOKEN=%s RELAY_PORT_START=%d RELAY_MAX_PROXIES=%d RELAY_TUNNEL_PORT=8443 bash",
+				shellSingleQuote(apiURL), shellSingleQuote(tok), ps, mp)
+		case model.NodeKindExit:
+			oneLiner = fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo EXIT_ONLY=1 HUB_URL=%s EXIT_ENROLL_TOKEN=%s bash",
+				shellSingleQuote(apiURL), shellSingleQuote(tok))
+			winOneLiner = fmt.Sprintf("$env:HUB_URL='%s'; $env:ENROLL_TOKEN='%s'; irm https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-exit.ps1 | iex",
+				strings.ReplaceAll(apiURL, "'", "''"), strings.ReplaceAll(tok, "'", "''"))
+		default:
 			oneLiner = fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo HUB_URL=%s ENROLL_TOKEN=%s PORT_START=%d MAX_PROXIES=%d bash",
 				shellSingleQuote(apiURL), shellSingleQuote(tok), ps, mp)
 		}
-		writeJSON(w, http.StatusCreated, map[string]any{
+		resp := map[string]any{
 			"token":      tok,
 			"node_kind":  nodeKind,
 			"expires_at": exp,
 			"one_liner":  oneLiner,
-		})
+		}
+		if winOneLiner != "" {
+			resp["windows_one_liner"] = winOneLiner
+		}
+		writeJSON(w, http.StatusCreated, resp)
 	}))
 
 	mux.HandleFunc("GET /api/v1/nodes/{id}", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
@@ -529,10 +555,30 @@ func (s *Service) Handler() http.Handler {
 		if !ok {
 			return
 		}
+		var affectedRelays, affectedExits []string
+		if node.NodeKind == model.NodeKindExit {
+			if atts, err := s.repo.ListRelayAttachments(r.Context(), "", node.ID); err == nil {
+				for _, a := range atts {
+					affectedRelays = append(affectedRelays, a.RelayNodeID)
+				}
+			}
+		} else if node.NodeKind == model.NodeKindRelay {
+			if atts, err := s.repo.ListRelayAttachments(r.Context(), node.ID, ""); err == nil {
+				for _, a := range atts {
+					affectedExits = append(affectedExits, a.ExitNodeID)
+				}
+			}
+		}
 		s.broker.Disconnect(node.ID)
 		if err := s.repo.DeleteNode(r.Context(), node.ID); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
+		}
+		for _, rid := range affectedRelays {
+			go func(id string) { _ = s.SyncRelayPeers(context.Background(), id) }(rid)
+		}
+		for _, eid := range affectedExits {
+			go func(id string) { _ = s.SyncExitRelays(context.Background(), id) }(eid)
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 	}))
@@ -544,13 +590,18 @@ func (s *Service) Handler() http.Handler {
 		if !ok {
 			return
 		}
-		list, err := s.repo.QueryFleetProxies(r.Context(), db.ProxyQueryFilter{
-			NodeIDs:        []string{node.ID},
+		qf := db.ProxyQueryFilter{
 			Protocol:       r.URL.Query().Get("protocol"),
 			Family:         r.URL.Query().Get("family"),
 			Search:         r.URL.Query().Get("q"),
 			IncludeSecrets: p.canReadSecrets(),
-		})
+		}
+		if node.NodeKind == model.NodeKindExit {
+			qf.RelayExitNodeID = node.ID
+		} else {
+			qf.NodeIDs = []string{node.ID}
+		}
+		list, err := s.repo.QueryFleetProxies(r.Context(), qf)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
@@ -621,6 +672,15 @@ func (s *Service) Handler() http.Handler {
 		}
 		if req.Reason == "" {
 			req.Reason = "hub"
+		}
+		if node.NodeKind == model.NodeKindRelay {
+			res, code, err := s.RotateRelayPorts(r.Context(), node.ID, req)
+			if err != nil {
+				writeErr(w, code, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, res)
+			return
 		}
 		// H3: VPN nodes rotate asynchronously and return HTTP 202 Accepted immediately!
 		if node.NodeKind == model.NodeKindVPN {
@@ -828,6 +888,98 @@ func (s *Service) Handler() http.Handler {
 		writeJSON(w, http.StatusCreated, mut)
 	}))
 
+	// --- Relay Node <-> NAT Exit Node Management & Proxy Provisioning ---
+
+	mux.HandleFunc("GET /api/v1/relays/attachments", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		list, err := s.ListRelayAttachmentsEnriched(r.Context(), r.URL.Query().Get("relay_id"), r.URL.Query().Get("exit_id"))
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, list)
+	}))
+
+	mux.HandleFunc("POST /api/v1/relays/{id}/exits", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		relayNode, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		var body struct {
+			ExitNodeID string `json:"exit_node_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.ExitNodeID) == "" {
+			writeErr(w, http.StatusBadRequest, "exit_node_id là bắt buộc")
+			return
+		}
+		att, err := s.AttachExitToRelay(r.Context(), relayNode.ID, strings.TrimSpace(body.ExitNodeID))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, att)
+	}))
+
+	mux.HandleFunc("DELETE /api/v1/relays/{id}/exits/{exit_id}", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		relayNode, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		if err := s.DetachExitFromRelay(r.Context(), relayNode.ID, r.PathValue("exit_id")); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"detached": true})
+	}))
+
+	mux.HandleFunc("POST /api/v1/nodes/{id}/relay/proxies", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		var req model.CreateRelayProxyRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		relayID := req.RelayNodeID
+		exitID := req.ExitNodeID
+		if node.NodeKind == model.NodeKindRelay {
+			relayID = node.ID
+		} else if node.NodeKind == model.NodeKindExit {
+			exitID = node.ID
+		} else {
+			writeErr(w, http.StatusBadRequest, "chỉ Relay Node hoặc NAT Exit Node mới hỗ trợ tạo Relay Proxy")
+			return
+		}
+		mut, code, err := s.CreateRelayProxies(r.Context(), relayID, exitID, req)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		if !p.canReadSecrets() {
+			if mut.Proxy != nil {
+				mut.Proxy.Password = ""
+			}
+			for _, pr := range mut.Proxies {
+				pr.Password = ""
+			}
+		}
+		writeJSON(w, http.StatusCreated, mut)
+	}))
+
+	mux.HandleFunc("POST /api/v1/nodes/{id}/exit/probe", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		caps, code, err := s.ProbeExitCapabilities(r.Context(), node.ID)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, caps)
+	}))
+
 	mux.HandleFunc("POST /api/v1/nodes/{id}/proxies/delete", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
 		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
 		if !ok {
@@ -839,6 +991,15 @@ func (s *Service) Handler() http.Handler {
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if node.NodeKind == model.NodeKindRelay {
+			mut, code, err := s.DeleteRelayPorts(r.Context(), node.ID, req.Ports)
+			if err != nil {
+				writeErr(w, code, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, mut)
 			return
 		}
 		var mut model.MutationResponse
@@ -1364,15 +1525,27 @@ func (s *Service) handleQuickRotate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var rotRes model.RotateResponse
-	code, err := s.CallNodeJSON(r.Context(), rec.NodeID, http.MethodPost, "/agent/v1/proxies/rotate", model.RotateRequest{
-		Ports:  []int{rec.Port},
-		Reason: "quick-rotate-link",
-	}, &rotRes)
-	if err != nil {
-		writeErr(w, code, err.Error())
-		return
+	if node != nil && node.NodeKind == model.NodeKindRelay {
+		rRes, code, err := s.RotateRelayPorts(r.Context(), rec.NodeID, model.RotateRequest{
+			Ports:  []int{rec.Port},
+			Reason: "quick-rotate-link",
+		})
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		rotRes = *rRes
+	} else {
+		code, err := s.CallNodeJSON(r.Context(), rec.NodeID, http.MethodPost, "/agent/v1/proxies/rotate", model.RotateRequest{
+			Ports:  []int{rec.Port},
+			Reason: "quick-rotate-link",
+		}, &rotRes)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		_ = s.WaitForAppliedRev(r.Context(), rec.NodeID, rotRes.Rev)
 	}
-	_ = s.WaitForAppliedRev(r.Context(), rec.NodeID, rotRes.Rev)
 
 	// Response intentionally omits username/password credentials!
 	var newIP string

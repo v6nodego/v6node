@@ -1,6 +1,6 @@
 export interface HubNode {
   id: string;
-  node_kind?: 'ipv6' | 'vpn';
+  node_kind?: 'ipv6' | 'vpn' | 'relay' | 'exit';
   host_id?: string;
   name: string;
   tags: string[];
@@ -26,19 +26,33 @@ export interface HubNode {
   revoked: boolean;
   version: string;
   active_conns: number;
+  relay_listen_addr?: string;
+  relay_public_addr?: string;
+  connected_exit_count?: number;
+  os_type?: string;
+  arch?: string;
+  ipv4_ready?: boolean;
+  ipv6_base_ready?: boolean;
+  ipv6_multi_ready?: boolean;
+  ipv6_multi_reason?: string;
+  relay_connected?: boolean;
+  relay_transport?: string;
+  relay_latency_ms?: number;
+  attached_relay_id?: string;
+  attached_relay_name?: string;
   last_seen_at?: string;
   created_at: string;
 }
 
 export interface HubMirrorProxy {
   node_id: string;
-  node_kind?: 'ipv6' | 'vpn';
+  node_kind?: 'ipv6' | 'vpn' | 'relay' | 'exit';
   node_name?: string;
   node_online: boolean;
   node_ipv4?: string;
   node_fqdn?: string;
   port: number;
-  backend?: 'native' | 'vpn';
+  backend?: 'native' | 'vpn' | 'relay';
   protocol: string;
   username: string;
   password?: string;
@@ -58,6 +72,11 @@ export interface HubMirrorProxy {
   vpn_rotate_scope?: 'same_location' | 'same_country' | 'any_geo' | 'pool' | string;
   vpn_rotate_pool?: string[];
   vpn_state?: string;
+  relay_exit_node_id?: string;
+  relay_exit_node_name?: string;
+  relay_exit_slot_id?: string;
+  relay_state?: string;
+  relay_transport?: string;
   exit_ip?: string;
   exit_country?: string;
   latency_ms?: number;
@@ -187,4 +206,31 @@ export interface AsyncRotateResponse {
   job_id: string;
   ports: number[];
   message?: string;
+}
+
+export interface RelayAttachment {
+  id: string;
+  relay_node_id: string;
+  relay_node_name?: string;
+  relay_public_addr?: string;
+  exit_node_id: string;
+  exit_node_name?: string;
+  exit_online: boolean;
+  connected: boolean;
+  transport?: string;
+  latency_ms?: number;
+  created_at: string;
+}
+
+export interface ExitCapabilities {
+  os: string;
+  arch: string;
+  driver_mode: string;
+  iface: string;
+  ipv4_ready: boolean;
+  ipv6_base_ready: boolean;
+  ipv6_multi_ready: boolean;
+  ipv6_multi_reason?: string;
+  ipv6_base?: string;
+  ipv6_subnet?: string;
 }

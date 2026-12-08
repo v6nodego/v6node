@@ -59,6 +59,14 @@ func RunCLI(args []string) int {
 		err = cmdAgent(subArgs)
 	case "vpn-agent":
 		err = cmdVPNAgent(subArgs)
+	case "relay-agent":
+		err = cmdRelayAgent(subArgs)
+	case "exit-agent":
+		err = cmdExitAgent(subArgs)
+	case "tray":
+		err = cmdTray(subArgs)
+	case "service":
+		err = cmdService(subArgs)
 	case "status":
 		err = cmdStatus(subArgs)
 	case "quota":
@@ -118,6 +126,10 @@ Sử dụng:
 Lệnh chính:
   agent          Chạy daemon v6node (IPv6 Proxy Engine + Netlink Reconciler + WSS Tunnel)
   vpn-agent      Chạy daemon v6node-vpn độc lập (Geo-IPv4 VPN Proxy + sing-box supervisor + WSS Tunnel)
+  relay-agent    Chạy daemon v6node-relay trên VPS công cộng (Dual-Stack QUIC/TCP trung chuyển NAT Exit Node)
+  exit-agent     Chạy daemon v6node-exit trên Windows/Linux sau router NAT (0 port mở, hỗ trợ đa IPv6 & IPv4)
+  tray           Mở Windows System Tray icon theo dõi dịch vụ v6node-exit chạy nền
+  service        Quản lý Windows Service v6node-exit (install | uninstall | start | stop)
   status         Xem trạng thái node, driver, subnet, quota, kết nối Hub
   quota          Xem hoặc cập nhật giới hạn port (--port-start, --max-proxies, --force-local)
   list           Liệt kê toàn bộ proxy đang quản lý trên node
@@ -175,6 +187,17 @@ func callDaemon(socketPath, method, path string, reqBody any, out any) ([]byte, 
 	}
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if strings.HasPrefix(socketPath, "tcp://") {
+		tok := strings.TrimSpace(os.Getenv("V6NODE_LOCAL_TOKEN"))
+		if tok == "" {
+			if b, err := os.ReadFile(filepath.Join(defaultExitDataDir(), "local.token")); err == nil {
+				tok = strings.TrimSpace(string(b))
+			}
+		}
+		if tok != "" {
+			req.Header.Set("X-V6Node-Local-Token", tok)
+		}
 	}
 	resp, err := cli.Do(req)
 	if err != nil {
@@ -908,7 +931,11 @@ func cmdEnroll(args []string) error {
 	}, &res); err != nil {
 		return err
 	}
-	fmt.Printf("✅ Enroll thành công! Node ID=%s Name=%s Quota=%d..%d\n", res.NodeID, res.Name, res.PortStart, res.PortStart+res.MaxProxies-1)
+	if res.PortStart > 0 {
+		fmt.Printf("✅ Enroll thành công! Node ID=%s Name=%s Quota=%d..%d\n", res.NodeID, res.Name, res.PortStart, res.PortStart+res.MaxProxies-1)
+	} else {
+		fmt.Printf("✅ Enroll thành công! Node ID=%s Name=%s\n", res.NodeID, res.Name)
+	}
 	return nil
 }
 
@@ -1073,6 +1100,8 @@ func cmdUpdate(args []string) error {
 		}{
 			{"v6node.service", DefaultSocketPath("")},
 			{"v6node-vpn.service", DefaultVPNSocketPath("")},
+			{"v6node-relay.service", "/run/v6node-relay/agent.sock"},
+			{"v6node-exit.service", "/run/v6node-exit/agent.sock"},
 		} {
 			if _, statErr := os.Stat("/etc/systemd/system/" + unit.name); statErr != nil {
 				continue

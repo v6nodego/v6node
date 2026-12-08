@@ -1,0 +1,1101 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"v6node/internal/auth"
+	"v6node/internal/db"
+	"v6node/internal/model"
+	"v6node/internal/netmgr"
+	"v6node/internal/proxyengine"
+	"v6node/internal/relaytunnel"
+	"v6node/internal/tunnel"
+)
+
+// RelayConfig configures the standalone Relay Node daemon (`v6node relay-agent`).
+// Runs with 0 Linux capabilities and enforces port_start >= 1024 (no privileged ports).
+type RelayConfig struct {
+	DataDir            string
+	SocketPath         string
+	ListenHost         string // Public proxy listener host (default "0.0.0.0")
+	PortStart          int    // Must be >= 1024 (default 50000)
+	MaxProxies         int    // Default 1000
+	RelayListenAddr    string // Dual-stack QUIC UDP + TLS/yamux TCP listener (default "0.0.0.0:8443")
+	RelayPublicAddr    string // Advertised host:port for Exit Nodes (e.g. "103.1.2.3:8443"); auto-derived if empty
+	EnableQUIC         *bool  // Optional override (default true)
+	EnableTCP          *bool  // Optional override (default true)
+	IPv4Public         string
+	HubURL             string
+	InsecureSkipVerify bool
+	AllowInsecureHub   bool
+	ZeroCopy           bool
+	BlockPort25        bool
+	IdleTimeoutSec     int
+	GraceDrainSec      int
+	MaxConnsGlobal     int
+	MaxConnsPerPort    int
+	ClientAllowlist    []string
+	Logger             *slog.Logger
+}
+
+// relayDialerAdapter bridges *relaytunnel.Server to proxyengine.RelayDialer and translates SSRF/Port25 errors.
+type relayDialerAdapter struct {
+	srv *relaytunnel.Server
+}
+
+func (a *relayDialerAdapter) DialRelay(ctx context.Context, exitNodeID, slotID, host string, port int) (net.Conn, error) {
+	conn, err := a.srv.DialRelay(ctx, exitNodeID, slotID, host, port)
+	if err != nil {
+		var de *relaytunnel.DialError
+		if errors.As(err, &de) {
+			switch de.Status {
+			case relaytunnel.StatusErrSSRF:
+				return nil, fmt.Errorf("%w: %s", proxyengine.ErrSSRFBlocked, de.Message)
+			case relaytunnel.StatusErrPort25:
+				return nil, fmt.Errorf("%w: %s", proxyengine.ErrPort25Blocked, de.Message)
+			}
+		}
+		return nil, err
+	}
+	return conn, nil
+}
+
+// RelayService coordinates the public Relay Node: Dual-Stack QUIC/TCP tunnel server + ProxyEngine + Hub WSS tunnel.
+type RelayService struct {
+	cfg      RelayConfig
+	logger   *slog.Logger
+	repo     *db.NodeRepo
+	ssrf     *proxyengine.SSRFGuard
+	engine   *proxyengine.Engine
+	relaySrv *relaytunnel.Server
+
+	keyMu     sync.RWMutex
+	pubKey    ed25519.PublicKey
+	privKey   ed25519.PrivateKey
+	machineID string
+	bootID    string
+	startedAt time.Time
+
+	applyMu    sync.Mutex
+	ipv4Mu     sync.RWMutex
+	ipv4LAN    string
+	ipv4Public string
+
+	tunnelMu     sync.RWMutex
+	tunnelCli    *tunnel.AgentClient
+	tunnelCancel context.CancelFunc
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+// NewRelayService initializes a Relay Node daemon.
+func NewRelayService(ctx context.Context, cfg RelayConfig) (*RelayService, error) {
+	if cfg.DataDir == "" {
+		cfg.DataDir = "/var/lib/v6node-relay"
+	}
+	if cfg.ListenHost == "" {
+		cfg.ListenHost = "0.0.0.0"
+	}
+	if cfg.PortStart <= 0 {
+		cfg.PortStart = 50000
+	}
+	if cfg.PortStart < 1024 {
+		return nil, fmt.Errorf("relay node yêu cầu port_start >= 1024 (không dùng port thấp <1024, nhận %d)", cfg.PortStart)
+	}
+	if cfg.MaxProxies <= 0 {
+		cfg.MaxProxies = 1000
+	}
+	if err := netmgr.ValidatePortRange(cfg.PortStart, cfg.MaxProxies); err != nil {
+		return nil, err
+	}
+	if cfg.RelayListenAddr == "" {
+		cfg.RelayListenAddr = "0.0.0.0:8443"
+	}
+	if cfg.IdleTimeoutSec <= 0 {
+		cfg.IdleTimeoutSec = 300
+	}
+	if cfg.GraceDrainSec <= 0 {
+		cfg.GraceDrainSec = 10
+	}
+	if cfg.MaxConnsGlobal <= 0 {
+		cfg.MaxConnsGlobal = 10000
+	}
+	if cfg.MaxConnsPerPort <= 0 {
+		cfg.MaxConnsPerPort = 1000
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create relay data dir: %w", err)
+	}
+
+	repo, err := db.OpenNodeRepo(filepath.Join(cfg.DataDir, "relay.db"))
+	if err != nil {
+		return nil, err
+	}
+	pub, priv, err := auth.LoadOrCreateEd25519Key(filepath.Join(cfg.DataDir, "identity.key"))
+	if err != nil {
+		_ = repo.Close()
+		return nil, fmt.Errorf("relay identity key: %w", err)
+	}
+
+	if v, _ := repo.GetMeta(ctx, "port_start"); v == "" {
+		_ = repo.SetMeta(ctx, "port_start", strconv.Itoa(cfg.PortStart))
+		_ = repo.SetMeta(ctx, "max_proxies", strconv.Itoa(cfg.MaxProxies))
+	}
+	if cfg.HubURL != "" {
+		_ = repo.SetMeta(ctx, "hub_url", strings.TrimRight(cfg.HubURL, "/"))
+	}
+	nodeID, _ := repo.GetMeta(ctx, "node_id")
+
+	ssrf := proxyengine.NewSSRFGuard(cfg.BlockPort25)
+	if os.Getenv("V6NODE_ALLOW_LOOPBACK_TEST") == "1" {
+		ssrf.SetAllowLoopbackForTests(true)
+	}
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+
+	s := &RelayService{
+		cfg:       cfg,
+		logger:    cfg.Logger,
+		repo:      repo,
+		ssrf:      ssrf,
+		pubKey:    pub,
+		privKey:   priv,
+		machineID: tunnel.ReadMachineID(cfg.DataDir),
+		bootID:    tunnel.ReadBootID(),
+		startedAt: time.Now(),
+		ipv4LAN:   detectLocalIPv4(),
+		ctx:       runCtx,
+		cancel:    runCancel,
+	}
+
+	relaySrv, err := relaytunnel.NewServer(relaytunnel.ServerConfig{
+		ListenAddr:  cfg.RelayListenAddr,
+		RelayNodeID: nodeID,
+		PrivKey:     priv,
+		EnableQUIC:  cfg.EnableQUIC,
+		EnableTCP:   cfg.EnableTCP,
+		Logger:      cfg.Logger,
+		OnChange: func(exitNodeID string, connected bool) {
+			go s.pushStatsOnce(s.ctx)
+		},
+	})
+	if err != nil {
+		runCancel()
+		_ = repo.Close()
+		return nil, fmt.Errorf("init relay tunnel server: %w", err)
+	}
+	s.relaySrv = relaySrv
+
+	eng := proxyengine.NewEngine(nil, proxyengine.EngineConfig{
+		ListenHost:       cfg.ListenHost,
+		HandshakeTimeout: 10 * time.Second,
+		IdleTimeout:      time.Duration(cfg.IdleTimeoutSec) * time.Second,
+		GraceDrain:       time.Duration(cfg.GraceDrainSec) * time.Second,
+		MaxConnsGlobal:   cfg.MaxConnsGlobal,
+		MaxConnsPerPort:  cfg.MaxConnsPerPort,
+		ZeroCopy:         cfg.ZeroCopy,
+		ClientAllowlist:  cfg.ClientAllowlist,
+		SSRF:             ssrf,
+		RelayDialer:      &relayDialerAdapter{srv: relaySrv},
+	})
+	s.engine = eng
+
+	pubV4 := cfg.IPv4Public
+	if pubV4 == "" {
+		pubV4, _ = repo.GetMeta(ctx, "ipv4_public")
+	}
+	if pubV4 == "" {
+		pubV4 = s.ipv4LAN
+	}
+	s.ipv4Public = pubV4
+
+	return s, nil
+}
+
+// RelayServer returns the underlying Dual-Stack QUIC/TCP relay server (useful for diagnostics & tests).
+func (s *RelayService) RelayServer() *relaytunnel.Server { return s.relaySrv }
+
+// Start boots the Dual-Stack QUIC/TCP tunnel listener, restores persisted authorized exits & proxy ports,
+// and connects outbound to the Central Hub if enrolled.
+func (s *RelayService) Start(ctx context.Context) error {
+	// Load persisted Exit allowlist BEFORE opening the listener so Exit Nodes reconnect even if Hub is offline!
+	peers, err := s.repo.ListAuthorizedExits(ctx)
+	if err != nil {
+		return fmt.Errorf("load authorized exits: %w", err)
+	}
+	s.applyAuthorizedExits(peers)
+
+	if err := s.relaySrv.Start(s.ctx); err != nil {
+		return err
+	}
+
+	proxies, err := s.repo.ListProxies(ctx)
+	if err != nil {
+		return fmt.Errorf("load relay proxies: %w", err)
+	}
+	for _, p := range proxies {
+		if !p.Enabled {
+			continue
+		}
+		if err := s.engine.UpsertProxy(p); err != nil {
+			s.logger.Error("failed to bind relay proxy on boot", "port", p.Port, "err", err)
+		}
+	}
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.statsLoop(s.ctx)
+	}()
+
+	if err := s.StartTunnelIfEnrolled(ctx); err != nil {
+		s.logger.Warn("relay hub tunnel start skipped", "err", err)
+	}
+	return nil
+}
+
+// Close shuts down the Relay tunnel server, ProxyEngine, Hub tunnel, and SQLite DB cleanly.
+func (s *RelayService) Close() error {
+	s.cancel()
+	s.tunnelMu.Lock()
+	if s.tunnelCancel != nil {
+		s.tunnelCancel()
+	}
+	s.tunnelMu.Unlock()
+	if s.relaySrv != nil {
+		_ = s.relaySrv.Close()
+	}
+	if s.engine != nil {
+		s.engine.Close()
+	}
+	s.wg.Wait()
+	if s.repo != nil {
+		return s.repo.Close()
+	}
+	return nil
+}
+
+func (s *RelayService) applyAuthorizedExits(peers []model.RelayPeerSyncItem) {
+	list := make([]relaytunnel.AuthorizedExit, 0, len(peers))
+	for _, p := range peers {
+		pk, err := base64.StdEncoding.DecodeString(p.PublicKeyB64)
+		if err != nil || len(pk) != ed25519.PublicKeySize {
+			continue
+		}
+		list = append(list, relaytunnel.AuthorizedExit{
+			ExitNodeID: p.ExitNodeID,
+			PubKey:     ed25519.PublicKey(pk),
+			Name:       p.Name,
+		})
+	}
+	s.relaySrv.SetAuthorizedExits(list)
+}
+
+func (s *RelayService) effectiveRelayPublicAddr() string {
+	if strings.TrimSpace(s.cfg.RelayPublicAddr) != "" {
+		return strings.TrimSpace(s.cfg.RelayPublicAddr)
+	}
+	bound := s.relaySrv.Addr()
+	if bound == "" {
+		bound = s.cfg.RelayListenAddr
+	}
+	_, port, err := net.SplitHostPort(bound)
+	if err != nil || port == "" {
+		port = "8443"
+	}
+	s.ipv4Mu.RLock()
+	ip := s.ipv4Public
+	s.ipv4Mu.RUnlock()
+	if ip == "" || ip == "0.0.0.0" {
+		return bound
+	}
+	return net.JoinHostPort(ip, port)
+}
+
+func (s *RelayService) getQuota(ctx context.Context) model.QuotaConfig {
+	psStr, _ := s.repo.GetMeta(ctx, "port_start")
+	mpStr, _ := s.repo.GetMeta(ctx, "max_proxies")
+	ps, _ := strconv.Atoi(psStr)
+	mp, _ := strconv.Atoi(mpStr)
+	if ps < 1024 {
+		ps = s.cfg.PortStart
+	}
+	if mp <= 0 {
+		mp = s.cfg.MaxProxies
+	}
+	return model.QuotaConfig{PortStart: ps, MaxProxies: mp}
+}
+
+func (s *RelayService) getDefaults(ctx context.Context) model.NodeDefaults {
+	rotStr, _ := s.repo.GetMeta(ctx, "default_auto_rotate_min")
+	rot, _ := strconv.Atoi(rotStr)
+	return model.NodeDefaults{DefaultAutoRotateMin: rot}
+}
+
+// Status returns live Relay Node metadata for Hub and CLI.
+func (s *RelayService) Status(ctx context.Context) model.NodeStatus {
+	nodeID, _ := s.repo.GetMeta(ctx, "node_id")
+	name, _ := s.repo.GetMeta(ctx, "node_name")
+	rev, _ := s.repo.CurrentRev(ctx)
+	quota := s.getQuota(ctx)
+	proxies, _ := s.repo.ListProxies(ctx)
+	active := 0
+	for _, p := range proxies {
+		if p.Enabled {
+			active++
+		}
+	}
+	s.ipv4Mu.RLock()
+	ipv4Pub := s.ipv4Public
+	s.ipv4Mu.RUnlock()
+	s.tunnelMu.RLock()
+	hubConn := s.tunnelCli != nil && s.tunnelCli.IsConnected()
+	s.tunnelMu.RUnlock()
+	return model.NodeStatus{
+		NodeID:             nodeID,
+		NodeKind:           model.NodeKindRelay,
+		HostID:             s.machineID,
+		Name:               name,
+		Driver:             "relay-dualstack",
+		IPv4LAN:            s.ipv4LAN,
+		IPv4Public:         ipv4Pub,
+		PortStart:          quota.PortStart,
+		MaxProxies:         quota.MaxProxies,
+		ActiveProxies:      active,
+		TotalProxies:       len(proxies),
+		DBEpoch:            s.repo.DBEpoch(),
+		Rev:                rev,
+		MachineID:          s.machineID,
+		BootID:             s.bootID,
+		Version:            Version,
+		UptimeSec:          int64(time.Since(s.startedAt).Seconds()),
+		HubConnected:       hubConn,
+		Enrolled:           nodeID != "",
+		BlockPort25:        s.cfg.BlockPort25,
+		ClientAllowlist:    s.cfg.ClientAllowlist,
+		IdleTimeoutSec:     s.cfg.IdleTimeoutSec,
+		MaxConnsGlobal:     s.cfg.MaxConnsGlobal,
+		MaxConnsPerPort:    s.cfg.MaxConnsPerPort,
+		ZeroCopy:           s.cfg.ZeroCopy,
+		ActiveConns:        s.engine.GlobalActiveConns(),
+		RelayListenAddr:    s.relaySrv.Addr(),
+		RelayPublicAddr:    s.effectiveRelayPublicAddr(),
+		ConnectedExitCount: s.relaySrv.ConnectedExitCount(),
+	}
+}
+
+// Enroll exchanges a one-time Relay enroll token with the Central Hub and starts the Hub WSS tunnel.
+func (s *RelayService) Enroll(ctx context.Context, hubURL, token string) (*model.EnrollResponse, error) {
+	hubURL = strings.TrimRight(strings.TrimSpace(hubURL), "/")
+	if hubURL == "" || token == "" {
+		return nil, errors.New("hub_url và token là bắt buộc")
+	}
+	st := s.Status(ctx)
+	reqBody := model.EnrollRequest{
+		Token:           token,
+		NodeKind:        model.NodeKindRelay,
+		PublicKeyB64:    base64.StdEncoding.EncodeToString(s.pubKey),
+		MachineID:       s.machineID,
+		BootID:          s.bootID,
+		IPv4Public:      st.IPv4Public,
+		IPv4LAN:         st.IPv4LAN,
+		Driver:          "relay-dualstack",
+		PortStart:       st.PortStart,
+		MaxProxies:      st.MaxProxies,
+		Version:         Version,
+		RelayPublicAddr: s.effectiveRelayPublicAddr(),
+	}
+	b, _ := json.Marshal(reqBody)
+	httpCli := tunnel.NewTCP4HTTPClient(15*time.Second, s.cfg.InsecureSkipVerify)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, hubURL+"/api/v1/agent/enroll", bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := httpCli.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("enroll request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("enroll rejected (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var enr model.EnrollResponse
+	if err := json.Unmarshal(raw, &enr); err != nil {
+		return nil, fmt.Errorf("decode enroll response: %w", err)
+	}
+	if enr.PortStart >= 1024 {
+		_ = s.repo.SetMeta(ctx, "port_start", strconv.Itoa(enr.PortStart))
+	}
+	if enr.MaxProxies > 0 {
+		_ = s.repo.SetMeta(ctx, "max_proxies", strconv.Itoa(enr.MaxProxies))
+	}
+	_ = s.repo.SetMeta(ctx, "node_id", enr.NodeID)
+	_ = s.repo.SetMeta(ctx, "node_name", enr.Name)
+	_ = s.repo.SetMeta(ctx, "hub_url", hubURL)
+	s.relaySrv.SetRelayNodeID(enr.NodeID)
+
+	if err := s.StartTunnelIfEnrolled(context.Background()); err != nil {
+		return nil, err
+	}
+	return &enr, nil
+}
+
+// StartTunnelIfEnrolled connects outbound to the Central Hub WSS if enrolled.
+func (s *RelayService) StartTunnelIfEnrolled(ctx context.Context) error {
+	nodeID, _ := s.repo.GetMeta(ctx, "node_id")
+	hubURL, _ := s.repo.GetMeta(ctx, "hub_url")
+	if nodeID == "" || hubURL == "" {
+		return nil
+	}
+	s.relaySrv.SetRelayNodeID(nodeID)
+
+	s.tunnelMu.Lock()
+	if s.tunnelCancel != nil {
+		s.tunnelCancel()
+	}
+	tCtx, tCancel := context.WithCancel(s.ctx)
+	cli := tunnel.NewAgentClient(tunnel.AgentClientConfig{
+		HubURL:             hubURL,
+		NodeID:             nodeID,
+		PubKey:             s.pubKey,
+		PrivKey:            s.privKey,
+		MachineID:          s.machineID,
+		BootID:             s.bootID,
+		InsecureSkipVerify: s.cfg.InsecureSkipVerify,
+		AllowInsecureHub:   s.cfg.AllowInsecureHub,
+		StatusProvider:     s.Status,
+		RPCHandler:         s.HubRPCHandler(),
+		OnConnected: func(cctx context.Context) {
+			if obs := s.tunnelObservedIP(); obs != "" && s.cfg.IPv4Public == "" {
+				s.ipv4Mu.Lock()
+				s.ipv4Public = obs
+				s.ipv4Mu.Unlock()
+				_ = s.repo.SetMeta(cctx, "ipv4_public", obs)
+			}
+			s.pushStatsOnce(cctx)
+		},
+		Logger: s.logger,
+	})
+	s.tunnelCli = cli
+	s.tunnelCancel = tCancel
+	s.tunnelMu.Unlock()
+
+	go cli.Run(tCtx)
+	return nil
+}
+
+func (s *RelayService) tunnelObservedIP() string {
+	s.tunnelMu.RLock()
+	cli := s.tunnelCli
+	s.tunnelMu.RUnlock()
+	if cli == nil {
+		return ""
+	}
+	return cli.ObservedIP()
+}
+
+func (s *RelayService) notifyHubOutbox() {
+	s.tunnelMu.RLock()
+	cli := s.tunnelCli
+	s.tunnelMu.RUnlock()
+	if cli != nil {
+		cli.NotifyOutboxReady()
+	}
+}
+
+func (s *RelayService) statsLoop(ctx context.Context) {
+	t := time.NewTicker(5 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s.pushStatsOnce(ctx)
+		}
+	}
+}
+
+func (s *RelayService) pushStatsOnce(ctx context.Context) {
+	s.tunnelMu.RLock()
+	cli := s.tunnelCli
+	s.tunnelMu.RUnlock()
+	if cli == nil || !cli.IsConnected() {
+		return
+	}
+	nodeID, _ := s.repo.GetMeta(ctx, "node_id")
+	proxies, _ := s.repo.ListProxies(ctx)
+	engineStats := s.engine.CollectStats(true)
+	statByPort := make(map[int]model.ProxyStats, len(engineStats))
+	for _, st := range engineStats {
+		statByPort[st.Port] = st
+	}
+
+	out := make([]model.ProxyStats, 0, len(proxies))
+	now := time.Now().UTC()
+	for _, p := range proxies {
+		ps := statByPort[p.Port]
+		ps.Port = p.Port
+		ps.UpdatedAt = now
+		if p.RelayExitNodeID != "" {
+			es := s.relaySrv.ExitStatus(p.RelayExitNodeID)
+			if es.Connected {
+				ps.RelayState = model.RelayStateOnline
+				ps.RelayTransport = es.Transport
+				ps.LatencyMs = es.LatencyMs
+			} else {
+				ps.RelayState = model.RelayStateExitOffline
+			}
+		}
+		out = append(out, ps)
+	}
+	s.ipv4Mu.RLock()
+	v4 := s.ipv4Public
+	s.ipv4Mu.RUnlock()
+	_ = cli.PushToHub(ctx, "/_tunnel/stats", model.StatsPushMessage{
+		NodeID:      nodeID,
+		ActiveConns: s.engine.GlobalActiveConns(),
+		IPv4Public:  v4,
+		Stats:       out,
+	})
+}
+
+// BindRelayProxiesBulk allocates ports (>= 1024) on this Relay Node and binds each to an Exit Node slot.
+func (s *RelayService) BindRelayProxiesBulk(ctx context.Context, specs []model.RelayProxyBindSpec) (*model.MutationResponse, error) {
+	if len(specs) == 0 {
+		return nil, errors.New("danh sách relay proxy trống")
+	}
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	quota := s.getQuota(ctx)
+	existing, err := s.repo.ListProxies(ctx)
+	if err != nil {
+		return nil, err
+	}
+	usedPorts := make(map[int]bool, len(existing))
+	for _, p := range existing {
+		usedPorts[p.Port] = true
+	}
+	if len(existing)+len(specs) > quota.MaxProxies {
+		return nil, fmt.Errorf("vượt quá hạn mức port của Relay Node (%d + %d > %d)", len(existing), len(specs), quota.MaxProxies)
+	}
+
+	minPort := quota.PortStart
+	if minPort < 1024 {
+		minPort = 1024
+	}
+	maxPort := quota.PortStart + quota.MaxProxies - 1
+	if maxPort > 65535 {
+		maxPort = 65535
+	}
+
+	nextFree := minPort
+	allocPort := func(want int) (int, error) {
+		if want > 0 {
+			if want < 1024 || want < minPort || want > maxPort {
+				return 0, fmt.Errorf("port %d nằm ngoài dải cho phép [%d..%d] (phải >= 1024)", want, minPort, maxPort)
+			}
+			if usedPorts[want] {
+				return 0, fmt.Errorf("port %d đã được sử dụng trên Relay Node", want)
+			}
+			usedPorts[want] = true
+			return want, nil
+		}
+		for nextFree <= maxPort {
+			p := nextFree
+			nextFree++
+			if !usedPorts[p] {
+				usedPorts[p] = true
+				return p, nil
+			}
+		}
+		return 0, errors.New("hết port trống trong quota của Relay Node")
+	}
+
+	toCreate := make([]model.Proxy, 0, len(specs))
+	for _, sp := range specs {
+		if sp.RelayExitNodeID == "" || sp.RelayExitSlotID == "" {
+			return nil, errors.New("relay_exit_node_id và relay_exit_slot_id là bắt buộc")
+		}
+		port, err := allocPort(sp.Port)
+		if err != nil {
+			return nil, err
+		}
+		proto := sp.Protocol
+		if proto == "" {
+			proto = model.ProtoMixed
+		}
+		if proto != model.ProtoMixed && proto != model.ProtoSOCKS5 && proto != model.ProtoHTTP {
+			return nil, fmt.Errorf("giao thức không hợp lệ %q", proto)
+		}
+		user := strings.TrimSpace(sp.Username)
+		pass := sp.Password
+		if user == "" {
+			user = fmt.Sprintf("r%d", port)
+		}
+		if pass == "" {
+			pass, _ = auth.RandomAlnum(14)
+		}
+		fam := sp.EgressFamily
+		if fam == "" {
+			fam = model.FamilyIPv4
+		}
+		gen := sp.Generation
+		if gen <= 0 {
+			gen = 1
+		}
+		toCreate = append(toCreate, model.Proxy{
+			Port:            port,
+			Backend:         model.BackendRelay,
+			Protocol:        proto,
+			Username:        user,
+			Password:        pass,
+			EgressIP:        sp.EgressIP,
+			EgressFamily:    fam,
+			IPv4Fallback:    sp.IPv4Fallback,
+			SharedBase:      sp.SharedBase,
+			Enabled:         true,
+			AutoRotateMin:   sp.AutoRotateMin,
+			Generation:      gen,
+			Note:            sp.Note,
+			RelayExitNodeID: sp.RelayExitNodeID,
+			RelayExitSlotID: sp.RelayExitSlotID,
+		})
+	}
+
+	// Start listeners first; rollback on any bind error
+	var started []int
+	for _, p := range toCreate {
+		if err := s.engine.UpsertProxy(p); err != nil {
+			for _, sp := range started {
+				s.engine.RemoveProxy(sp, true)
+			}
+			return nil, fmt.Errorf("không mở được port %d trên Relay Node: %w", p.Port, err)
+		}
+		started = append(started, p.Port)
+	}
+
+	rev, err := s.repo.UpsertProxiesBatch(ctx, toCreate)
+	if err != nil {
+		for _, sp := range started {
+			s.engine.RemoveProxy(sp, true)
+		}
+		return nil, err
+	}
+	s.notifyHubOutbox()
+	go s.pushStatsOnce(s.ctx)
+
+	ptrs := make([]*model.Proxy, len(toCreate))
+	for i := range toCreate {
+		p := toCreate[i]
+		ptrs[i] = &p
+	}
+	return &model.MutationResponse{
+		Rev:     rev,
+		DBEpoch: s.repo.DBEpoch(),
+		Proxies: ptrs,
+	}, nil
+}
+
+// SyncSlotUpdates updates mirrored egress_ip / generation metadata on Relay ports after Exit rotates or rebinds prefix.
+func (s *RelayService) SyncSlotUpdates(ctx context.Context, updates []model.RelayExitSlotSync) (int64, error) {
+	if len(updates) == 0 {
+		return s.repo.CurrentRev(ctx)
+	}
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	bySlot := make(map[string]model.RelayExitSlotSync, len(updates))
+	for _, u := range updates {
+		bySlot[u.SlotID] = u
+	}
+	proxies, err := s.repo.ListProxies(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var changed []model.Proxy
+	now := time.Now().UTC()
+	for _, p := range proxies {
+		u, ok := bySlot[p.RelayExitSlotID]
+		if !ok {
+			continue
+		}
+		p.EgressIP = u.EgressIP
+		if u.EgressFamily != "" {
+			p.EgressFamily = u.EgressFamily
+		}
+		p.IPv4Fallback = u.IPv4Fallback
+		if u.Generation > p.Generation {
+			p.Generation = u.Generation
+		}
+		p.LastRotatedAt = &now
+		changed = append(changed, p)
+		_ = s.engine.UpsertProxy(p)
+	}
+	if len(changed) == 0 {
+		return s.repo.CurrentRev(ctx)
+	}
+	rev, err := s.repo.UpsertProxiesBatch(ctx, changed)
+	if err != nil {
+		return 0, err
+	}
+	s.notifyHubOutbox()
+	return rev, nil
+}
+
+// EditProxy updates mutable listener fields (protocol, credentials, enabled, note, auto_rotate_min) on a Relay port.
+func (s *RelayService) EditProxy(ctx context.Context, port int, req model.EditProxyRequest) (*model.MutationResponse, error) {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	p, err := s.repo.GetProxy(ctx, port)
+	if err != nil || p == nil {
+		return nil, fmt.Errorf("không tìm thấy port %d trên Relay Node", port)
+	}
+	if req.Protocol != nil && *req.Protocol != "" {
+		if *req.Protocol != model.ProtoMixed && *req.Protocol != model.ProtoSOCKS5 && *req.Protocol != model.ProtoHTTP {
+			return nil, fmt.Errorf("giao thức không hợp lệ %q", *req.Protocol)
+		}
+		p.Protocol = *req.Protocol
+	}
+	if req.Username != nil {
+		p.Username = *req.Username
+	}
+	if req.Password != nil {
+		p.Password = *req.Password
+	}
+	if req.Enabled != nil {
+		p.Enabled = *req.Enabled
+	}
+	if req.AutoRotateMin != nil {
+		p.AutoRotateMin = *req.AutoRotateMin
+	}
+	if req.Note != nil {
+		p.Note = *req.Note
+	}
+	if p.Enabled {
+		if err := s.engine.UpsertProxy(*p); err != nil {
+			return nil, err
+		}
+	} else {
+		s.engine.RemoveProxy(p.Port, true)
+	}
+	rev, err := s.repo.UpsertProxy(ctx, *p)
+	if err != nil {
+		return nil, err
+	}
+	s.notifyHubOutbox()
+	return &model.MutationResponse{Rev: rev, DBEpoch: s.repo.DBEpoch(), Proxy: p}, nil
+}
+
+// DeleteProxies closes listeners and removes ports from the Relay Node DB.
+func (s *RelayService) DeleteProxies(ctx context.Context, ports []int) (*model.MutationResponse, error) {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	var deleted []int
+	var lastRev int64
+	for _, port := range ports {
+		s.engine.RemoveProxy(port, true)
+		rev, err := s.repo.DeleteProxy(ctx, port)
+		if err != nil {
+			return nil, err
+		}
+		lastRev = rev
+		deleted = append(deleted, port)
+	}
+	if lastRev == 0 {
+		lastRev, _ = s.repo.CurrentRev(ctx)
+	}
+	s.notifyHubOutbox()
+	return &model.MutationResponse{Rev: lastRev, DBEpoch: s.repo.DBEpoch(), Deleted: deleted}, nil
+}
+
+// HubRPCHandler builds the HTTP handler exposed over the Hub <-> Relay yamux tunnel.
+func (s *RelayService) HubRPCHandler() http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /agent/v1/status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.Status(r.Context()))
+	})
+	mux.HandleFunc("GET /agent/v1/proxies", func(w http.ResponseWriter, r *http.Request) {
+		list, err := s.repo.ListProxies(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if list == nil {
+			list = []model.Proxy{}
+		}
+		writeJSON(w, http.StatusOK, list)
+	})
+	mux.HandleFunc("GET /agent/v1/relay/peers", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.relaySrv.AllExitStatuses())
+	})
+	mux.HandleFunc("POST /agent/v1/relay/peers", func(w http.ResponseWriter, r *http.Request) {
+		var peers []model.RelayPeerSyncItem
+		if err := json.NewDecoder(r.Body).Decode(&peers); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := s.repo.ReplaceAuthorizedExits(r.Context(), peers); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.applyAuthorizedExits(peers)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(peers)})
+	})
+	mux.HandleFunc("POST /agent/v1/relay/proxies/bulk", func(w http.ResponseWriter, r *http.Request) {
+		var specs []model.RelayProxyBindSpec
+		if err := json.NewDecoder(r.Body).Decode(&specs); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		res, err := s.BindRelayProxiesBulk(r.Context(), specs)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, res)
+	})
+	mux.HandleFunc("POST /agent/v1/relay/slots/sync", func(w http.ResponseWriter, r *http.Request) {
+		var updates []model.RelayExitSlotSync
+		if err := json.NewDecoder(r.Body).Decode(&updates); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		rev, err := s.SyncSlotUpdates(r.Context(), updates)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rev": rev})
+	})
+	mux.HandleFunc("PATCH /agent/v1/proxies/{port}", func(w http.ResponseWriter, r *http.Request) {
+		port, err := strconv.Atoi(r.PathValue("port"))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid port")
+			return
+		}
+		var req model.EditProxyRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		res, err := s.EditProxy(r.Context(), port, req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+	mux.HandleFunc("DELETE /agent/v1/proxies/{port}", func(w http.ResponseWriter, r *http.Request) {
+		port, err := strconv.Atoi(r.PathValue("port"))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid port")
+			return
+		}
+		res, err := s.DeleteProxies(r.Context(), []int{port})
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+	mux.HandleFunc("POST /agent/v1/proxies/delete-batch", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Ports []int `json:"ports"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		res, err := s.DeleteProxies(r.Context(), body.Ports)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+	mux.HandleFunc("PUT /agent/v1/quota", func(w http.ResponseWriter, r *http.Request) {
+		var req model.QuotaConfig
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		cur := s.getQuota(r.Context())
+		if req.MaxProxies <= 0 {
+			writeErr(w, http.StatusBadRequest, "max_proxies phải > 0")
+			return
+		}
+		if err := netmgr.ValidatePortRange(cur.PortStart, req.MaxProxies); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		_ = s.repo.SetMeta(r.Context(), "max_proxies", strconv.Itoa(req.MaxProxies))
+		writeJSON(w, http.StatusOK, s.getQuota(r.Context()))
+	})
+	mux.HandleFunc("GET /agent/v1/defaults", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.getDefaults(r.Context()))
+	})
+	mux.HandleFunc("PUT /agent/v1/defaults", func(w http.ResponseWriter, r *http.Request) {
+		var req model.NodeDefaults
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if req.DefaultAutoRotateMin < 0 {
+			req.DefaultAutoRotateMin = 0
+		}
+		_ = s.repo.SetMeta(r.Context(), "default_auto_rotate_min", strconv.Itoa(req.DefaultAutoRotateMin))
+		writeJSON(w, http.StatusOK, s.getDefaults(r.Context()))
+	})
+	mux.HandleFunc("GET /agent/v1/sync/outbox", func(w http.ResponseWriter, r *http.Request) {
+		sinceRev, _ := strconv.ParseInt(r.URL.Query().Get("since_rev"), 10, 64)
+		clientEpoch := r.URL.Query().Get("db_epoch")
+		curRev, _ := s.repo.CurrentRev(r.Context())
+		needSnap := clientEpoch != "" && clientEpoch != s.repo.DBEpoch()
+		var events []model.OutboxEvent
+		if !needSnap {
+			var err error
+			events, needSnap, err = s.repo.FetchOutboxSince(r.Context(), sinceRev, 500)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+		st := s.Status(r.Context())
+		writeJSON(w, http.StatusOK, model.SyncOutboxResponse{
+			DBEpoch:      s.repo.DBEpoch(),
+			CurrentRev:   curRev,
+			NeedSnapshot: needSnap,
+			Events:       events,
+			Node:         &st,
+		})
+	})
+	mux.HandleFunc("POST /agent/v1/sync/ack", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			DBEpoch string `json:"db_epoch"`
+			Rev     int64  `json:"rev"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if body.DBEpoch == s.repo.DBEpoch() && body.Rev > 0 {
+			_ = s.repo.PruneOutbox(r.Context(), body.Rev)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("GET /agent/v1/sync/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		epoch, rev, proxies, err := s.repo.SnapshotAllProxies(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if proxies == nil {
+			proxies = []model.Proxy{}
+		}
+		writeJSON(w, http.StatusOK, model.SnapshotPage{
+			DBEpoch:    epoch,
+			Rev:        rev,
+			Page:       1,
+			TotalPages: 1,
+			Node:       s.Status(r.Context()),
+			Proxies:    proxies,
+		})
+	})
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Set("X-V6Node-Source", "hub")
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+// ServeLocalSocket starts a local loopback/unix control socket for CLI status/commands on the Relay VPS.
+func (s *RelayService) ServeLocalSocket(ctx context.Context, socketPath string) (net.Listener, error) {
+	if socketPath == "" {
+		socketPath = DefaultSocketPath(s.cfg.DataDir)
+	}
+	var (
+		ln  net.Listener
+		err error
+	)
+	if strings.HasPrefix(socketPath, "tcp://") {
+		addr := strings.TrimPrefix(socketPath, "tcp://")
+		if err := validateLoopbackTCPControlAddr(addr); err != nil {
+			return nil, err
+		}
+		ln, err = net.Listen("tcp4", addr)
+	} else {
+		if err := os.MkdirAll(filepath.Dir(socketPath), 0o750); err != nil {
+			return nil, err
+		}
+		_ = os.Remove(socketPath)
+		ln, err = net.Listen("unix", socketPath)
+		if err == nil {
+			_ = os.Chmod(socketPath, 0o600)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	localBase := s.HubRPCHandler()
+	localMux := http.NewServeMux()
+	localMux.HandleFunc("POST /agent/v1/enroll", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			HubURL string `json:"hub_url"`
+			Token  string `json:"token"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.HubURL) == "" || strings.TrimSpace(body.Token) == "" {
+			writeErr(w, http.StatusBadRequest, "hub_url và token là bắt buộc")
+			return
+		}
+		res, err := s.Enroll(r.Context(), strings.TrimSpace(body.HubURL), strings.TrimSpace(body.Token))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+	localMux.Handle("/", localBase)
+	wrapped := &peerCredListener{Listener: ln}
+	srv := &http.Server{Handler: localMux, ReadHeaderTimeout: 15 * time.Second}
+	go func() {
+		<-ctx.Done()
+		c, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(c)
+		if !strings.HasPrefix(socketPath, "tcp://") {
+			_ = os.Remove(socketPath)
+		}
+	}()
+	go func() { _ = srv.Serve(wrapped) }()
+	return wrapped, nil
+}

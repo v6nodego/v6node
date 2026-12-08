@@ -13,6 +13,12 @@ import (
 	"v6node/internal/model"
 )
 
+// RelayDialer opens a proxied TCP stream through a Relay Node's QUIC/TCP tunnel to a NAT Exit Node.
+// Implementations MUST NOT resolve hostnames on the Relay Node (pass host verbatim to Exit Node).
+type RelayDialer interface {
+	DialRelay(ctx context.Context, exitNodeID, slotID, host string, port int) (net.Conn, error)
+}
+
 // EngineConfig configures the Native Go TCP Proxy Engine.
 type EngineConfig struct {
 	ListenHost       string        // Default "0.0.0.0" (survives LAN IPv4 change)
@@ -23,21 +29,24 @@ type EngineConfig struct {
 	MaxConnsPerPort  int           // Default 1000
 	ZeroCopy         bool          // Use Linux splice(2) via TCPConn.ReadFrom
 	ClientAllowlist  []string      // Optional CIDR/IP allowlist
-	SSRF             *SSRFGuard    // Optional explicit SSRF guard when dialer is nil (VPN-only mode)
+	SSRF             *SSRFGuard    // Optional explicit SSRF guard when dialer is nil (VPN/Relay mode)
+	RelayDialer      RelayDialer   // Optional Relay tunnel dialer for BackendRelay ports
 }
 
 type portConfig struct {
-	Port         int
-	Backend      string
-	Protocol     string
-	Username     string
-	Password     string
-	EgressIP     string
-	EgressFamily string
-	IPv4Fallback bool
-	Enabled      bool
-	Generation   int64
-	Upstream     *UpstreamTarget // non-nil for VPN-backed ports chaining to local sing-box (C1)
+	Port            int
+	Backend         string
+	Protocol        string
+	Username        string
+	Password        string
+	EgressIP        string
+	EgressFamily    string
+	IPv4Fallback    bool
+	Enabled         bool
+	Generation      int64
+	Upstream        *UpstreamTarget // non-nil for VPN-backed ports chaining to local sing-box (C1)
+	RelayExitNodeID string          // non-empty for Relay-backed ports routing to a NAT Exit Node
+	RelayExitSlotID string
 }
 
 type trackedPair struct {
@@ -176,6 +185,7 @@ func (s *portSlot) forceCloseAll() {
 type Engine struct {
 	dialer           *EgressDialer
 	chainDialer      *ChainDialer
+	relayDialer      RelayDialer
 	listenHost       string
 	handshakeTimeout time.Duration
 	idleTimeout      time.Duration
@@ -229,6 +239,7 @@ func NewEngine(dialer *EgressDialer, cfg EngineConfig) *Engine {
 	e := &Engine{
 		dialer:           dialer,
 		chainDialer:      NewChainDialer(ssrfGuard),
+		relayDialer:      cfg.RelayDialer,
 		listenHost:       cfg.ListenHost,
 		handshakeTimeout: cfg.HandshakeTimeout,
 		idleTimeout:      cfg.IdleTimeout,
@@ -290,6 +301,13 @@ func (e *Engine) isClientAllowed(ipStr string) bool {
 	return false
 }
 
+// SetRelayDialer attaches or updates the RelayDialer used by BackendRelay ports.
+func (e *Engine) SetRelayDialer(rd RelayDialer) {
+	e.wakerMu.Lock()
+	e.relayDialer = rd
+	e.wakerMu.Unlock()
+}
+
 // SetUpstreamWaker registers an optional Wake-on-Demand hook invoked when a client connects
 // to a sleeping VPN port whose upstream is nil.
 func (e *Engine) SetUpstreamWaker(fn func(ctx context.Context, port int) (*UpstreamTarget, error)) {
@@ -334,8 +352,32 @@ func (e *Engine) releaseConnSlot(slot *portSlot) {
 }
 
 func (e *Engine) dialForPort(ctx context.Context, cfg *portConfig, host string, port int) (net.Conn, error) {
+	if cfg.Backend == model.BackendRelay {
+		e.wakerMu.RLock()
+		rd := e.relayDialer
+		e.wakerMu.RUnlock()
+		if rd == nil || cfg.RelayExitNodeID == "" {
+			return nil, fmt.Errorf("relay tunnel on port %d is not configured", cfg.Port)
+		}
+		// Pre-check port 25 and literal IP SSRF on the Relay before opening a stream to the home/office Exit Node
+		if e.chainDialer != nil && e.chainDialer.SSRF != nil {
+			e.chainDialer.SSRF.mu.RLock()
+			block25 := e.chainDialer.SSRF.blockPort25
+			e.chainDialer.SSRF.mu.RUnlock()
+			if block25 && port == 25 {
+				return nil, ErrPort25Blocked
+			}
+			if ip, err := netip.ParseAddr(host); err == nil {
+				if err := e.chainDialer.SSRF.CheckAddr(ip, port); err != nil {
+					return nil, err
+				}
+			}
+		}
+		return rd.DialRelay(ctx, cfg.RelayExitNodeID, cfg.RelayExitSlotID, host, port)
+	}
+
 	up := cfg.Upstream
-	if up == nil && (cfg.Backend == model.BackendVPN || e.dialer == nil) {
+	if up == nil && cfg.Backend == model.BackendVPN {
 		e.wakerMu.RLock()
 		waker := e.upstreamWaker
 		e.wakerMu.RUnlock()
@@ -362,17 +404,19 @@ func toPortConfig(p model.Proxy, upstream *UpstreamTarget) *portConfig {
 		gen = 1
 	}
 	return &portConfig{
-		Port:         p.Port,
-		Backend:      p.Backend,
-		Protocol:     p.Protocol,
-		Username:     p.Username,
-		Password:     p.Password,
-		EgressIP:     p.EgressIP,
-		EgressFamily: p.EgressFamily,
-		IPv4Fallback: p.IPv4Fallback,
-		Enabled:      p.Enabled,
-		Generation:   gen,
-		Upstream:     upstream,
+		Port:            p.Port,
+		Backend:         p.Backend,
+		Protocol:        p.Protocol,
+		Username:        p.Username,
+		Password:        p.Password,
+		EgressIP:        p.EgressIP,
+		EgressFamily:    p.EgressFamily,
+		IPv4Fallback:    p.IPv4Fallback,
+		Enabled:         p.Enabled,
+		Generation:      gen,
+		Upstream:        upstream,
+		RelayExitNodeID: p.RelayExitNodeID,
+		RelayExitSlotID: p.RelayExitSlotID,
 	}
 }
 

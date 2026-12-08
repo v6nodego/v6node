@@ -207,6 +207,23 @@ CREATE TABLE IF NOT EXISTS alerts (
 	message TEXT NOT NULL,
 	created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS relay_attachments (
+	id TEXT PRIMARY KEY,
+	relay_node_id TEXT NOT NULL,
+	exit_node_id TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	UNIQUE(relay_node_id, exit_node_id)
+);
+CREATE INDEX IF NOT EXISTS idx_relay_att_relay ON relay_attachments(relay_node_id);
+CREATE INDEX IF NOT EXISTS idx_relay_att_exit ON relay_attachments(exit_node_id);
+
+CREATE TABLE IF NOT EXISTS exit_pending_cleanups (
+	exit_node_id TEXT NOT NULL,
+	slot_id TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	PRIMARY KEY (exit_node_id, slot_id)
+);
 `
 
 // HubRepo persists Central Hub state with AES-256-GCM encryption for proxy passwords and CF tokens.
@@ -227,6 +244,7 @@ func OpenHubRepo(path string, cipher *auth.CipherBox) (*HubRepo, error) {
 	}
 	if err := EnsureColumns(sqldb, "enroll_tokens", []struct{ Name, Def string }{
 		{"node_kind", "TEXT NOT NULL DEFAULT 'ipv6'"},
+		{"relay_node_id", "TEXT NOT NULL DEFAULT ''"},
 	}); err != nil {
 		_ = sqldb.Close()
 		return nil, err
@@ -235,6 +253,13 @@ func OpenHubRepo(path string, cipher *auth.CipherBox) (*HubRepo, error) {
 		{"node_kind", "TEXT NOT NULL DEFAULT 'ipv6'"},
 		{"host_id", "TEXT NOT NULL DEFAULT ''"},
 		{"singbox_version", "TEXT NOT NULL DEFAULT ''"},
+		{"relay_public_addr", "TEXT NOT NULL DEFAULT ''"},
+		{"os_type", "TEXT NOT NULL DEFAULT ''"},
+		{"arch", "TEXT NOT NULL DEFAULT ''"},
+		{"ipv4_ready", "INTEGER NOT NULL DEFAULT 0"},
+		{"ipv6_base_ready", "INTEGER NOT NULL DEFAULT 0"},
+		{"ipv6_multi_ready", "INTEGER NOT NULL DEFAULT 0"},
+		{"ipv6_multi_reason", "TEXT NOT NULL DEFAULT ''"},
 	}); err != nil {
 		_ = sqldb.Close()
 		return nil, err
@@ -248,6 +273,8 @@ func OpenHubRepo(path string, cipher *auth.CipherBox) (*HubRepo, error) {
 		{"vpn_rotate_scope", "TEXT NOT NULL DEFAULT ''"},
 		{"vpn_rotate_pool_json", "TEXT NOT NULL DEFAULT ''"},
 		{"idle_disconnect_min", "INTEGER NOT NULL DEFAULT 0"},
+		{"relay_exit_node_id", "TEXT NOT NULL DEFAULT ''"},
+		{"relay_exit_slot_id", "TEXT NOT NULL DEFAULT ''"},
 	}
 	if err := EnsureColumns(sqldb, "hub_node_proxies", proxyCols); err != nil {
 		_ = sqldb.Close()
@@ -257,6 +284,7 @@ func OpenHubRepo(path string, cipher *auth.CipherBox) (*HubRepo, error) {
 		_ = sqldb.Close()
 		return nil, err
 	}
+	_, _ = sqldb.Exec(`CREATE INDEX IF NOT EXISTS idx_hub_proxies_exit ON hub_node_proxies(relay_exit_node_id)`)
 	r := &HubRepo{db: sqldb, cipher: cipher}
 	r.repairHMAMillisecondExpiries()
 	return r, nil
@@ -555,37 +583,54 @@ func (r *HubRepo) DeleteAPIKey(ctx context.Context, id string) error {
 // --- Enroll & Restore Tokens ---
 
 type EnrollTokenRecord struct {
-	NodeName   string
-	NodeKind   string
-	Tags       []string
-	PortStart  int
-	MaxProxies int
-	ExpiresAt  time.Time
+	NodeName    string
+	NodeKind    string
+	RelayNodeID string
+	Tags        []string
+	PortStart   int
+	MaxProxies  int
+	ExpiresAt   time.Time
 }
 
 func (r *HubRepo) CreateEnrollToken(ctx context.Context, nodeName string, tags []string, portStart, maxProxies int, ttl time.Duration) (string, time.Time, error) {
-	return r.CreateEnrollTokenWithKind(ctx, nodeName, model.NodeKindIPv6, tags, portStart, maxProxies, ttl)
+	return r.CreateEnrollTokenFull(ctx, nodeName, model.NodeKindIPv6, "", tags, portStart, maxProxies, ttl)
 }
 
 func (r *HubRepo) CreateEnrollTokenWithKind(ctx context.Context, nodeName, nodeKind string, tags []string, portStart, maxProxies int, ttl time.Duration) (string, time.Time, error) {
+	return r.CreateEnrollTokenFull(ctx, nodeName, nodeKind, "", tags, portStart, maxProxies, ttl)
+}
+
+func (r *HubRepo) CreateEnrollTokenFull(ctx context.Context, nodeName, nodeKind, relayNodeID string, tags []string, portStart, maxProxies int, ttl time.Duration) (string, time.Time, error) {
 	if ttl <= 0 {
 		ttl = time.Hour
 	}
-	if nodeKind != model.NodeKindVPN {
+	switch nodeKind {
+	case model.NodeKindVPN, model.NodeKindRelay, model.NodeKindExit:
+	default:
 		nodeKind = model.NodeKindIPv6
 	}
-	if portStart < 1024 {
-		if nodeKind == model.NodeKindVPN {
-			portStart = 61000
-		} else {
-			portStart = 60000
+	if nodeKind == model.NodeKindExit {
+		portStart = 0
+		if maxProxies < 1 {
+			maxProxies = 500
 		}
-	}
-	if maxProxies < 1 {
-		if nodeKind == model.NodeKindVPN {
-			maxProxies = 30
-		} else {
-			maxProxies = 1000
+	} else {
+		if portStart < 1024 {
+			switch nodeKind {
+			case model.NodeKindVPN:
+				portStart = 61000
+			case model.NodeKindRelay:
+				portStart = 50000
+			default:
+				portStart = 60000
+			}
+		}
+		if maxProxies < 1 {
+			if nodeKind == model.NodeKindVPN {
+				maxProxies = 30
+			} else {
+				maxProxies = 1000
+			}
 		}
 	}
 	raw, err := auth.RandomTokenURL(24)
@@ -596,9 +641,9 @@ func (r *HubRepo) CreateEnrollTokenWithKind(ctx context.Context, nodeName, nodeK
 	exp := now.Add(ttl)
 	tgB, _ := json.Marshal(tags)
 	_, err = r.db.ExecContext(ctx, `
-		INSERT INTO enroll_tokens(token_hash, node_name, node_kind, tags_json, port_start, max_proxies, expires_at, created_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?)
-	`, auth.SHA256Hex(raw), nodeName, nodeKind, string(tgB), portStart, maxProxies, exp.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano))
+		INSERT INTO enroll_tokens(token_hash, node_name, node_kind, relay_node_id, tags_json, port_start, max_proxies, expires_at, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, auth.SHA256Hex(raw), nodeName, nodeKind, strings.TrimSpace(relayNodeID), string(tgB), portStart, maxProxies, exp.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano))
 	return raw, exp, err
 }
 
@@ -615,9 +660,9 @@ func (r *HubRepo) ConsumeEnrollToken(ctx context.Context, rawToken, expectedKind
 	var tgJ, expStr string
 	var usedAt sql.NullString
 	err = tx.QueryRowContext(ctx, `
-		SELECT node_name, node_kind, tags_json, port_start, max_proxies, expires_at, used_at
+		SELECT node_name, node_kind, relay_node_id, tags_json, port_start, max_proxies, expires_at, used_at
 		FROM enroll_tokens WHERE token_hash = ?
-	`, hash).Scan(&rec.NodeName, &rec.NodeKind, &tgJ, &rec.PortStart, &rec.MaxProxies, &expStr, &usedAt)
+	`, hash).Scan(&rec.NodeName, &rec.NodeKind, &rec.RelayNodeID, &tgJ, &rec.PortStart, &rec.MaxProxies, &expStr, &usedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errors.New("invalid enroll token")
 	}
@@ -818,10 +863,12 @@ func (r *HubRepo) CreateNode(ctx context.Context, n model.HubNode) (*model.HubNo
 		INSERT INTO nodes(
 			id, node_kind, host_id, name, tags_json, public_key_b64, machine_id, boot_id, driver, singbox_version, iface,
 			ipv4_lan, ipv4_public, ipv6_base, ipv6_subnet, prefix_len, port_start, max_proxies,
+			relay_public_addr, os_type, arch, ipv4_ready, ipv6_base_ready, ipv6_multi_ready, ipv6_multi_reason,
 			version, last_seen_at, created_at, updated_at
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, n.ID, n.NodeKind, n.HostID, n.Name, string(tgB), n.PublicKeyB64, n.MachineID, n.BootID, n.Driver, n.SingBoxVersion, n.Iface,
 		n.IPv4LAN, n.IPv4Public, n.IPv6Base, n.IPv6Subnet, n.PrefixLen, n.PortStart, n.MaxProxies,
+		n.RelayPublicAddr, n.OSType, n.Arch, boolInt(n.IPv4Ready), boolInt(n.IPv6BaseReady), boolInt(n.IPv6MultiReady), n.IPv6MultiReason,
 		n.Version, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano))
 	if err != nil {
 		return nil, err
@@ -836,8 +883,12 @@ func (r *HubRepo) GetNode(ctx context.Context, id string) (*model.HubNode, error
 		       n.ipv6_base, n.ipv6_subnet, n.prefix_len, n.port_start, n.max_proxies,
 		       n.domain_id, n.subdomain, n.fqdn, n.cf_record_id,
 		       n.db_epoch, n.last_applied_rev, n.session_epoch, n.revoked, n.version,
+		       n.relay_public_addr, n.os_type, n.arch, n.ipv4_ready, n.ipv6_base_ready, n.ipv6_multi_ready, n.ipv6_multi_reason,
 		       n.last_seen_at, n.created_at, n.updated_at,
-		       (SELECT COUNT(*) FROM hub_node_proxies p WHERE p.node_id = n.id)
+		       CASE WHEN n.node_kind = 'exit'
+		            THEN (SELECT COUNT(*) FROM hub_node_proxies p WHERE p.relay_exit_node_id = n.id)
+		            ELSE (SELECT COUNT(*) FROM hub_node_proxies p WHERE p.node_id = n.id)
+		       END
 		FROM nodes n WHERE n.id = ?
 	`, id)
 	n, err := scanHubNode(row)
@@ -857,8 +908,12 @@ func (r *HubRepo) ListNodes(ctx context.Context) ([]model.HubNode, error) {
 		       n.ipv6_base, n.ipv6_subnet, n.prefix_len, n.port_start, n.max_proxies,
 		       n.domain_id, n.subdomain, n.fqdn, n.cf_record_id,
 		       n.db_epoch, n.last_applied_rev, n.session_epoch, n.revoked, n.version,
+		       n.relay_public_addr, n.os_type, n.arch, n.ipv4_ready, n.ipv6_base_ready, n.ipv6_multi_ready, n.ipv6_multi_reason,
 		       n.last_seen_at, n.created_at, n.updated_at,
-		       (SELECT COUNT(*) FROM hub_node_proxies p WHERE p.node_id = n.id)
+		       CASE WHEN n.node_kind = 'exit'
+		            THEN (SELECT COUNT(*) FROM hub_node_proxies p WHERE p.relay_exit_node_id = n.id)
+		            ELSE (SELECT COUNT(*) FROM hub_node_proxies p WHERE p.node_id = n.id)
+		       END
 		FROM nodes n ORDER BY n.name ASC
 	`)
 	if err != nil {
@@ -975,6 +1030,8 @@ func (r *HubRepo) DeleteNode(ctx context.Context, nodeID string) error {
 	for _, accID := range affectedAccs {
 		_, _ = recomputeAccountPartitionsTx(ctx, tx, accID)
 	}
+	_, _ = tx.ExecContext(ctx, `DELETE FROM relay_attachments WHERE relay_node_id = ? OR exit_node_id = ?`, nodeID, nodeID)
+	_, _ = tx.ExecContext(ctx, `DELETE FROM exit_pending_cleanups WHERE exit_node_id = ?`, nodeID)
 	_, _ = tx.ExecContext(ctx, `DELETE FROM quick_rotate_tokens WHERE node_id = ?`, nodeID)
 	_, _ = tx.ExecContext(ctx, `DELETE FROM hub_node_proxies WHERE node_id = ?`, nodeID)
 	_, _ = tx.ExecContext(ctx, `DELETE FROM hub_node_proxies_staging WHERE node_id = ?`, nodeID)
@@ -1041,8 +1098,9 @@ func (r *HubRepo) ApplyOutboxEvents(ctx context.Context, nodeID, dbEpoch string,
 					ipv4_fallback, shared_base, enabled, auto_rotate_min, idle_disconnect_min, generation,
 					note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
 					vpn_rotate_scope, vpn_rotate_pool_json,
+					relay_exit_node_id, relay_exit_slot_id,
 					last_rotated_at, updated_at
-				) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT(node_id, port) DO UPDATE SET
 					backend=excluded.backend,
 					protocol=excluded.protocol,
@@ -1063,6 +1121,8 @@ func (r *HubRepo) ApplyOutboxEvents(ctx context.Context, nodeID, dbEpoch string,
 					vpn_server_ip=excluded.vpn_server_ip,
 					vpn_rotate_scope=excluded.vpn_rotate_scope,
 					vpn_rotate_pool_json=excluded.vpn_rotate_pool_json,
+					relay_exit_node_id=excluded.relay_exit_node_id,
+					relay_exit_slot_id=excluded.relay_exit_slot_id,
 					last_rotated_at=excluded.last_rotated_at,
 					updated_at=excluded.updated_at
 			`, nodeID, p.Port, backend, p.Protocol, p.Username, encPass, p.EgressIP, p.EgressFamily,
@@ -1070,6 +1130,7 @@ func (r *HubRepo) ApplyOutboxEvents(ctx context.Context, nodeID, dbEpoch string,
 				p.AutoRotateMin, p.IdleDisconnectMin, p.Generation, p.Note,
 				p.VPNLeaseID, p.VPNProvider, p.VPNLocation, p.VPNServerIP,
 				p.VPNRotateScope, poolJSON,
+				p.RelayExitNodeID, p.RelayExitSlotID,
 				lastRot,
 				time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 				return lastRev, err
@@ -1139,8 +1200,9 @@ func (r *HubRepo) InsertSnapshotStaging(ctx context.Context, syncID, nodeID stri
 				ipv4_fallback, shared_base, enabled, auto_rotate_min, idle_disconnect_min, generation,
 				note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
 				vpn_rotate_scope, vpn_rotate_pool_json,
+				relay_exit_node_id, relay_exit_slot_id,
 				last_rotated_at, updated_at
-			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(sync_id, node_id, port) DO UPDATE SET
 				backend=excluded.backend, protocol=excluded.protocol, username=excluded.username, password_enc=excluded.password_enc,
 				egress_ip=excluded.egress_ip, egress_family=excluded.egress_family,
@@ -1151,12 +1213,14 @@ func (r *HubRepo) InsertSnapshotStaging(ctx context.Context, syncID, nodeID stri
 				vpn_lease_id=excluded.vpn_lease_id, vpn_provider=excluded.vpn_provider,
 				vpn_location=excluded.vpn_location, vpn_server_ip=excluded.vpn_server_ip,
 				vpn_rotate_scope=excluded.vpn_rotate_scope, vpn_rotate_pool_json=excluded.vpn_rotate_pool_json,
+				relay_exit_node_id=excluded.relay_exit_node_id, relay_exit_slot_id=excluded.relay_exit_slot_id,
 				last_rotated_at=excluded.last_rotated_at, updated_at=excluded.updated_at
 		`, syncID, nodeID, p.Port, backend, p.Protocol, p.Username, encPass, p.EgressIP, p.EgressFamily,
 			boolInt(p.IPv4Fallback), boolInt(p.SharedBase), boolInt(p.Enabled),
 			p.AutoRotateMin, p.IdleDisconnectMin, p.Generation, p.Note,
 			p.VPNLeaseID, p.VPNProvider, p.VPNLocation, p.VPNServerIP,
 			p.VPNRotateScope, poolJSON,
+			p.RelayExitNodeID, p.RelayExitSlotID,
 			lastRot, now); err != nil {
 			return err
 		}
@@ -1181,12 +1245,14 @@ func (r *HubRepo) CommitSnapshotStaging(ctx context.Context, syncID, nodeID, dbE
 			ipv4_fallback, shared_base, enabled, auto_rotate_min, idle_disconnect_min, generation,
 			note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
 			vpn_rotate_scope, vpn_rotate_pool_json,
+			relay_exit_node_id, relay_exit_slot_id,
 			last_rotated_at, updated_at
 		)
 		SELECT node_id, port, backend, protocol, username, password_enc, egress_ip, egress_family,
 		       ipv4_fallback, shared_base, enabled, auto_rotate_min, idle_disconnect_min, generation,
 		       note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
 		       vpn_rotate_scope, vpn_rotate_pool_json,
+		       relay_exit_node_id, relay_exit_slot_id,
 		       last_rotated_at, updated_at
 		FROM hub_node_proxies_staging WHERE sync_id = ? AND node_id = ?
 	`, syncID, nodeID); err != nil {
@@ -1210,13 +1276,14 @@ func (r *HubRepo) CleanupSnapshotStaging(ctx context.Context, syncID string) {
 
 // ProxyQueryFilter filters Fleet Mirror proxy queries.
 type ProxyQueryFilter struct {
-	NodeIDs        []string
-	Protocol       string
-	Family         string
-	Search         string
-	IncludeSecrets bool
-	Limit          int
-	Offset         int
+	NodeIDs         []string
+	RelayExitNodeID string
+	Protocol        string
+	Family          string
+	Search          string
+	IncludeSecrets  bool
+	Limit           int
+	Offset          int
 }
 
 // QueryFleetProxies reads mirrored proxies across nodes, decrypting passwords ONLY if IncludeSecrets is true.
@@ -1232,6 +1299,10 @@ func (r *HubRepo) QueryFleetProxies(ctx context.Context, f ProxyQueryFilter) ([]
 		}
 		where = append(where, "p.node_id IN ("+strings.Join(ph, ",")+")")
 	}
+	if f.RelayExitNodeID != "" {
+		where = append(where, "p.relay_exit_node_id = ?")
+		args = append(args, f.RelayExitNodeID)
+	}
 	if f.Protocol != "" {
 		where = append(where, "p.protocol = ?")
 		args = append(args, f.Protocol)
@@ -1242,8 +1313,8 @@ func (r *HubRepo) QueryFleetProxies(ctx context.Context, f ProxyQueryFilter) ([]
 	}
 	if f.Search != "" {
 		q := "%" + f.Search + "%"
-		where = append(where, "(CAST(p.port AS TEXT) LIKE ? OR p.username LIKE ? OR p.egress_ip LIKE ? OR p.note LIKE ? OR p.vpn_location LIKE ? OR p.vpn_provider LIKE ? OR n.name LIKE ? OR n.ipv4_public LIKE ? OR n.fqdn LIKE ?)")
-		args = append(args, q, q, q, q, q, q, q, q, q)
+		where = append(where, "(CAST(p.port AS TEXT) LIKE ? OR p.username LIKE ? OR p.egress_ip LIKE ? OR p.note LIKE ? OR p.vpn_location LIKE ? OR p.vpn_provider LIKE ? OR n.name LIKE ? OR n.ipv4_public LIKE ? OR n.fqdn LIKE ? OR COALESCE(ex.name, '') LIKE ?)")
+		args = append(args, q, q, q, q, q, q, q, q, q, q)
 	}
 
 	query := `
@@ -1252,10 +1323,12 @@ func (r *HubRepo) QueryFleetProxies(ctx context.Context, f ProxyQueryFilter) ([]
 		       p.ipv4_fallback, p.shared_base, p.enabled, p.auto_rotate_min, p.idle_disconnect_min, p.generation,
 		       p.note, p.vpn_lease_id, p.vpn_provider, p.vpn_location, p.vpn_server_ip,
 		       p.vpn_rotate_scope, p.vpn_rotate_pool_json,
+		       p.relay_exit_node_id, COALESCE(ex.name, ''), p.relay_exit_slot_id,
 		       p.last_rotated_at, p.updated_at,
 		       CASE WHEN q.token_hash IS NOT NULL THEN 1 ELSE 0 END
 		FROM hub_node_proxies p
 		JOIN nodes n ON n.id = p.node_id
+		LEFT JOIN nodes ex ON ex.id = p.relay_exit_node_id
 		LEFT JOIN quick_rotate_tokens q ON q.node_id = p.node_id AND q.port = p.port
 	`
 	if len(where) > 0 {
@@ -1284,6 +1357,7 @@ func (r *HubRepo) QueryFleetProxies(ctx context.Context, f ProxyQueryFilter) ([]
 			&v4fb, &shared, &enabled, &m.AutoRotateMin, &m.IdleDisconnectMin, &m.Generation,
 			&m.Note, &m.VPNLeaseID, &m.VPNProvider, &m.VPNLocation, &m.VPNServerIP,
 			&m.VPNRotateScope, &poolJSON,
+			&m.RelayExitNodeID, &m.RelayExitNodeName, &m.RelayExitSlotID,
 			&lastRot, &updated, &hasQR,
 		); err != nil {
 			return nil, err
@@ -1489,15 +1563,21 @@ func scanHubNode(s rowScanner) (model.HubNode, error) {
 	var n model.HubNode
 	var tgJ, created, updated string
 	var lastSeen sql.NullString
-	var revoked int
+	var revoked, v4Ready, v6BaseReady, v6MultiReady int
 	err := s.Scan(
 		&n.ID, &n.NodeKind, &n.HostID, &n.Name, &tgJ, &n.PublicKeyB64, &n.MachineID, &n.BootID, &n.Driver, &n.SingBoxVersion, &n.Iface,
 		&n.IPv4LAN, &n.IPv4Public, &n.PendingIPv4, &n.PendingIPv4Hits,
 		&n.IPv6Base, &n.IPv6Subnet, &n.PrefixLen, &n.PortStart, &n.MaxProxies,
 		&n.DomainID, &n.Subdomain, &n.FQDN, &n.CFRecordID,
 		&n.DBEpoch, &n.LastAppliedRev, &n.SessionEpoch, &revoked, &n.Version,
+		&n.RelayPublicAddr, &n.OSType, &n.Arch, &v4Ready, &v6BaseReady, &v6MultiReady, &n.IPv6MultiReason,
 		&lastSeen, &created, &updated, &n.ProxyCount,
 	)
+	if err == nil {
+		n.IPv4Ready = v4Ready != 0
+		n.IPv6BaseReady = v6BaseReady != 0
+		n.IPv6MultiReady = v6MultiReady != 0
+	}
 	if err != nil {
 		return n, err
 	}

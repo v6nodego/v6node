@@ -310,6 +310,13 @@ func (s *Service) AuthenticateNode(ctx context.Context, req model.TunnelAuthRequ
 	if req.SingBoxVersion != "" {
 		_ = s.repo.UpdateNodeSingBoxVersion(ctx, node.ID, req.SingBoxVersion)
 	}
+	if node.NodeKind == model.NodeKindRelay && req.RelayPublicAddr != "" {
+		_ = s.repo.UpdateNodeRelayMeta(ctx, node.ID, req.RelayPublicAddr)
+	}
+	if node.NodeKind == model.NodeKindExit {
+		_ = s.repo.UpdateNodeExitCapabilities(ctx, node.ID, req.OSType, req.Arch, req.IPv6Subnet, req.IPv6Base,
+			req.IPv4Ready, req.IPv6BaseReady, req.IPv6MultiReady, req.IPv6MultiReason)
+	}
 
 	return model.TunnelAuthResponse{
 		OK:              true,
@@ -329,9 +336,23 @@ func (s *Service) OnNodeConnected(ctx context.Context, nodeID string, req model.
 	if err := s.SyncNodeNow(ctx, nodeID); err != nil {
 		s.logger.Warn("initial node sync failed", "node_id", nodeID, "err", err)
 	}
-	if node, err := s.repo.GetNode(ctx, nodeID); err == nil && node != nil && node.NodeKind == model.NodeKindVPN {
-		if err := s.SyncNodeVPNLeases(ctx, nodeID); err != nil {
-			s.logger.Warn("initial vpn lease sync failed", "node_id", nodeID, "err", err)
+	if node, err := s.repo.GetNode(ctx, nodeID); err == nil && node != nil {
+		switch node.NodeKind {
+		case model.NodeKindVPN:
+			if err := s.SyncNodeVPNLeases(ctx, nodeID); err != nil {
+				s.logger.Warn("initial vpn lease sync failed", "node_id", nodeID, "err", err)
+			}
+		case model.NodeKindRelay:
+			if err := s.SyncRelayPeers(ctx, nodeID); err != nil {
+				s.logger.Warn("initial relay peers sync failed", "node_id", nodeID, "err", err)
+			}
+		case model.NodeKindExit:
+			if err := s.SyncExitRelays(ctx, nodeID); err != nil {
+				s.logger.Warn("initial exit relays sync failed", "node_id", nodeID, "err", err)
+			}
+			if err := s.FlushPendingExitCleanups(ctx, nodeID); err != nil {
+				s.logger.Warn("flush pending exit cleanups failed", "node_id", nodeID, "err", err)
+			}
 		}
 	}
 }
@@ -394,6 +415,15 @@ func (s *Service) tunnelPushHandler() http.Handler {
 				s.notifyTelegram(r.Context(), "🔄 "+alertMsg)
 			}
 			go func() { _ = s.SyncNodeNow(context.Background(), nodeID) }()
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	mux.HandleFunc("POST /_tunnel/exit-slots-sync", func(w http.ResponseWriter, r *http.Request) {
+		nodeID := r.Header.Get("X-V6Node-ID")
+		var updates []model.RelayExitSlotSync
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&updates); err == nil && nodeID != "" && len(updates) > 0 {
+			s.HandleExitSlotSyncPush(r.Context(), nodeID, updates)
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -730,27 +760,37 @@ func (s *Service) EnrollNode(ctx context.Context, req model.EnrollRequest, obser
 	}
 
 	node, err := s.repo.CreateNode(ctx, model.HubNode{
-		NodeKind:       nodeKind,
-		HostID:         req.MachineID,
-		Name:           tokRec.NodeName,
-		Tags:           tokRec.Tags,
-		PublicKeyB64:   req.PublicKeyB64,
-		MachineID:      req.MachineID,
-		BootID:         req.BootID,
-		Driver:         req.Driver,
-		SingBoxVersion: req.SingBoxVersion,
-		Iface:          req.Iface,
-		IPv4LAN:        req.IPv4LAN,
-		IPv4Public:     ipv4Pub,
-		IPv6Base:       req.IPv6Base,
-		IPv6Subnet:     req.IPv6Subnet,
-		PrefixLen:      req.PrefixLen,
-		PortStart:      tokRec.PortStart,
-		MaxProxies:     tokRec.MaxProxies,
-		Version:        req.Version,
+		NodeKind:        nodeKind,
+		HostID:          req.MachineID,
+		Name:            tokRec.NodeName,
+		Tags:            tokRec.Tags,
+		PublicKeyB64:    req.PublicKeyB64,
+		MachineID:       req.MachineID,
+		BootID:          req.BootID,
+		Driver:          req.Driver,
+		SingBoxVersion:  req.SingBoxVersion,
+		Iface:           req.Iface,
+		IPv4LAN:         req.IPv4LAN,
+		IPv4Public:      ipv4Pub,
+		IPv6Base:        req.IPv6Base,
+		IPv6Subnet:      req.IPv6Subnet,
+		PrefixLen:       req.PrefixLen,
+		PortStart:       tokRec.PortStart,
+		MaxProxies:      tokRec.MaxProxies,
+		Version:         req.Version,
+		RelayPublicAddr: req.RelayPublicAddr,
+		OSType:          req.OSType,
+		Arch:            req.Arch,
+		IPv4Ready:       req.IPv4Ready,
+		IPv6BaseReady:   req.IPv6BaseReady,
+		IPv6MultiReady:  req.IPv6MultiReady,
+		IPv6MultiReason: req.IPv6MultiReason,
 	})
 	if err != nil {
 		return nil, err
+	}
+	if nodeKind == model.NodeKindExit && tokRec.RelayNodeID != "" {
+		_, _ = s.AttachExitToRelay(ctx, tokRec.RelayNodeID, node.ID)
 	}
 	return &model.EnrollResponse{
 		NodeID:     node.ID,
@@ -1014,13 +1054,20 @@ func (s *Service) FleetAllocate(ctx context.Context, req model.FleetAllocateRequ
 // --- Enrichers & Helpers ---
 
 func (s *Service) EnrichNodes(nodes []model.HubNode) []model.HubNode {
+	hasRelayOrExit := false
 	s.statsMu.RLock()
-	defer s.statsMu.RUnlock()
 	for i := range nodes {
 		nodes[i].Online = s.broker.IsOnline(nodes[i].ID)
 		if b := s.stats[nodes[i].ID]; b != nil {
 			nodes[i].ActiveConns = b.activeConns
 		}
+		if nodes[i].NodeKind == model.NodeKindRelay || nodes[i].NodeKind == model.NodeKindExit {
+			hasRelayOrExit = true
+		}
+	}
+	s.statsMu.RUnlock()
+	if hasRelayOrExit {
+		s.EnrichNodesWithRelayState(context.Background(), nodes)
 	}
 	return nodes
 }
@@ -1036,6 +1083,8 @@ func (s *Service) EnrichProxies(proxies []model.HubMirrorProxy) []model.HubMirro
 				proxies[i].BytesIn = st.BytesIn
 				proxies[i].BytesOut = st.BytesOut
 				proxies[i].VPNState = st.VPNState
+				proxies[i].RelayState = st.RelayState
+				proxies[i].RelayTransport = st.RelayTransport
 				proxies[i].ExitIP = st.ExitIP
 				proxies[i].ExitCountry = st.ExitCountry
 				proxies[i].LatencyMs = st.LatencyMs
@@ -1054,17 +1103,24 @@ func (s *Service) UpdateNodeQuota(ctx context.Context, nodeID, name string, tags
 	if err != nil || node == nil {
 		return nil, http.StatusNotFound, errors.New("node not found")
 	}
-	if portStart == 0 {
-		portStart = node.PortStart
-	}
-	if portStart != node.PortStart {
-		return nil, http.StatusBadRequest, fmt.Errorf("port_start cố định (%d) theo lúc cài VPS, chỉ được thay đổi max_proxies trên Hub", node.PortStart)
-	}
-	if maxProxies < node.ProxyCount {
-		return nil, http.StatusBadRequest, fmt.Errorf("max_proxies (%d) không thể nhỏ hơn số proxy hiện có (%d)", maxProxies, node.ProxyCount)
-	}
-	if err := netmgr.ValidatePortRange(portStart, maxProxies); err != nil {
-		return nil, http.StatusBadRequest, err
+	if node.NodeKind != model.NodeKindExit {
+		if portStart == 0 {
+			portStart = node.PortStart
+		}
+		if portStart != node.PortStart {
+			return nil, http.StatusBadRequest, fmt.Errorf("port_start cố định (%d) theo lúc cài VPS, chỉ được thay đổi max_proxies trên Hub", node.PortStart)
+		}
+		if maxProxies < node.ProxyCount {
+			return nil, http.StatusBadRequest, fmt.Errorf("max_proxies (%d) không thể nhỏ hơn số proxy hiện có (%d)", maxProxies, node.ProxyCount)
+		}
+		if err := netmgr.ValidatePortRange(portStart, maxProxies); err != nil {
+			return nil, http.StatusBadRequest, err
+		}
+	} else {
+		portStart = 0
+		if maxProxies <= 0 {
+			maxProxies = node.MaxProxies
+		}
 	}
 	name = strings.TrimSpace(name)
 	if name == "" {

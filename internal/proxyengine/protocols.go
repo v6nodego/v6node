@@ -205,7 +205,7 @@ func (e *Engine) serveSOCKS5(ctx context.Context, slot *portSlot, cfg *portConfi
 		return
 	}
 
-	if cfg.Upstream == nil && (cfg.Backend == model.BackendVPN || e.dialer == nil) {
+	if cfg.Upstream == nil && cfg.Backend == model.BackendVPN {
 		_ = c.SetDeadline(time.Now().Add(35 * time.Second))
 	}
 	upstream, err := e.dialForPort(ctx, cfg, host, port)
@@ -292,7 +292,7 @@ func (e *Engine) serveHTTP(ctx context.Context, slot *portSlot, cfg *portConfig,
 			_, _ = io.WriteString(c, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
 			return
 		}
-		if cfg.Upstream == nil && (cfg.Backend == model.BackendVPN || e.dialer == nil) {
+		if cfg.Upstream == nil && cfg.Backend == model.BackendVPN {
 			_ = c.SetDeadline(time.Now().Add(35 * time.Second))
 		}
 		upstream, err := e.dialForPort(ctx, cfg, host, port)
@@ -333,7 +333,7 @@ func (e *Engine) serveHTTP(ctx context.Context, slot *portSlot, cfg *portConfig,
 		return
 	}
 
-	if cfg.Upstream == nil && (cfg.Backend == model.BackendVPN || e.dialer == nil) {
+	if cfg.Upstream == nil && cfg.Backend == model.BackendVPN {
 		_ = c.SetDeadline(time.Now().Add(35 * time.Second))
 	}
 	upstream, err := e.dialForPort(ctx, cfg, host, port)

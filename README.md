@@ -2,13 +2,15 @@
 
 Repo chính thức: **https://github.com/v6nodego/v6node**
 
-`v6node` gồm 2 binary Go tĩnh thuần (`CGO_ENABLED=0`, SQLite pure-Go `modernc.org/sqlite`) — hỗ trợ đồng thời **IPv6 Proxy** (`v6node.service`) và **VPN Geo-IPv4 Proxy** (`v6node-vpn.service`, userspace `sing-box 1.14.2`):
+`v6node` gồm 2 binary Go tĩnh thuần (`CGO_ENABLED=0`, SQLite pure-Go `modernc.org/sqlite`) — hỗ trợ đồng thời **IPv6 Proxy** (`v6node.service`), **VPN Geo-IPv4 Proxy** (`v6node-vpn.service`), **Relay Node** (`v6node-relay.service`) và **NAT Exit Node** (`v6node-exit` trên Windows & Linux sau router NAT không cần port-forward):
 
 1. **`v6node` (VPS Node Daemon + Native Go Proxy Engine + CLI, Headless)**:
    - Không Web UI, không mở port quản trị. Data plane chạy độc lập 100% ngay cả khi Central Hub bảo trì hoặc mất mạng.
    - Hỗ trợ **SOCKS5** (TCP-only v1), **SOCKS4 / SOCKS4a**, **HTTP CONNECT & Forward** (`Connection: close`, strip `Proxy-Authorization`, không thêm `X-Forwarded-For`/`Via`), và chế độ **`mixed`**.
    - **IPv6 Service (`v6node.service`, user `v6node`, `CAP_NET_ADMIN`)**: quản trị IPv6 chuẩn Linux (`vishvananda/netlink` + Desired-State Reconciler + write-ahead `managed_addrs`), tự phục hồi khi NIC reset hoặc ISP đổi IPv6 prefix động, xoay IPv6 `<5ms` với Generation-Tracked Grace Drain 10s.
-   - **VPN Geo-IPv4 Service (`v6node-vpn.service`, user `v6node-vpn`, 0 capabilities, `MemoryMax` + `OOMPolicy=continue`)**: chạy hoàn toàn độc lập với IPv6 (chạy được cả trên VPS chỉ có IPv4), hỗ trợ đủ **8 provider**: **HMA VPN (`se-platform` License Key + dynamic discovery + làm mới credentials)**, **NordVPN (NordLynx)**, **ExpressVPN (Manual OpenVPN)**, **ZoogVPN (OpenVPN)**, **Surfshark (WireGuard `.conf`/key + public clusters)**, **Cloudflare WARP (1-click Free/WARP+ thuần userspace)**, **MicroWARP Sidecar (`ccbkkb/MicroWARP` nối thẳng loopback SOCKS5 với 0 tiến trình `sing-box`, hỗ trợ Kernel WG ~800KB RAM & MASQUE HTTP/3)** và **File `.conf`/`.ovpn`**. Hỗ trợ chiến lược xoay IP theo từng port (`same_location`/`same_country`/`any_geo`/`pool`), đổi Geo tức thì, tự ngắt VPN khi rảnh (mặc định 15 phút) + **Wake-on-Demand**, chống rò DNS (`ATYP=0x03`), chặn SSRF/port 25 cả trước & trong tunnel, Blue/Green make-before-break theo `seat_budget` & RAM, async rotate `202 Accepted`, và khôi phục VPN node (`VPN_ONLY=1 RESTORE_FROM_HUB=...`). *(Lưu ý: VPN proxy hỗ trợ TCP-only).*
+   - **VPN Geo-IPv4 Service (`v6node-vpn.service`, user `v6node-vpn`, 0 capabilities, `MemoryMax` + `OOMPolicy=continue`)**: chạy hoàn toàn độc lập với IPv6 (chạy được cả trên VPS chỉ có IPv4), hỗ trợ đủ **8 provider**: **HMA VPN (`se-platform` License Key + dynamic discovery + làm mới credentials)**, **NordVPN (NordLynx)**, **ExpressVPN (Manual OpenVPN)**, **ZoogVPN (OpenVPN)**, **Surfshark (WireGuard `.conf`/key + public clusters)**, **Cloudflare WARP (1-click Free/WARP+ chạy Pure-Go WireGuard in-process ngay trong `v6node-vpn` với 0 tiến trình `sing-box`, ~1–3MB RAM/port, không cần Docker)**, **MicroWARP Sidecar (`ccbkkb/MicroWARP` nối thẳng loopback SOCKS5 với 0 tiến trình `sing-box`, hỗ trợ Kernel WG ~800KB RAM & MASQUE HTTP/3)** và **File `.conf`/`.ovpn`**. Hỗ trợ chiến lược xoay IP theo từng port (`same_location`/`same_country`/`any_geo`/`pool`), đổi Geo tức thì, tự ngắt VPN khi rảnh (mặc định 15 phút) + **Wake-on-Demand**, chống rò DNS (`ATYP=0x03`), chặn SSRF/port 25 cả trước & trong tunnel, Blue/Green make-before-break theo `seat_budget` & RAM, async rotate `202 Accepted`, và khôi phục VPN node (`VPN_ONLY=1 RESTORE_FROM_HUB=...`). *(Lưu ý: VPN proxy hỗ trợ TCP-only).*
+   - **Relay Node Service (`v6node-relay.service`, user `v6node-relay`, 0 capabilities, `port_start >= 1024`)**: chạy trên VPS công cộng (chỉ cần IPv4), mở cổng proxy công cộng (`50000+`) xác thực client ngay tại VPS Relay (0 DNS leak) và mở Dual-Stack tunnel `:8443` trên cả **QUIC UDP** và **TLS 1.3 + Pooled `yamux` TCP** xác thực Mutual Ed25519 (`TLS 1.3 ExportKeyingMaterial`) để trung chuyển trực tiếp tới NAT Exit Node mà không đi qua Central Hub.
+   - **NAT Exit Node (`v6node-exit`, Windows Service + System Tray thuần Go & Linux `v6node-exit.service`)**: chạy trên máy Windows/Linux sau router NAT/CGNAT với **0 port inbound**, tự ưu tiên **QUIC UDP** (triệt tiêu TCP-over-TCP HoL blocking) và tự fallback sang **TLS 1.3 + Pooled TCP** nếu mạng chặn UDP. Tự động kiểm chứng & cấp phát **nhiều địa chỉ IPv6** (qua Win32 `iphlpapi.dll` với `SkipAsSource=1` + `PreferredLifetime=0` trên Windows hoặc `netlink` trên Linux), xoay IPv6 độc lập từng port, tự rebind khi router nhà đổi prefix `/64`, hoặc chạy mượt ở chế độ IPv4 mạng nhà nếu chưa có IPv6 — luôn bảo vệ LAN nội bộ (`192.168.x.x`/router) bằng `SSRFGuard`.
    - Bảo vệ SSRF toàn diện (`net.Dialer.Control` + `Addr.Unmap()` + kiểm tra IPv4 nhúng trong NAT64 `64:ff9b::/96` & 6to4 `2002::/16` + chặn mặc định SMTP port 25).
 2. **`v6node-hub` (Central Hub, `127.0.0.1:8038` + Embedded React/Tailwind v4 Web UI)**:
    - Kết nối tới các VPS Node qua kênh outbound **`tcp4` WSS + yamux** xác thực **Ed25519** + pin `machine_id`/`boot_id` chống clone VPS.
@@ -55,7 +57,20 @@ curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/instal
 
 # Hoặc cài CẢ HAI (v6node.service + v6node-vpn.service tách biệt trên cùng 1 VPS):
 curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo WITH_VPN=1 HUB_URL=https://hub.domain.com ENROLL_TOKEN=<V6_TOKEN> VPN_ENROLL_TOKEN=<VPN_TOKEN> bash
+
+# Hoặc cài Relay Node (VPS công cộng hỗ trợ trung chuyển NAT Exit Node, mở port >= 1024 + tunnel :8443 QUIC/TCP):
+curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo RELAY_ONLY=1 HUB_URL=https://hub.domain.com RELAY_ENROLL_TOKEN=<RELAY_TOKEN> RELAY_PORT_START=50000 RELAY_MAX_PROXIES=1000 RELAY_TUNNEL_PORT=8443 bash
+
+# Hoặc cài NAT Exit Node trên Linux sau router NAT (0 port inbound):
+curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo EXIT_ONLY=1 HUB_URL=https://hub.domain.com EXIT_ENROLL_TOKEN=<EXIT_TOKEN> bash
 ```
+
+### Bước 2B — Cài NAT Exit Node trên máy Windows (PowerShell 1-liner, không cần mở port router)
+Mở Web UI → nhấn **Thêm Node mới** → chọn **NAT Exit (Windows / Linux)** (chọn sẵn Relay Node hỗ trợ) → mở **PowerShell (Run as Administrator)** trên máy Windows (để chạy Windows Service nền + hỗ trợ tạo nhiều IPv6 + System Tray) và dán:
+```powershell
+$env:HUB_URL='https://hub.domain.com'; $env:ENROLL_TOKEN='<EXIT_TOKEN>'; irm https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-exit.ps1 | iex
+```
+*(Nếu chạy không có quyền Admin hoặc thêm `$env:PORTABLE='1'`, script tự chạy chế độ Portable Tray ở IPv4-only mà không cần cài Windows Service.)*
 *(Để nâng cấp `v6node` sau này trên bất kỳ VPS nào mà giữ nguyên 100% port, quota & cấu hình mạng: chỉ cần chạy `sudo v6node update`.)*
 
 ### Cách khác — Chạy Hub + `cloudflared` bằng Docker / Kiri (trên máy tính cá nhân hoặc VPS)

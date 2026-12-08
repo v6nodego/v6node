@@ -8,6 +8,10 @@
 #     curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo VPN_ONLY=1 HUB_URL=https://api.domain.com VPN_ENROLL_TOKEN=<tok> bash
 #   Cả IPv6 + VPN (2 systemd service tách biệt trên cùng VPS):
 #     curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo WITH_VPN=1 HUB_URL=https://api.domain.com ENROLL_TOKEN=<v6tok> VPN_ENROLL_TOKEN=<vpntok> bash
+#   Relay Node (VPS công cộng hỗ trợ trung chuyển P2P QUIC/TCP tới NAT Exit Node, port >= 1024):
+#     curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo RELAY_ONLY=1 HUB_URL=https://api.domain.com RELAY_ENROLL_TOKEN=<tok> RELAY_PORT_START=50000 RELAY_MAX_PROXIES=1000 RELAY_TUNNEL_PORT=8443 bash
+#   Linux NAT Exit Node (máy Linux sau router NAT không mở port):
+#     curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo EXIT_ONLY=1 HUB_URL=https://api.domain.com EXIT_ENROLL_TOKEN=<tok> bash
 # =============================================================================
 set -euo pipefail
 
@@ -41,12 +45,29 @@ SINGBOX_VERSION="1.14.2"
 SINGBOX_SHA256_AMD64="a684484d7477d1437282ee411f4d131d0340aaad60a7868841ebd5d87dd8a0c6"
 SINGBOX_SHA256_ARM64="b43a1fb1bda131c6653576741ce527eb2bdeab7c9308ca90ee8b972abb7e4a7f"
 
+# Relay Node options (v6node-relay.service, 0 capabilities, port_start >= 1024)
+WITH_RELAY="${WITH_RELAY:-0}"
+RELAY_ONLY="${RELAY_ONLY:-0}"
+RELAY_ENROLL_TOKEN="${RELAY_ENROLL_TOKEN:-}"
+RELAY_PORT_START="${RELAY_PORT_START:-}"
+RELAY_MAX_PROXIES="${RELAY_MAX_PROXIES:-}"
+RELAY_TUNNEL_PORT="${RELAY_TUNNEL_PORT:-8443}"
+RELAY_PUBLIC_ADDR="${RELAY_PUBLIC_ADDR:-}"
+
+# Linux NAT Exit Node options (v6node-exit.service, 0 inbound ports)
+EXIT_ONLY="${EXIT_ONLY:-0}"
+EXIT_ENROLL_TOKEN="${EXIT_ENROLL_TOKEN:-}"
+EXIT_TRANSPORT="${EXIT_TRANSPORT:-auto}"
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --non-interactive) NON_INTERACTIVE=true; shift ;;
     --upgrade) UPGRADE_MODE=true; NON_INTERACTIVE=true; shift ;;
     --with-vpn) WITH_VPN=1; shift ;;
     --vpn-only) VPN_ONLY=1; shift ;;
+    --with-relay) WITH_RELAY=1; shift ;;
+    --relay-only) RELAY_ONLY=1; shift ;;
+    --exit-only) EXIT_ONLY=1; shift ;;
     --repo) GITHUB_REPO="${2:-$GITHUB_REPO}"; shift 2 ;;
     --version) VERSION="${2:-latest}"; shift 2 ;;
     --bin) BIN_LOCAL="${2:-}"; shift 2 ;;
@@ -55,20 +76,29 @@ while [[ $# -gt 0 ]]; do
     --hub-url) HUB_URL="${2:-}"; shift 2 ;;
     --enroll-token) ENROLL_TOKEN="${2:-}"; shift 2 ;;
     --vpn-enroll-token) VPN_ENROLL_TOKEN="${2:-}"; shift 2 ;;
+    --relay-enroll-token) RELAY_ENROLL_TOKEN="${2:-}"; shift 2 ;;
+    --exit-enroll-token) EXIT_ENROLL_TOKEN="${2:-}"; shift 2 ;;
     --restore-from-hub) RESTORE_FROM_HUB="${2:-}"; shift 2 ;;
     --restore-token) RESTORE_TOKEN="${2:-}"; shift 2 ;;
     --port-start) PORT_START="${2:-60000}"; shift 2 ;;
     --max-proxies) MAX_PROXIES="${2:-1000}"; shift 2 ;;
     --vpn-port-start) VPN_PORT_START="${2:-61000}"; shift 2 ;;
     --vpn-max-proxies) VPN_MAX_PROXIES="${2:-30}"; shift 2 ;;
+    --relay-port-start) RELAY_PORT_START="${2:-50000}"; shift 2 ;;
+    --relay-max-proxies) RELAY_MAX_PROXIES="${2:-1000}"; shift 2 ;;
+    --relay-tunnel-port) RELAY_TUNNEL_PORT="${2:-8443}"; shift 2 ;;
+    --relay-public-addr) RELAY_PUBLIC_ADDR="${2:-}"; shift 2 ;;
+    --exit-transport) EXIT_TRANSPORT="${2:-auto}"; shift 2 ;;
     --driver) DRIVER="${2:-auto}"; shift 2 ;;
     --iface) IFACE="${2:-}"; shift 2 ;;
     --subnet) SUBNET="${2:-}"; shift 2 ;;
     --zero-copy) ZERO_COPY=true; shift ;;
     --force-reenroll) FORCE_REENROLL=1; shift ;;
     -h|--help)
-      echo "IPv6 Node: curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo HUB_URL=https://api.domain.com ENROLL_TOKEN=<tok> bash"
-      echo "VPN Node : curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo VPN_ONLY=1 HUB_URL=https://api.domain.com VPN_ENROLL_TOKEN=<tok> bash"
+      echo "IPv6 Node  : curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo HUB_URL=https://api.domain.com ENROLL_TOKEN=<tok> bash"
+      echo "VPN Node   : curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo VPN_ONLY=1 HUB_URL=https://api.domain.com VPN_ENROLL_TOKEN=<tok> bash"
+      echo "Relay Node : curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo RELAY_ONLY=1 HUB_URL=https://api.domain.com RELAY_ENROLL_TOKEN=<tok> bash"
+      echo "NAT Exit   : curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo EXIT_ONLY=1 HUB_URL=https://api.domain.com EXIT_ENROLL_TOKEN=<tok> bash"
       exit 0
       ;;
     *) echo "❌ Tham số không hợp lệ: $1" >&2; exit 1 ;;
@@ -79,15 +109,29 @@ done
 
 INSTALL_IPV6=true
 INSTALL_VPN=false
+INSTALL_RELAY=false
+INSTALL_EXIT=false
 if [[ "$VPN_ONLY" == "1" || "$VPN_ONLY" == "true" ]]; then
   INSTALL_IPV6=false
   INSTALL_VPN=true
 elif [[ "$WITH_VPN" == "1" || "$WITH_VPN" == "true" ]]; then
   INSTALL_VPN=true
 fi
+if [[ "$RELAY_ONLY" == "1" || "$RELAY_ONLY" == "true" ]]; then
+  INSTALL_IPV6=false
+  INSTALL_RELAY=true
+elif [[ "$WITH_RELAY" == "1" || "$WITH_RELAY" == "true" ]]; then
+  INSTALL_RELAY=true
+fi
+if [[ "$EXIT_ONLY" == "1" || "$EXIT_ONLY" == "true" ]]; then
+  INSTALL_IPV6=false
+  INSTALL_VPN=false
+  INSTALL_RELAY=false
+  INSTALL_EXIT=true
+fi
 
 # Tự động bật non-interactive nếu chạy từ 1-liner có sẵn token
-if [[ -n "$ENROLL_TOKEN" || -n "$VPN_ENROLL_TOKEN" || -n "$RESTORE_TOKEN" ]]; then
+if [[ -n "$ENROLL_TOKEN" || -n "$VPN_ENROLL_TOKEN" || -n "$RELAY_ENROLL_TOKEN" || -n "$EXIT_ENROLL_TOKEN" || -n "$RESTORE_TOKEN" ]]; then
   NON_INTERACTIVE=true
 fi
 
@@ -126,7 +170,15 @@ if [[ -n "$VPN_MEMORY_MAX" && ! "$VPN_MEMORY_MAX" =~ ^[0-9]+[KMG]?$ ]]; then
   echo "❌ VPN_MEMORY_MAX không hợp lệ (vd: 1024M, 2G): ${VPN_MEMORY_MAX}" >&2
   exit 1
 fi
-for _num_var in PORT_START MAX_PROXIES VPN_PORT_START VPN_MAX_PROXIES; do
+if [[ -n "$RELAY_PUBLIC_ADDR" && ! "$RELAY_PUBLIC_ADDR" =~ ^[A-Za-z0-9._:\[\]-]+:[0-9]{1,5}$ ]]; then
+  echo "❌ RELAY_PUBLIC_ADDR không hợp lệ (định dạng host:port, vd: 103.1.2.3:8443): ${RELAY_PUBLIC_ADDR}" >&2
+  exit 1
+fi
+if [[ -n "$EXIT_TRANSPORT" && ! "$EXIT_TRANSPORT" =~ ^(auto|quic|tcp)$ ]]; then
+  echo "❌ EXIT_TRANSPORT không hợp lệ (chỉ hỗ trợ auto|quic|tcp): ${EXIT_TRANSPORT}" >&2
+  exit 1
+fi
+for _num_var in PORT_START MAX_PROXIES VPN_PORT_START VPN_MAX_PROXIES RELAY_PORT_START RELAY_MAX_PROXIES RELAY_TUNNEL_PORT; do
   _num_val="${!_num_var}"
   if [[ -n "$_num_val" && ! "$_num_val" =~ ^[0-9]+$ ]]; then
     echo "❌ ${_num_var} phải là số nguyên dương: ${_num_val}" >&2
@@ -136,7 +188,7 @@ done
 
 echo "======================================================================"
 echo "  v6node — Headless VPS Node Installer (${GITHUB_REPO} @ ${VERSION})"
-echo "  Modes: IPv6=${INSTALL_IPV6} | VPN=${INSTALL_VPN} | Arch=${GOARCH}"
+echo "  Modes: IPv6=${INSTALL_IPV6} | VPN=${INSTALL_VPN} | Relay=${INSTALL_RELAY} | Exit=${INSTALL_EXIT} | Arch=${GOARCH}"
 echo "======================================================================"
 
 # Helper: check if an agent socket is already enrolled AND actively connected to Hub.
@@ -606,6 +658,218 @@ EOF
   fi
 fi
 
+# -----------------------------------------------------------------------------
+# PART C: Independent Relay Node Service (v6node-relay.service, 0 capabilities, port >= 1024)
+# -----------------------------------------------------------------------------
+if [[ "$INSTALL_RELAY" == true ]]; then
+  if command -v v6node >/dev/null 2>&1 && [[ -S /run/v6node-relay/agent.sock ]]; then
+    EX_RL_JSON=$(V6NODE_SOCKET=/run/v6node-relay/agent.sock v6node status --json 2>/dev/null || true)
+    if [[ -n "$EX_RL_JSON" ]]; then
+      read -r EX_RPS EX_RMP < <(python3 - "$EX_RL_JSON" <<'PY'
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+    print(d.get("port_start", ""), d.get("max_proxies", ""))
+except Exception:
+    print("", "")
+PY
+      )
+      [[ -z "$RELAY_PORT_START" && -n "$EX_RPS" ]] && RELAY_PORT_START="$EX_RPS"
+      [[ -z "$RELAY_MAX_PROXIES" && -n "$EX_RMP" ]] && RELAY_MAX_PROXIES="$EX_RMP"
+    fi
+  fi
+
+  RELAY_PORT_START="${RELAY_PORT_START:-50000}"
+  RELAY_MAX_PROXIES="${RELAY_MAX_PROXIES:-1000}"
+  RELAY_TUNNEL_PORT="${RELAY_TUNNEL_PORT:-8443}"
+
+  if (( RELAY_PORT_START < 1024 )); then
+    echo "❌ Relay Node không hỗ trợ port thấp < 1024 (RELAY_PORT_START=${RELAY_PORT_START}). Hãy chọn >= 1024 (mặc định 50000)." >&2
+    exit 1
+  fi
+  if (( RELAY_MAX_PROXIES < 1 || RELAY_PORT_START + RELAY_MAX_PROXIES - 1 > 65535 )); then
+    echo "❌ Dải port Relay không hợp lệ: RELAY_PORT_START=${RELAY_PORT_START}, RELAY_MAX_PROXIES=${RELAY_MAX_PROXIES}." >&2
+    exit 1
+  fi
+  if (( RELAY_TUNNEL_PORT < 1 || RELAY_TUNNEL_PORT > 65535 )); then
+    echo "❌ RELAY_TUNNEL_PORT không hợp lệ: ${RELAY_TUNNEL_PORT}." >&2
+    exit 1
+  fi
+  RELAY_PORT_END=$((RELAY_PORT_START + RELAY_MAX_PROXIES - 1))
+
+  # Guard against port-range collision with existing IPv6 / VPN services on the same VPS
+  for _other_sock in /run/v6node/agent.sock /run/v6node-vpn/agent.sock; do
+    if command -v v6node >/dev/null 2>&1 && [[ -S "$_other_sock" ]]; then
+      _OTHER_JSON=$(V6NODE_SOCKET="$_other_sock" v6node status --json 2>/dev/null || true)
+      if [[ -n "$_OTHER_JSON" ]]; then
+        read -r O_PS O_MP < <(python3 - "$_OTHER_JSON" <<'PY'
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+    print(d.get("port_start", ""), d.get("max_proxies", ""))
+except Exception:
+    print("", "")
+PY
+        )
+        if [[ -n "$O_PS" && -n "$O_MP" && "$O_PS" -gt 0 ]]; then
+          O_PE=$((O_PS + O_MP - 1))
+          if (( RELAY_PORT_START <= O_PE && RELAY_PORT_END >= O_PS )); then
+            echo "❌ Xung đột dải port giữa Relay Node (${RELAY_PORT_START}..${RELAY_PORT_END}) và dịch vụ đang chạy trên ${_other_sock} (${O_PS}..${O_PE})!" >&2
+            echo "👉 Hãy chọn RELAY_PORT_START không chồng lấn (ví dụ 50000 hoặc $((O_PE + 1))) trên Hub rồi chạy lại." >&2
+            exit 1
+          fi
+        fi
+      fi
+    fi
+  done
+
+  id -u v6node-relay >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin v6node-relay
+  mkdir -p /var/lib/v6node-relay /run/v6node-relay
+  chown -R v6node-relay:v6node-relay /var/lib/v6node-relay /run/v6node-relay
+  chmod 700 /var/lib/v6node-relay
+
+  merge_reserved_ports /etc/sysctl.d/90-v6node.conf "$RELAY_PORT_START" "$RELAY_PORT_END"
+
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+    ufw allow "${RELAY_TUNNEL_PORT}/udp" comment "v6node relay tunnel quic" >/dev/null 2>&1 || true
+    ufw allow "${RELAY_TUNNEL_PORT}/tcp" comment "v6node relay tunnel tcp" >/dev/null 2>&1 || true
+    ufw allow "${RELAY_PORT_START}:${RELAY_PORT_END}/tcp" comment "v6node relay proxies" >/dev/null 2>&1 || true
+  fi
+
+  RELAY_EXTRA_FLAGS=""
+  [[ -n "$HUB_URL" ]] && RELAY_EXTRA_FLAGS="${RELAY_EXTRA_FLAGS} -hub-url ${HUB_URL}"
+  [[ -n "$RELAY_PUBLIC_ADDR" ]] && RELAY_EXTRA_FLAGS="${RELAY_EXTRA_FLAGS} -relay-public-addr ${RELAY_PUBLIC_ADDR}"
+  [[ "$ZERO_COPY" == true ]] && RELAY_EXTRA_FLAGS="${RELAY_EXTRA_FLAGS} -zero-copy"
+
+  cat > /etc/systemd/system/v6node-relay.service <<EOF
+[Unit]
+Description=v6node Public Relay Node (Dual-Stack QUIC/TCP Tunnel for NAT Exit Nodes)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=v6node-relay
+Group=v6node-relay
+RuntimeDirectory=v6node-relay
+RuntimeDirectoryMode=0750
+AmbientCapabilities=
+CapabilityBoundingSet=
+ExecStartPre=+-/sbin/sysctl -p /etc/sysctl.d/90-v6node.conf
+ExecStart=/usr/local/bin/v6node relay-agent \\
+  -data-dir /var/lib/v6node-relay \\
+  -socket /run/v6node-relay/agent.sock \\
+  -port-start ${RELAY_PORT_START} \\
+  -max-proxies ${RELAY_MAX_PROXIES} \\
+  -relay-listen 0.0.0.0:${RELAY_TUNNEL_PORT} ${RELAY_EXTRA_FLAGS}
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/v6node-relay /run/v6node-relay
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  systemctl daemon-reload
+  systemctl enable --now v6node-relay.service
+  systemctl restart v6node-relay.service
+
+  for _ in $(seq 1 30); do
+    [[ -S /run/v6node-relay/agent.sock ]] && break
+    sleep 0.2
+  done
+
+  if [[ -n "$RELAY_ENROLL_TOKEN" && -n "$HUB_URL" ]]; then
+    maybe_enroll_node /run/v6node-relay/agent.sock "Relay Node" "$HUB_URL" "$RELAY_ENROLL_TOKEN"
+  fi
+fi
+
+# -----------------------------------------------------------------------------
+# PART D: Linux NAT Exit Node Service (v6node-exit.service, 0 inbound ports)
+# -----------------------------------------------------------------------------
+if [[ "$INSTALL_EXIT" == true ]]; then
+  id -u v6node-exit >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin v6node-exit
+  mkdir -p /var/lib/v6node-exit /run/v6node-exit
+  chown -R v6node-exit:v6node-exit /var/lib/v6node-exit /run/v6node-exit
+  chmod 700 /var/lib/v6node-exit
+
+  EXIT_EXTRA_FLAGS=""
+  [[ -n "$HUB_URL" ]] && EXIT_EXTRA_FLAGS="${EXIT_EXTRA_FLAGS} -hub-url ${HUB_URL}"
+  [[ -n "$IFACE" ]] && EXIT_EXTRA_FLAGS="${EXIT_EXTRA_FLAGS} -iface ${IFACE}"
+  [[ -n "$SUBNET" ]] && EXIT_EXTRA_FLAGS="${EXIT_EXTRA_FLAGS} -ipv6-subnet ${SUBNET}"
+
+  cat > /etc/systemd/system/v6node-exit.service <<EOF
+[Unit]
+Description=v6node NAT Exit Node (Outbound QUIC/TCP Tunnel + Auto Multi-IPv6)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=v6node-exit
+Group=v6node-exit
+RuntimeDirectory=v6node-exit
+RuntimeDirectoryMode=0750
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+ExecStart=/usr/local/bin/v6node exit-agent \\
+  -data-dir /var/lib/v6node-exit \\
+  -socket /run/v6node-exit/agent.sock \\
+  -relay-transport ${EXIT_TRANSPORT} ${EXIT_EXTRA_FLAGS}
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+ReadWritePaths=/var/lib/v6node-exit /run/v6node-exit
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  systemctl daemon-reload
+  systemctl enable --now v6node-exit.service
+  systemctl restart v6node-exit.service
+
+  for _ in $(seq 1 30); do
+    [[ -S /run/v6node-exit/agent.sock ]] && break
+    sleep 0.2
+  done
+
+  if [[ -n "$EXIT_ENROLL_TOKEN" && -n "$HUB_URL" ]]; then
+    maybe_enroll_node /run/v6node-exit/agent.sock "NAT Exit Node" "$HUB_URL" "$EXIT_ENROLL_TOKEN"
+  fi
+fi
+
 echo ""
 echo "======================================================================"
 echo "  ✅ CÀI ĐẶT v6node HOÀN TẤT!"
@@ -618,6 +882,14 @@ if [[ "$INSTALL_VPN" == true ]]; then
   echo "--- [VPN Node: v6node-vpn.service] ---"
   V6NODE_SOCKET=/run/v6node-vpn/agent.sock v6node status || true
 fi
+if [[ "$INSTALL_RELAY" == true ]]; then
+  echo "--- [Relay Node: v6node-relay.service (QUIC/TCP :${RELAY_TUNNEL_PORT}, Ports ${RELAY_PORT_START}-${RELAY_PORT_END})] ---"
+  V6NODE_SOCKET=/run/v6node-relay/agent.sock v6node status || true
+fi
+if [[ "$INSTALL_EXIT" == true ]]; then
+  echo "--- [NAT Exit Node: v6node-exit.service (0 port inbound, transport=${EXIT_TRANSPORT})] ---"
+  V6NODE_SOCKET=/run/v6node-exit/agent.sock v6node status || true
+fi
 echo ""
-echo "Lệnh hữu ích: v6node --help | v6node status | V6NODE_SOCKET=/run/v6node-vpn/agent.sock v6node status"
+echo "Lệnh hữu ích: v6node --help | v6node status | V6NODE_SOCKET=/run/v6node-relay/agent.sock v6node status"
 echo "======================================================================"

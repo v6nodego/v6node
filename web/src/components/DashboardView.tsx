@@ -27,11 +27,17 @@ export const DashboardView: React.FC<Props> = ({ onSelectNode }) => {
 
   // Enroll form state
   const [newName, setNewName] = useState('');
-  const [newKind, setNewKind] = useState<'ipv6' | 'vpn'>('ipv6');
+  const [newKind, setNewKind] = useState<'ipv6' | 'vpn' | 'relay' | 'exit'>('ipv6');
+  const [newRelayNodeId, setNewRelayNodeId] = useState('');
   const [newTags, setNewTags] = useState('');
   const [newPortStart, setNewPortStart] = useState(60000);
   const [newMaxProxies, setNewMaxProxies] = useState(1000);
-  const [enrollResult, setEnrollResult] = useState<{ token: string; one_liner: string; expires_at: string } | null>(null);
+  const [enrollResult, setEnrollResult] = useState<{
+    token: string;
+    one_liner: string;
+    windows_one_liner?: string;
+    expires_at: string;
+  } | null>(null);
   const [enrollErr, setEnrollErr] = useState('');
   const [copied, setCopied] = useState(false);
 
@@ -75,25 +81,31 @@ export const DashboardView: React.FC<Props> = ({ onSelectNode }) => {
     return 61000;
   };
 
-  const overlappingNodes = nodes.filter((n) => {
-    const end = newPortStart + newMaxProxies - 1;
-    const ns = n.port_start;
-    const ne = n.port_start + n.max_proxies - 1;
-    return newPortStart <= ne && end >= ns;
-  });
+  const relayNodes = nodes.filter((n) => n.node_kind === 'relay');
+
+  const overlappingNodes = newKind === 'exit'
+    ? []
+    : nodes.filter((n) => {
+        if (n.node_kind === 'exit' || n.port_start < 1024) return false;
+        const end = newPortStart + newMaxProxies - 1;
+        const ns = n.port_start;
+        const ne = n.port_start + n.max_proxies - 1;
+        return newPortStart <= ne && end >= ns;
+      });
 
   const handleCreateEnroll = async (e: React.FormEvent) => {
     e.preventDefault();
     setEnrollErr('');
     try {
-      const res = await apiFetch<{ token: string; one_liner: string; expires_at: string }>('/api/v1/nodes/enroll-token', {
+      const res = await apiFetch<{ token: string; one_liner: string; windows_one_liner?: string; expires_at: string }>('/api/v1/nodes/enroll-token', {
         method: 'POST',
         body: {
           name: newName.trim(),
           node_kind: newKind,
+          relay_node_id: newKind === 'exit' ? newRelayNodeId : undefined,
           tags: newTags.split(',').map((s) => s.trim()).filter(Boolean),
-          port_start: Number(newPortStart),
-          max_proxies: Number(newMaxProxies),
+          port_start: newKind === 'exit' ? 0 : Number(newPortStart),
+          max_proxies: newKind === 'exit' ? 500 : Number(newMaxProxies),
         },
       });
       setEnrollResult(res);
@@ -331,10 +343,20 @@ journalctl -u v6node-vpn -f`}</pre>
                               className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
                                 n.node_kind === 'vpn'
                                   ? 'bg-violet-500/15 text-violet-300 border border-violet-500/30'
+                                  : n.node_kind === 'relay'
+                                  ? 'bg-teal-500/15 text-teal-300 border border-teal-500/30'
+                                  : n.node_kind === 'exit'
+                                  ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
                                   : 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
                               }`}
                             >
-                              {n.node_kind === 'vpn' ? 'VPN' : 'IPv6'}
+                              {n.node_kind === 'vpn'
+                                ? 'VPN'
+                                : n.node_kind === 'relay'
+                                ? 'RELAY'
+                                : n.node_kind === 'exit'
+                                ? `EXIT · ${(n.os_type || 'nat').toUpperCase()}`
+                                : 'IPv6'}
                             </span>
                             {siblings.length > 0 && (
                               <span
@@ -385,6 +407,34 @@ journalctl -u v6node-vpn -f`}</pre>
                               sing-box {n.singbox_version || '1.14.x'}
                             </span>
                           </>
+                        ) : n.node_kind === 'relay' ? (
+                          <>
+                            <div className="text-teal-300">{n.relay_public_addr || ':8443'}</div>
+                            <span className="inline-block mt-0.5 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-teal-300">
+                              QUIC/TCP · {n.connected_exit_count ?? 0} Exit nối
+                            </span>
+                          </>
+                        ) : n.node_kind === 'exit' ? (
+                          <>
+                            <div className={n.ipv6_multi_ready ? 'text-emerald-300' : 'text-amber-300'}>
+                              {n.ipv6_multi_ready ? `Đa IPv6 ✓ (${n.ipv6_subnet || '/64'})` : 'IPv4 Only'}
+                            </div>
+                            <div className="mt-0.5 flex flex-wrap gap-1">
+                              <span
+                                className={`rounded px-1.5 py-0.5 text-[10px] uppercase ${
+                                  n.relay_connected
+                                    ? 'bg-teal-500/15 text-teal-300 border border-teal-500/30'
+                                    : 'bg-slate-800 text-slate-400'
+                                }`}
+                              >
+                                {n.relay_connected
+                                  ? `${n.relay_transport || 'tunnel'}${n.relay_latency_ms ? ' · ' + n.relay_latency_ms + 'ms' : ''}`
+                                  : n.attached_relay_name
+                                  ? `Chờ ${n.attached_relay_name}`
+                                  : 'Chưa gắn Relay'}
+                              </span>
+                            </div>
+                          </>
                         ) : (
                           <>
                             <div className="text-slate-200">{n.ipv6_subnet || '—'}</div>
@@ -396,14 +446,22 @@ journalctl -u v6node-vpn -f`}</pre>
                       </td>
                       <td className="px-4 py-3">
                         <div className="text-xs text-slate-200 font-medium">
-                          {n.proxy_count} / {n.max_proxies}
+                          {n.node_kind === 'exit' ? `${n.proxy_count} proxy` : `${n.proxy_count} / ${n.max_proxies}`}
                         </div>
-                        <div className="mt-1 h-1.5 w-24 rounded-full bg-slate-800 overflow-hidden">
-                          <div className="h-full bg-emerald-500" style={{ width: `${pct}%` }} />
-                        </div>
-                        <div className="text-[10px] text-slate-500 mt-0.5">
-                          Port {n.port_start}–{n.port_start + n.max_proxies - 1}
-                        </div>
+                        {n.node_kind !== 'exit' ? (
+                          <>
+                            <div className="mt-1 h-1.5 w-24 rounded-full bg-slate-800 overflow-hidden">
+                              <div className="h-full bg-emerald-500" style={{ width: `${pct}%` }} />
+                            </div>
+                            <div className="text-[10px] text-slate-500 mt-0.5">
+                              Port {n.port_start}–{n.port_start + n.max_proxies - 1}
+                            </div>
+                          </>
+                        ) : (
+                          <div className="text-[10px] text-slate-500 mt-0.5">
+                            {n.attached_relay_name ? `Qua ${n.attached_relay_name}` : 'Sau Router NAT'}
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-3 text-slate-300">{n.active_conns}</td>
                       <td className="px-4 py-3 font-mono text-xs text-slate-400">#{n.last_applied_rev}</td>
@@ -476,7 +534,7 @@ journalctl -u v6node-vpn -f`}</pre>
                           : 'border-slate-700 bg-slate-950 text-slate-400'
                       }`}
                     >
-                      IPv6 Node (v6node.service)
+                      IPv6 Node (v6node)
                     </button>
                     <button
                       type="button"
@@ -493,19 +551,78 @@ journalctl -u v6node-vpn -f`}</pre>
                     >
                       VPN Geo-IPv4 (v6node-vpn)
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNewKind('relay');
+                        setNewMaxProxies(1000);
+                        setNewPortStart(suggestSafeVPNPortStart(1000));
+                      }}
+                      className={`rounded-lg border px-3 py-2 text-xs font-semibold cursor-pointer ${
+                        newKind === 'relay'
+                          ? 'border-teal-500 bg-teal-500/15 text-teal-200'
+                          : 'border-slate-700 bg-slate-950 text-slate-400'
+                      }`}
+                    >
+                      Relay Node (VPS Trung chuyển)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNewKind('exit');
+                        setNewRelayNodeId(relayNodes[0]?.id || '');
+                      }}
+                      className={`rounded-lg border px-3 py-2 text-xs font-semibold cursor-pointer ${
+                        newKind === 'exit'
+                          ? 'border-amber-500 bg-amber-500/15 text-amber-200'
+                          : 'border-slate-700 bg-slate-950 text-slate-400'
+                      }`}
+                    >
+                      NAT Exit (Windows / Linux)
+                    </button>
                   </div>
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-300 mb-1">Tên Node *</label>
                   <input
                     type="text"
-                    placeholder={newKind === 'vpn' ? 'vd: vps-us-vpn-01' : 'vd: vps-sg-01'}
+                    placeholder={
+                      newKind === 'vpn'
+                        ? 'vd: vps-us-vpn-01'
+                        : newKind === 'relay'
+                        ? 'vd: relay-sg-01'
+                        : newKind === 'exit'
+                        ? 'vd: windows-home-01'
+                        : 'vd: vps-sg-01'
+                    }
                     value={newName}
                     onChange={(e) => setNewName(e.target.value)}
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                     required
                   />
                 </div>
+                {newKind === 'exit' && (
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1">
+                      Gắn sẵn với Relay Node (Node hỗ trợ trung chuyển)
+                    </label>
+                    <select
+                      value={newRelayNodeId}
+                      onChange={(e) => setNewRelayNodeId(e.target.value)}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                    >
+                      <option value="">-- Chọn sau trong chi tiết Node --</option>
+                      {relayNodes.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.name} ({r.relay_public_addr || r.ipv4_public || r.id}) {r.online ? '· Online' : '· Offline'}
+                        </option>
+                      ))}
+                    </select>
+                    <p className="text-[11px] text-slate-400 mt-1">
+                      Máy Windows/Linux không cần mở port router — tự kết nối outbound <strong>QUIC UDP :8443</strong> (tự fallback TCP TLS) tới Relay Node.
+                    </p>
+                  </div>
+                )}
                 <div>
                   <label className="block text-xs font-medium text-slate-300 mb-1">Tags (cách nhau dấu phẩy)</label>
                   <input
@@ -516,30 +633,32 @@ journalctl -u v6node-vpn -f`}</pre>
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                   />
                 </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1">Port bắt đầu</label>
-                    <input
-                      type="number"
-                      min={1024}
-                      max={65535}
-                      value={newPortStart}
-                      onChange={(e) => setNewPortStart(Number(e.target.value))}
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                    />
+                {newKind !== 'exit' && (
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-300 mb-1">Port bắt đầu (&ge; 1024)</label>
+                      <input
+                        type="number"
+                        min={1024}
+                        max={65535}
+                        value={newPortStart}
+                        onChange={(e) => setNewPortStart(Number(e.target.value))}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-300 mb-1">Max Proxies (Quota)</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={50000}
+                        value={newMaxProxies}
+                        onChange={(e) => setNewMaxProxies(Number(e.target.value))}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                      />
+                    </div>
                   </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-300 mb-1">Max Proxies (Quota)</label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={50000}
-                      value={newMaxProxies}
-                      onChange={(e) => setNewMaxProxies(Number(e.target.value))}
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                    />
-                  </div>
-                </div>
+                )}
                 {overlappingNodes.length > 0 && (
                   <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200 space-y-1">
                     <div>
@@ -593,8 +712,26 @@ journalctl -u v6node-vpn -f`}</pre>
                     </button>
                   </div>
                 </div>
+                {enrollResult.windows_one_liner && (
+                  <div>
+                    <label className="block text-xs text-amber-300 font-semibold mb-1">
+                      Windows (PowerShell quyền Administrator — cài Windows Service + System Tray, hỗ trợ đa IPv6):
+                    </label>
+                    <pre className="rounded-lg bg-slate-950 border border-amber-500/30 p-3 text-xs text-amber-200 overflow-x-auto whitespace-pre-wrap">
+                      {enrollResult.windows_one_liner}
+                    </pre>
+                    <button
+                      onClick={() => copyText(enrollResult.windows_one_liner!)}
+                      className="mt-2 inline-flex items-center gap-1.5 text-xs text-amber-300 hover:text-amber-200 cursor-pointer"
+                    >
+                      <Copy className="h-3.5 w-3.5" /> Copy lệnh PowerShell (Windows)
+                    </button>
+                  </div>
+                )}
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">Lệnh cài đặt trên VPS Linux:</label>
+                  <label className="block text-xs text-slate-400 mb-1">
+                    {newKind === 'exit' ? 'Lệnh cài đặt trên Linux sau Router NAT (Bash):' : 'Lệnh cài đặt trên VPS Linux:'}
+                  </label>
                   <pre className="rounded-lg bg-slate-950 border border-slate-800 p-3 text-xs text-sky-300 overflow-x-auto whitespace-pre-wrap">
                     {enrollResult.one_liner}
                   </pre>
@@ -602,9 +739,17 @@ journalctl -u v6node-vpn -f`}</pre>
                     onClick={() => copyText(enrollResult.one_liner)}
                     className="mt-2 inline-flex items-center gap-1.5 text-xs text-emerald-400 hover:text-emerald-300 cursor-pointer"
                   >
-                    <Copy className="h-3.5 w-3.5" /> Copy lệnh cài đặt
+                    <Copy className="h-3.5 w-3.5" /> Copy lệnh Linux
                   </button>
                 </div>
+                {newKind === 'relay' && (
+                  <div className="rounded-lg border border-teal-500/30 bg-teal-500/10 p-3 text-xs text-teal-200 space-y-1">
+                    <div className="font-semibold">Relay Node chạy với 0 capabilities (chỉ mở port &ge; 1024):</div>
+                    <p className="text-teal-200/80">
+                      Mở sẵn cổng tunnel Dual-Stack <code>8443/udp</code> (QUIC) + <code>8443/tcp</code> (TLS 1.3 Pooled yamux fallback) và dải proxy <code>{newPortStart}+</code>.
+                    </p>
+                  </div>
+                )}
                 {newKind === 'vpn' && (
                   <div className="rounded-lg border border-violet-500/30 bg-violet-500/10 p-3 text-xs text-violet-200 space-y-1.5">
                     <div className="font-semibold">Chạy được ngay trên VPS đang có sẵn v6node (IPv6) hoặc VPS chỉ có IPv4:</div>

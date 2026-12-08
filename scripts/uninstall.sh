@@ -4,19 +4,19 @@
 # =============================================================================
 set -euo pipefail
 
-TARGET="${1:-node}" # node | vpn | hub | all
+TARGET="${1:-node}" # node | vpn | relay | exit | hub | all
 BACKUP_DIR="/root/v6node-backup-$(date +%Y%m%d-%H%M%S)"
 DO_BACKUP=true
 
 for arg in "$@"; do
   case "$arg" in
     --no-backup) DO_BACKUP=false ;;
-    node|vpn|hub|all) TARGET="$arg" ;;
+    node|vpn|relay|exit|hub|all) TARGET="$arg" ;;
   esac
 done
 
 if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
-  echo "❌ Vui lòng chạy với quyền root (sudo bash $0 [node|vpn|hub|all] [--no-backup])." >&2
+  echo "❌ Vui lòng chạy với quyền root (sudo bash $0 [node|vpn|relay|exit|hub|all] [--no-backup])." >&2
   exit 1
 fi
 
@@ -42,7 +42,7 @@ remove_ufw_comment() {
 }
 
 cleanup_shared_node_files() {
-  if [[ ! -f /etc/systemd/system/v6node.service && ! -f /etc/systemd/system/v6node-vpn.service ]]; then
+  if [[ ! -f /etc/systemd/system/v6node.service && ! -f /etc/systemd/system/v6node-vpn.service && ! -f /etc/systemd/system/v6node-relay.service && ! -f /etc/systemd/system/v6node-exit.service ]]; then
     rm -f /etc/sysctl.d/90-v6node.conf /usr/local/bin/v6node
   fi
 }
@@ -71,6 +71,31 @@ uninstall_vpn() {
   echo "✅ Đã gỡ v6node-vpn Node."
 }
 
+uninstall_relay() {
+  echo "🛑 Đang gỡ v6node-relay (Public Relay Node)..."
+  systemctl disable --now v6node-relay.service 2>/dev/null || true
+  rm -f /etc/systemd/system/v6node-relay.service
+  remove_ufw_comment "v6node relay tunnel quic"
+  remove_ufw_comment "v6node relay tunnel tcp"
+  remove_ufw_comment "v6node relay proxies"
+  cleanup_shared_node_files
+  backup_path /var/lib/v6node-relay
+  rm -rf /var/lib/v6node-relay /run/v6node-relay
+  systemctl daemon-reload
+  echo "✅ Đã gỡ v6node-relay Node."
+}
+
+uninstall_exit() {
+  echo "🛑 Đang gỡ v6node-exit (Linux NAT Exit Node)..."
+  systemctl disable --now v6node-exit.service 2>/dev/null || true
+  rm -f /etc/systemd/system/v6node-exit.service
+  cleanup_shared_node_files
+  backup_path /var/lib/v6node-exit
+  rm -rf /var/lib/v6node-exit /run/v6node-exit
+  systemctl daemon-reload
+  echo "✅ Đã gỡ v6node-exit Node."
+}
+
 uninstall_hub() {
   echo "🛑 Đang gỡ v6node-hub (Central Hub)..."
   systemctl disable --now v6node-hub.service 2>/dev/null || true
@@ -85,7 +110,9 @@ uninstall_hub() {
 case "$TARGET" in
   node) uninstall_node ;;
   vpn) uninstall_vpn ;;
+  relay) uninstall_relay ;;
+  exit) uninstall_exit ;;
   hub) uninstall_hub ;;
-  all) uninstall_node; uninstall_vpn; uninstall_hub ;;
-  *) echo "Sử dụng: sudo bash uninstall.sh [node|vpn|hub|all] [--no-backup]"; exit 1 ;;
+  all) uninstall_node; uninstall_vpn; uninstall_relay; uninstall_exit; uninstall_hub ;;
+  *) echo "Sử dụng: sudo bash uninstall.sh [node|vpn|relay|exit|hub|all] [--no-backup]"; exit 1 ;;
 esac

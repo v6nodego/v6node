@@ -18,6 +18,10 @@ import {
   SlidersHorizontal,
   Moon,
   Zap,
+  Network,
+  Laptop,
+  Radio,
+  Unlink,
 } from 'lucide-react';
 import { apiFetch, formatBytes } from '../api';
 import {
@@ -33,11 +37,13 @@ import {
 } from '../proxyFormat';
 import {
   AsyncRotateResponse,
+  ExitCapabilities,
   HubDomain,
   HubMirrorProxy,
   HubNode,
   NodeDefaults,
   ProxyCheckResult,
+  RelayAttachment,
   RotationLog,
   VPNAccountLease,
   VPNLocation,
@@ -53,17 +59,33 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   const [node, setNode] = useState<HubNode | null>(null);
   const [proxies, setProxies] = useState<HubMirrorProxy[]>([]);
   const [domains, setDomains] = useState<HubDomain[]>([]);
-  const [selectedPorts, setSelectedPorts] = useState<number[]>([]);
+  const [allNodes, setAllNodes] = useState<HubNode[]>([]);
+  const [relayAttachments, setRelayAttachments] = useState<RelayAttachment[]>([]);
+  const [attachPartnerId, setAttachPartnerId] = useState('');
+  const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [search, setSearch] = useState('');
   const [showPass, setShowPass] = useState(false);
   const [copyFormat, setCopyFormat] = useState<ProxyCopyFormat>(() => loadCopyFormat());
   const [copyHostMode, setCopyHostMode] = useState<ProxyHostMode>(() => loadCopyHostMode());
-  const [copiedPort, setCopiedPort] = useState<number | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(100);
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const [busy, setBusy] = useState(false);
+  const [probingExit, setProbingExit] = useState(false);
+
+  // Create Relay Proxy modal (for Relay Node & NAT Exit Node)
+  const [showCreateRelay, setShowCreateRelay] = useState(false);
+  const [relayPartnerId, setRelayPartnerId] = useState('');
+  const [relayCount, setRelayCount] = useState(1);
+  const [relayProto, setRelayProto] = useState('mixed');
+  const [relayUser, setRelayUser] = useState('rx');
+  const [relayPass, setRelayPass] = useState('');
+  const [relayRandPass, setRelayRandPass] = useState(false);
+  const [relayEgressMode, setRelayEgressMode] = useState<'64' | '6' | '4' | '46'>('64');
+  const [relayIPv6Mode, setRelayIPv6Mode] = useState<'random' | 'sequential'>('random');
+  const [relayAutoRot, setRelayAutoRot] = useState(0);
 
   // Bulk create modal (IPv6)
   const [showBulk, setShowBulk] = useState(false);
@@ -155,7 +177,16 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         const ls = await apiFetch<VPNAccountLease[]>(`/api/v1/nodes/${nodeId}/vpn/leases`).catch(() => [] as VPNAccountLease[]);
         setVpnLeases(ls);
       }
-      if (n.online) {
+      if (n.node_kind === 'relay' || n.node_kind === 'exit') {
+        const qParam = n.node_kind === 'relay' ? `relay_id=${encodeURIComponent(nodeId)}` : `exit_id=${encodeURIComponent(nodeId)}`;
+        const [ns, atts] = await Promise.all([
+          apiFetch<HubNode[]>('/api/v1/nodes').catch(() => [] as HubNode[]),
+          apiFetch<RelayAttachment[]>(`/api/v1/relays/attachments?${qParam}`).catch(() => [] as RelayAttachment[]),
+        ]);
+        setAllNodes(ns);
+        setRelayAttachments(atts);
+      }
+      if (n.online && (n.node_kind === 'vpn' || !n.node_kind || n.node_kind === 'ipv6')) {
         const defs = await apiFetch<NodeDefaults>(`/api/v1/nodes/${nodeId}/defaults`).catch(() => null);
         if (defs) {
           setNodeDefaults(defs);
@@ -179,7 +210,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   }, [nodeId]);
 
   useEffect(() => {
-    if (node?.node_kind !== 'vpn') return;
+    if (node?.node_kind !== 'vpn' && node?.node_kind !== 'relay' && node?.node_kind !== 'exit') return;
     const t = setInterval(() => void loadAll(), 5000);
     return () => clearInterval(t);
   }, [node?.node_kind, nodeId]);
@@ -277,9 +308,163 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
     }
   };
 
-  const handleRotate = async (ports: number[], all = false, force = false) => {
+  const openCreateRelayModal = () => {
+    if (!node) return;
+    const isExitKind = node.node_kind === 'exit';
+    let defaultPartner = '';
+    if (isExitKind) {
+      defaultPartner =
+        relayAttachments.find((a) => a.connected)?.relay_node_id ||
+        relayAttachments[0]?.relay_node_id ||
+        allNodes.find((n) => n.node_kind === 'relay' && n.online)?.id ||
+        allNodes.find((n) => n.node_kind === 'relay')?.id ||
+        '';
+      setRelayEgressMode(node.ipv6_multi_ready ? '64' : '4');
+      setRelayCount(node.ipv6_multi_ready ? 3 : 1);
+    } else {
+      const firstAtt = relayAttachments.find((a) => a.connected) || relayAttachments[0];
+      defaultPartner =
+        firstAtt?.exit_node_id ||
+        allNodes.find((n) => n.node_kind === 'exit' && n.online)?.id ||
+        allNodes.find((n) => n.node_kind === 'exit')?.id ||
+        '';
+      const exitObj = allNodes.find((n) => n.id === defaultPartner);
+      setRelayEgressMode(exitObj?.ipv6_multi_ready ? '64' : '4');
+      setRelayCount(exitObj?.ipv6_multi_ready ? 3 : 1);
+    }
+    setRelayPartnerId(defaultPartner);
+    setRelayProto('mixed');
+    setRelayUser('rx');
+    setRelayPass('');
+    setRelayRandPass(false);
+    setRelayIPv6Mode('random');
+    setRelayAutoRot(0);
+    setShowCreateRelay(true);
+  };
+
+  const handleCreateRelayProxies = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!node || !relayPartnerId) return;
     setBusy(true);
     try {
+      const isExitKind = node.node_kind === 'exit';
+      const body: Record<string, unknown> = {
+        relay_node_id: isExitKind ? relayPartnerId : node.id,
+        exit_node_id: isExitKind ? node.id : relayPartnerId,
+        count: Number(relayCount),
+        protocol: relayProto,
+        username_prefix: relayUser.trim() || 'rx',
+        same_password: relayRandPass ? '' : relayPass,
+        random_password: relayRandPass,
+        egress_mode: relayEgressMode,
+        ipv6_mode: relayIPv6Mode,
+        auto_rotate_min: Number(relayAutoRot) || 0,
+      };
+      await apiFetch(`/api/v1/nodes/${nodeId}/relay/proxies`, {
+        method: 'POST',
+        body,
+      });
+      setShowCreateRelay(false);
+      notify('ok', `Đã tạo thành công ${relayCount} Relay Proxy!`);
+      await loadAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Tạo Relay Proxy thất bại');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAttachPartner = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!node || !attachPartnerId) return;
+    setBusy(true);
+    try {
+      const relayId = node.node_kind === 'relay' ? node.id : attachPartnerId;
+      const exitId = node.node_kind === 'relay' ? attachPartnerId : node.id;
+      await apiFetch(`/api/v1/relays/${relayId}/exits`, {
+        method: 'POST',
+        body: { exit_node_id: exitId },
+      });
+      setAttachPartnerId('');
+      notify('ok', 'Đã gắn kết Relay ↔ NAT Exit và đồng bộ khóa Ed25519 ngay lập tức!');
+      await loadAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Gắn kết thất bại');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDetachPartner = async (relayId: string, exitId: string, label: string) => {
+    if (!confirm(`Gỡ liên kết tunnel giữa Relay và "${label}"? Các kết nối đang đi qua tunnel này sẽ bị ngắt ngay.`)) return;
+    setBusy(true);
+    try {
+      await apiFetch(`/api/v1/relays/${relayId}/exits/${exitId}`, { method: 'DELETE' });
+      notify('ok', `Đã gỡ liên kết "${label}" và thu hồi quyền tunnel`);
+      await loadAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Gỡ liên kết thất bại');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleProbeExit = async () => {
+    setProbingExit(true);
+    try {
+      const caps = await apiFetch<ExitCapabilities>(`/api/v1/nodes/${nodeId}/exit/probe`, { method: 'POST' });
+      notify(
+        'ok',
+        caps.ipv6_multi_ready
+          ? `Đa IPv6 sẵn sàng ✓ (${caps.ipv6_subnet || caps.ipv6_base || 'OK'})`
+          : `Chỉ hỗ trợ IPv4: ${caps.ipv6_multi_reason || 'Router/ISP chưa cấp /64'}`
+      );
+      await loadAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Kiểm tra IPv6 thất bại');
+    } finally {
+      setProbingExit(false);
+    }
+  };
+
+  const handleRotate = async (targetProxies: HubMirrorProxy[], all = false, force = false) => {
+    setBusy(true);
+    try {
+      if (node?.node_kind === 'exit') {
+        const list = all ? proxies : targetProxies;
+        const byRelay = new Map<string, number[]>();
+        for (const p of list) {
+          const rid = p.node_id;
+          if (!rid) continue;
+          const arr = byRelay.get(rid) || [];
+          arr.push(p.port);
+          byRelay.set(rid, arr);
+        }
+        let okTotal = 0;
+        let total = 0;
+        let lastErr = '';
+        for (const [rid, ports] of byRelay.entries()) {
+          const res = await apiFetch<{ results?: { port: number; error?: string }[] }>(
+            `/api/v1/nodes/${rid}/proxies/rotate`,
+            { method: 'POST', body: { ports, all: false, force, reason: 'hub-ui' } }
+          );
+          const items = res.results || [];
+          total += items.length;
+          okTotal += items.filter((r) => !r.error).length;
+          const errItem = items.find((r) => r.error);
+          if (errItem?.error) lastErr = errItem.error;
+        }
+        if (okTotal === 0 && lastErr) {
+          notify('err', lastErr);
+        } else {
+          notify('ok', `Đã xoay IPv6 thành công cho ${okTotal}/${total} Relay port`);
+        }
+        setSelectedKeys([]);
+        await loadAll();
+        return;
+      }
+
+      const ports = targetProxies.map((p) => p.port);
       const res = await apiFetch<{ results?: { port: number; error?: string }[] } & Partial<AsyncRotateResponse>>(
         `/api/v1/nodes/${nodeId}/proxies/rotate`,
         {
@@ -289,13 +474,18 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
       );
       if (res.accepted) {
         notify('ok', res.message || `Đã gửi lệnh xoay nền VPN cho ${res.ports?.length ?? 0} port (đang cập nhật Exit IP...)`);
-        setSelectedPorts([]);
+        setSelectedKeys([]);
         window.setTimeout(() => void loadAll(), 2000);
       } else {
         const list = res.results || [];
         const okCount = list.filter((r) => !r.error).length;
-        notify('ok', `Đã xoay IPv6 thành công cho ${okCount}/${list.length} port (<5ms, 0 ảnh hưởng port khác)`);
-        setSelectedPorts([]);
+        const firstErr = list.find((r) => r.error)?.error;
+        if (okCount === 0 && firstErr) {
+          notify('err', firstErr);
+        } else {
+          notify('ok', `Đã xoay IPv6 thành công cho ${okCount}/${list.length} port (<5ms, 0 ảnh hưởng port khác)`);
+        }
+        setSelectedKeys([]);
         await loadAll();
       }
     } catch (err) {
@@ -470,16 +660,27 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
     return v > 0 ? `Ngắt ${v}p` : '';
   };
 
-  const handleDeletePorts = async (ports: number[]) => {
-    if (!confirm(`Xóa ${ports.length} proxy port (${ports.join(', ')})?`)) return;
+  const handleDeleteProxies = async (targetProxies: HubMirrorProxy[]) => {
+    if (targetProxies.length === 0) return;
+    const portListStr = targetProxies.map((p) => p.port).join(', ');
+    if (!confirm(`Xóa ${targetProxies.length} proxy port (${portListStr})?`)) return;
     setBusy(true);
     try {
-      await apiFetch(`/api/v1/nodes/${nodeId}/proxies/delete`, {
-        method: 'POST',
-        body: { ports, force: true },
-      });
-      notify('ok', `Đã xóa ${ports.length} proxy`);
-      setSelectedPorts([]);
+      const byNode = new Map<string, number[]>();
+      for (const p of targetProxies) {
+        const nid = p.node_id || nodeId;
+        const arr = byNode.get(nid) || [];
+        arr.push(p.port);
+        byNode.set(nid, arr);
+      }
+      for (const [nid, ports] of byNode.entries()) {
+        await apiFetch(`/api/v1/nodes/${nid}/proxies/delete`, {
+          method: 'POST',
+          body: { ports, force: true },
+        });
+      }
+      notify('ok', `Đã xóa ${targetProxies.length} proxy`);
+      setSelectedKeys([]);
       await loadAll();
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Xóa thất bại');
@@ -542,12 +743,13 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
     }
   };
 
-  const handleIssueRotateLink = async (port: number) => {
+  const handleIssueRotateLink = async (p: HubMirrorProxy) => {
     try {
-      const res = await apiFetch<{ url: string; post_url: string }>(`/api/v1/nodes/${nodeId}/proxies/${port}/rotate-link`, {
+      const ownerNodeId = p.node_id || nodeId;
+      const res = await apiFetch<{ url: string; post_url: string }>(`/api/v1/nodes/${ownerNodeId}/proxies/${p.port}/rotate-link`, {
         method: 'POST',
       });
-      setRotateLinkInfo({ port, url: res.url, post_url: res.post_url });
+      setRotateLinkInfo({ port: p.port, url: res.url, post_url: res.post_url });
       await loadAll();
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Không tạo được Quick Rotate Link');
@@ -647,6 +849,8 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
     onBack();
   };
 
+  const proxyKey = (p: HubMirrorProxy) => `${p.node_id || nodeId}:${p.port}`;
+
   const filtered = proxies.filter((p) => {
     if (!search.trim()) return true;
     const q = search.toLowerCase();
@@ -654,12 +858,14 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
       String(p.port).includes(q) ||
       p.username.toLowerCase().includes(q) ||
       p.egress_ip.toLowerCase().includes(q) ||
-      p.protocol.toLowerCase().includes(q)
+      p.protocol.toLowerCase().includes(q) ||
+      (p.relay_exit_node_name || '').toLowerCase().includes(q) ||
+      (p.node_name || '').toLowerCase().includes(q)
     );
   });
 
-  const toggleSelect = (port: number) => {
-    setSelectedPorts((prev) => (prev.includes(port) ? prev.filter((x) => x !== port) : [...prev, port]));
+  const toggleSelect = (key: string) => {
+    setSelectedKeys((prev) => (prev.includes(key) ? prev.filter((x) => x !== key) : [...prev, key]));
   };
 
   const totalPages = pageSize > 0 ? Math.max(1, Math.ceil(filtered.length / pageSize)) : 1;
@@ -667,14 +873,14 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   const visibleProxies =
     pageSize > 0 ? filtered.slice((safePage - 1) * pageSize, safePage * pageSize) : filtered;
   const allVisibleSelected =
-    visibleProxies.length > 0 && visibleProxies.every((p) => selectedPorts.includes(p.port));
+    visibleProxies.length > 0 && visibleProxies.every((p) => selectedKeys.includes(proxyKey(p)));
 
   const toggleSelectVisible = (checked: boolean) => {
-    const visibleSet = new Set(visibleProxies.map((p) => p.port));
+    const visibleSet = new Set(visibleProxies.map(proxyKey));
     if (checked) {
-      setSelectedPorts((prev) => Array.from(new Set([...prev, ...visibleProxies.map((p) => p.port)])));
+      setSelectedKeys((prev) => Array.from(new Set([...prev, ...visibleProxies.map(proxyKey)])));
     } else {
-      setSelectedPorts((prev) => prev.filter((p) => !visibleSet.has(p)));
+      setSelectedKeys((prev) => prev.filter((k) => !visibleSet.has(k)));
     }
   };
 
@@ -689,12 +895,18 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   };
 
   const handleCopyOne = async (p: HubMirrorProxy) => {
-    const fallbackHost = node ? (copyHostMode === 'fqdn' ? node.fqdn || node.ipv4_public : node.ipv4_public || node.fqdn) : '';
+    const fallbackHost =
+      node && node.node_kind !== 'exit'
+        ? copyHostMode === 'fqdn'
+          ? node.fqdn || node.ipv4_public
+          : node.ipv4_public || node.fqdn
+        : '';
     const line = formatProxyLine(p, copyFormat, copyHostMode, fallbackHost || '');
     const ok = await copyTextSafe(line);
     if (ok) {
-      setCopiedPort(p.port);
-      setTimeout(() => setCopiedPort((cur) => (cur === p.port ? null : cur)), 1500);
+      const k = proxyKey(p);
+      setCopiedKey(k);
+      setTimeout(() => setCopiedKey((cur) => (cur === k ? null : cur)), 1500);
       notify('ok', `Đã copy port ${p.port}: ${line}`);
     } else {
       notify('err', 'Không thể ghi vào clipboard');
@@ -703,7 +915,12 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
 
   const handleCopyMany = async (list: HubMirrorProxy[]) => {
     if (list.length === 0) return;
-    const fallbackHost = node ? (copyHostMode === 'fqdn' ? node.fqdn || node.ipv4_public : node.ipv4_public || node.fqdn) : '';
+    const fallbackHost =
+      node && node.node_kind !== 'exit'
+        ? copyHostMode === 'fqdn'
+          ? node.fqdn || node.ipv4_public
+          : node.ipv4_public || node.fqdn
+        : '';
     const text = list.map((p) => formatProxyLine(p, copyFormat, copyHostMode, fallbackHost || '')).join('\n');
     const ok = await copyTextSafe(text);
     if (ok) {
@@ -718,6 +935,47 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   }
 
   const isVPN = node.node_kind === 'vpn';
+  const isRelay = node.node_kind === 'relay';
+  const isExit = node.node_kind === 'exit';
+  const isNativeIPv6 = !isVPN && !isRelay && !isExit;
+
+  const selectedProxyList = proxies.filter((p) => selectedKeys.includes(proxyKey(p)));
+  const attachedPartnerIds = new Set(
+    relayAttachments.map((a) => (isRelay ? a.exit_node_id : a.relay_node_id))
+  );
+  const availablePartners = allNodes.filter((n) =>
+    isRelay ? n.node_kind === 'exit' && !attachedPartnerIds.has(n.id) : n.node_kind === 'relay' && !attachedPartnerIds.has(n.id)
+  );
+  const selectableRelayPartners = allNodes.filter((n) => (isExit ? n.node_kind === 'relay' : n.node_kind === 'exit'));
+  const selectedExitForModal = isExit ? node : allNodes.find((n) => n.id === relayPartnerId);
+
+  const relayStateBadge = (state?: string, transport?: string) => {
+    const isUp = state === 'online';
+    return (
+      <span className="inline-flex items-center gap-1">
+        <span
+          className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase border ${
+            isUp
+              ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+              : 'bg-amber-500/15 border-amber-500/30 text-amber-300'
+          }`}
+        >
+          {isUp ? 'online' : 'exit offline'}
+        </span>
+        {isUp && transport && (
+          <span
+            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase border ${
+              transport === 'quic'
+                ? 'bg-cyan-500/15 border-cyan-500/30 text-cyan-300'
+                : 'bg-indigo-500/15 border-indigo-500/30 text-indigo-300'
+            }`}
+          >
+            {transport}
+          </span>
+        )}
+      </span>
+    );
+  };
 
   const vpnStateBadge = (state?: string) => {
     switch (state) {
@@ -818,10 +1076,20 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                   className={`rounded px-2 py-0.5 text-[11px] font-semibold uppercase ${
                     isVPN
                       ? 'bg-violet-500/15 text-violet-300 border border-violet-500/30'
+                      : isRelay
+                      ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'
+                      : isExit
+                      ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
                       : 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
                   }`}
                 >
-                  {isVPN ? 'VPN Geo-IPv4' : 'IPv6'}
+                  {isVPN
+                    ? 'VPN Geo-IPv4'
+                    : isRelay
+                    ? 'Relay (Node hỗ trợ)'
+                    : isExit
+                    ? `NAT Exit · ${(node.os_type || 'OS').toUpperCase()}`
+                    : 'IPv6'}
                 </span>
                 <span
                   className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${
@@ -841,32 +1109,55 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
             )}
             <p className="text-xs text-slate-400 font-mono mt-0.5">
               ID: {node.id} · Driver: {node.driver}
-              {isVPN ? ` (${node.singbox_version || '1.14.x'})` : ''} · IPv4: {node.ipv4_public || '—'}
-              {!isVPN ? ` · Subnet: ${node.ipv6_subnet || '—'}` : ` · Leases: ${vpnLeases.length}`} · Rev: #{node.last_applied_rev}
+              {isVPN ? ` (${node.singbox_version || '1.14.x'})` : ''}
+              {isRelay
+                ? ` · Tunnel: ${node.relay_public_addr || node.relay_listen_addr || ':8443'} (QUIC+TCP) · Exits: ${node.connected_exit_count || 0}`
+                : isExit
+                ? ` · ${node.os_type || 'os'}/${node.arch || 'amd64'} · NIC: ${node.iface || 'auto'} · IPv4: ${node.ipv4_public || node.ipv4_lan || 'NAT'}${
+                    node.ipv6_subnet ? ` · ${node.ipv6_subnet}` : ''
+                  }`
+                : ` · IPv4: ${node.ipv4_public || '—'}${!isVPN ? ` · Subnet: ${node.ipv6_subnet || '—'}` : ` · Leases: ${vpnLeases.length}`}`}
+              {!isExit ? ` · Rev: #${node.last_applied_rev}` : ''}
             </p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            onClick={() => void handleSync()}
-            disabled={!node.online || busy}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 px-3 py-2 text-xs text-slate-200 cursor-pointer"
-          >
-            <RefreshCw className="h-3.5 w-3.5" /> Sync
-          </button>
-          <button
-            onClick={() => void handleLoadLogs()}
-            disabled={!node.online}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 px-3 py-2 text-xs text-slate-200 cursor-pointer"
-          >
-            Lịch sử xoay
-          </button>
-          <button
-            onClick={() => void handleGenerateRestore()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 px-3 py-2 text-xs text-amber-300 cursor-pointer"
-          >
-            <KeyRound className="h-3.5 w-3.5" /> Restore Token
-          </button>
+          {!isExit && (
+            <button
+              onClick={() => void handleSync()}
+              disabled={!node.online || busy}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 px-3 py-2 text-xs text-slate-200 cursor-pointer"
+            >
+              <RefreshCw className="h-3.5 w-3.5" /> Sync
+            </button>
+          )}
+          {isExit && (
+            <button
+              onClick={() => void handleProbeExit()}
+              disabled={!node.online || probingExit}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 disabled:opacity-40 px-3 py-2 text-xs text-emerald-300 cursor-pointer"
+            >
+              <Radio className={`h-3.5 w-3.5 ${probingExit ? 'animate-spin' : ''}`} />
+              {probingExit ? 'Đang kiểm tra...' : 'Kiểm tra IPv6 ngay'}
+            </button>
+          )}
+          {(isNativeIPv6 || isVPN) && (
+            <>
+              <button
+                onClick={() => void handleLoadLogs()}
+                disabled={!node.online}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 px-3 py-2 text-xs text-slate-200 cursor-pointer"
+              >
+                Lịch sử xoay
+              </button>
+              <button
+                onClick={() => void handleGenerateRestore()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 px-3 py-2 text-xs text-amber-300 cursor-pointer"
+              >
+                <KeyRound className="h-3.5 w-3.5" /> Restore Token
+              </button>
+            </>
+          )}
           <button
             onClick={() => void handleDeleteNode()}
             className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 px-3 py-2 text-xs text-rose-300 cursor-pointer"
@@ -878,7 +1169,8 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
 
       <Toast message={msg} onClose={() => setMsg(null)} />
 
-      {/* Node Config Cards: DNS + Quota */}
+      {/* Node Config Cards: DNS + Quota (hidden on NAT Exit Node) */}
+      {!isExit && (
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <form onSubmit={handleSaveDNS} className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
           <div className="flex items-center gap-2 text-sm font-semibold text-white">
@@ -965,8 +1257,260 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
           )}
         </form>
       </div>
+      )}
 
-      {/* Node Default Rotation & Idle Auto-Sleep Settings */}
+      {/* Relay Node <-> NAT Exit Attachments Card */}
+      {isRelay && (
+        <div className="rounded-xl border border-cyan-500/30 bg-slate-900/70 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-semibold text-white">
+              <Network className="h-4 w-4 text-cyan-400" />
+              NAT Exit Nodes đang gắn kết ({relayAttachments.length})
+            </div>
+            <span className="text-[11px] font-mono text-cyan-300">
+              Dual-Stack Tunnel: {node.relay_public_addr || node.relay_listen_addr || '0.0.0.0:8443'} (QUIC UDP + TLS/TCP)
+            </span>
+          </div>
+
+          {relayAttachments.length === 0 ? (
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-3 text-xs text-slate-400">
+              Chưa có NAT Exit Node (Windows/Linux sau router) nào gắn vào Relay này. Chọn Exit Node bên dưới hoặc cài Exit mới với Relay này.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              {relayAttachments.map((att) => {
+                const exitObj = allNodes.find((n) => n.id === att.exit_node_id);
+                return (
+                  <div
+                    key={att.id}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2.5"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Laptop className="h-3.5 w-3.5 text-amber-300 shrink-0" />
+                        <span className="text-xs font-semibold text-white truncate">
+                          {att.exit_node_name || att.exit_node_id}
+                        </span>
+                        {att.connected ? (
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase border ${
+                              att.transport === 'quic'
+                                ? 'bg-cyan-500/15 border-cyan-500/30 text-cyan-300'
+                                : 'bg-indigo-500/15 border-indigo-500/30 text-indigo-300'
+                            }`}
+                          >
+                            {att.transport || 'connected'}
+                            {att.latency_ms ? ` · ${att.latency_ms}ms` : ''}
+                          </span>
+                        ) : (
+                          <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
+                            {att.exit_online ? 'đang bắt tay...' : 'chưa kết nối'}
+                          </span>
+                        )}
+                        {exitObj && (
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                              exitObj.ipv6_multi_ready
+                                ? 'bg-emerald-500/15 text-emerald-300'
+                                : 'bg-slate-800 text-slate-400'
+                            }`}
+                          >
+                            {exitObj.ipv6_multi_ready ? 'Đa IPv6 ✓' : 'IPv4 Only'}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] font-mono text-slate-400 mt-0.5 truncate">
+                        {exitObj
+                          ? `${(exitObj.os_type || '').toUpperCase()} · ${exitObj.ipv6_subnet || exitObj.ipv4_public || exitObj.ipv4_lan || 'NAT'}`
+                          : att.exit_node_id}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        void handleDetachPartner(node.id, att.exit_node_id, att.exit_node_name || att.exit_node_id)
+                      }
+                      title="Gỡ liên kết & ngắt tunnel ngay"
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-2 py-1 text-[11px] text-rose-300 cursor-pointer shrink-0"
+                    >
+                      <Unlink className="h-3 w-3" /> Gỡ
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {availablePartners.length > 0 && (
+            <form onSubmit={handleAttachPartner} className="flex flex-wrap items-center gap-2 pt-1">
+              <select
+                value={attachPartnerId}
+                onChange={(e) => setAttachPartnerId(e.target.value)}
+                className="flex-1 min-w-52 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+              >
+                <option value="">-- Chọn NAT Exit Node để gắn vào Relay này --</option>
+                {availablePartners.map((ex) => (
+                  <option key={ex.id} value={ex.id}>
+                    {ex.name} ({(ex.os_type || 'os').toUpperCase()} · {ex.ipv6_multi_ready ? 'Đa IPv6' : 'IPv4 Only'} · {ex.online ? 'Online' : 'Offline'})
+                  </option>
+                ))}
+              </select>
+              <button
+                type="submit"
+                disabled={!attachPartnerId || busy}
+                className="rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 px-3 py-1.5 text-xs font-semibold text-white cursor-pointer"
+              >
+                + Gắn Exit Node
+              </button>
+            </form>
+          )}
+        </div>
+      )}
+
+      {/* NAT Exit Node Capabilities + Assigned Relay Cards */}
+      {isExit && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="rounded-xl border border-amber-500/30 bg-slate-900/70 p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <Laptop className="h-4 w-4 text-amber-400" />
+                Năng lực mạng NAT Exit ({(node.os_type || 'OS').toUpperCase()}/{node.arch || 'amd64'})
+              </div>
+              <span
+                className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold border ${
+                  node.ipv6_multi_ready
+                    ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                    : 'bg-amber-500/15 border-amber-500/30 text-amber-300'
+                }`}
+              >
+                {node.ipv6_multi_ready ? 'Đa IPv6 sẵn sàng ✓' : 'Chỉ IPv4 (1 IP mạng nhà)'}
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-2 text-xs font-mono bg-slate-950/60 border border-slate-800 rounded-lg p-3">
+              <div>
+                <span className="text-slate-400 font-sans">Driver:</span>{' '}
+                <span className="text-slate-200">{node.driver || '—'}</span>
+              </div>
+              <div>
+                <span className="text-slate-400 font-sans">Card mạng (NIC):</span>{' '}
+                <span className="text-slate-200">{node.iface || 'auto'}</span>
+              </div>
+              <div>
+                <span className="text-slate-400 font-sans">IPv4 (Public / LAN):</span>{' '}
+                <span className="text-slate-200">{node.ipv4_public || node.ipv4_lan || 'NAT'}</span>
+              </div>
+              <div>
+                <span className="text-slate-400 font-sans">IPv6 Subnet:</span>{' '}
+                <span className="text-emerald-300">{node.ipv6_subnet || 'Không có /64'}</span>
+              </div>
+              {node.ipv6_base && (
+                <div className="col-span-2 truncate">
+                  <span className="text-slate-400 font-sans">IPv6 Base:</span>{' '}
+                  <span className="text-slate-200">{node.ipv6_base}</span>
+                </div>
+              )}
+            </div>
+            {!node.ipv6_multi_ready && node.ipv6_multi_reason && (
+              <div className="text-[11px] text-amber-200/90 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2">
+                <strong>Lý do chưa tạo được nhiều IPv6:</strong> {node.ipv6_multi_reason}
+              </div>
+            )}
+            <div className="text-[11px] text-slate-400">
+              Máy NAT Exit mở <strong>0 port inbound</strong> trên router, bảo vệ LAN nội bộ (<code>192.168.x.x</code> / router) bằng SSRFGuard &amp; chặn SMTP port 25.
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-cyan-500/30 bg-slate-900/70 p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <Network className="h-4 w-4 text-cyan-400" />
+                Relay Node hỗ trợ ({relayAttachments.length})
+              </div>
+              <span className="text-[11px] text-slate-400">Tự ưu tiên QUIC UDP → fallback TCP</span>
+            </div>
+
+            {relayAttachments.length === 0 ? (
+              <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-3 text-xs text-slate-400">
+                Máy này chưa gắn Relay Node nào. Chọn 1 Relay Node bên dưới để mở đường hầm trung chuyển proxy.
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {relayAttachments.map((att) => (
+                  <div
+                    key={att.id}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-semibold text-white truncate">
+                          {att.relay_node_name || att.relay_node_id}
+                        </span>
+                        {att.connected ? (
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase border ${
+                              att.transport === 'quic'
+                                ? 'bg-cyan-500/15 border-cyan-500/30 text-cyan-300'
+                                : 'bg-indigo-500/15 border-indigo-500/30 text-indigo-300'
+                            }`}
+                          >
+                            {att.transport || 'connected'}
+                            {att.latency_ms ? ` · ${att.latency_ms}ms` : ''}
+                          </span>
+                        ) : (
+                          <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
+                            chưa kết nối
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] font-mono text-slate-400 truncate">
+                        {att.relay_public_addr || att.relay_node_id}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        void handleDetachPartner(att.relay_node_id, node.id, att.relay_node_name || att.relay_node_id)
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-2 py-1 text-[11px] text-rose-300 cursor-pointer shrink-0"
+                    >
+                      <Unlink className="h-3 w-3" /> Gỡ
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {availablePartners.length > 0 && (
+              <form onSubmit={handleAttachPartner} className="flex items-center gap-2">
+                <select
+                  value={attachPartnerId}
+                  onChange={(e) => setAttachPartnerId(e.target.value)}
+                  className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                >
+                  <option value="">-- Gắn thêm Relay Node --</option>
+                  {availablePartners.map((rl) => (
+                    <option key={rl.id} value={rl.id}>
+                      {rl.name} ({rl.relay_public_addr || rl.ipv4_public} · {rl.online ? 'Online' : 'Offline'})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="submit"
+                  disabled={!attachPartnerId || busy}
+                  className="rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 px-3 py-1.5 text-xs font-semibold text-white cursor-pointer"
+                >
+                  + Gắn Relay
+                </button>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Node Default Rotation & Idle Auto-Sleep Settings (IPv6 & VPN only) */}
+      {(isNativeIPv6 || isVPN) && (
       <form
         onSubmit={handleSaveNodeDefaults}
         className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3"
@@ -1048,6 +1592,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
           </div>
         )}
       </form>
+      )}
 
       {/* Proxies Action Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1081,7 +1626,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
               </option>
             ))}
           </select>
-          {node.fqdn && (
+          {(node.fqdn || isExit) && (
             <select
               value={copyHostMode}
               onChange={(e) => handleChangeCopyHostMode(e.target.value as ProxyHostMode)}
@@ -1095,34 +1640,35 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {selectedPorts.length > 0 ? (
+          {selectedKeys.length > 0 ? (
             <>
               <button
-                onClick={() => {
-                  const selSet = new Set(selectedPorts);
-                  void handleCopyMany(proxies.filter((p) => selSet.has(p.port)));
-                }}
+                onClick={() => void handleCopyMany(selectedProxyList)}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600/90 hover:bg-emerald-500 px-3 py-2 text-xs font-semibold text-white cursor-pointer"
               >
-                <Copy className="h-3.5 w-3.5" /> Copy {selectedPorts.length} proxy
+                <Copy className="h-3.5 w-3.5" /> Copy {selectedKeys.length} proxy
               </button>
               <button
-                onClick={() => void handleRotate(selectedPorts, false, false)}
-                disabled={!node.online || busy}
+                onClick={() => void handleRotate(selectedProxyList, false, false)}
+                disabled={(!node.online && !isExit) || busy}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-40 px-3 py-2 text-xs font-semibold text-white cursor-pointer"
               >
-                <RotateCw className="h-3.5 w-3.5" /> Xoay {selectedPorts.length} port
+                <RotateCw className="h-3.5 w-3.5" /> Xoay {selectedKeys.length} port
               </button>
-              {!isVPN && (
+              {isNativeIPv6 && (
                 <select
                   value=""
                   disabled={!node.online || busy}
                   onChange={(e) => {
-                    if (e.target.value) void handleBulkEgressMode(selectedPorts, e.target.value);
+                    if (e.target.value)
+                      void handleBulkEgressMode(
+                        selectedProxyList.map((p) => p.port),
+                        e.target.value
+                      );
                   }}
                   className="rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-2 text-xs font-semibold text-indigo-200 disabled:opacity-40 cursor-pointer"
                 >
-                  <option value="">Đổi mode ({selectedPorts.length})...</option>
+                  <option value="">Đổi mode ({selectedKeys.length})...</option>
                   <option value="64">-64 (IPv6 → IPv4)</option>
                   <option value="6">-6 (IPv6 thuần)</option>
                   <option value="4">-4 (IPv4 thuần)</option>
@@ -1130,11 +1676,11 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                 </select>
               )}
               <button
-                onClick={() => void handleDeletePorts(selectedPorts)}
-                disabled={!node.online || busy}
+                onClick={() => void handleDeleteProxies(selectedProxyList)}
+                disabled={(!node.online && !isExit) || busy}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-40 px-3 py-2 text-xs font-semibold text-white cursor-pointer"
               >
-                <Trash2 className="h-3.5 w-3.5" /> Xóa {selectedPorts.length}
+                <Trash2 className="h-3.5 w-3.5" /> Xóa {selectedKeys.length}
               </button>
             </>
           ) : (
@@ -1155,20 +1701,27 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
             <RotateCw className="h-3.5 w-3.5" /> Xoay tất cả
           </button>
           <button
-            onClick={() => (isVPN ? openCreateVPNModal() : setShowBulk(true))}
+            onClick={() =>
+              isVPN
+                ? openCreateVPNModal()
+                : isRelay || isExit
+                ? openCreateRelayModal()
+                : setShowBulk(true)
+            }
             disabled={!node.online}
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 px-3.5 py-2 text-xs font-semibold text-white cursor-pointer"
           >
-            <Plus className="h-3.5 w-3.5" /> {isVPN ? 'Tạo VPN Proxy' : 'Tạo Proxy'}
+            <Plus className="h-3.5 w-3.5" />{' '}
+            {isVPN ? 'Tạo VPN Proxy' : isRelay ? 'Tạo Relay Proxy' : isExit ? 'Tạo Proxy qua Relay' : 'Tạo Proxy'}
           </button>
         </div>
       </div>
 
-      {allVisibleSelected && filtered.length > visibleProxies.length && selectedPorts.length < filtered.length && (
+      {allVisibleSelected && filtered.length > visibleProxies.length && selectedKeys.length < filtered.length && (
         <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3.5 py-2 text-xs text-sky-200 flex items-center justify-between">
-          <span>Đã chọn {selectedPorts.length} proxy trên trang hiện tại.</span>
+          <span>Đã chọn {selectedKeys.length} proxy trên trang hiện tại.</span>
           <button
-            onClick={() => setSelectedPorts(filtered.map((p) => p.port))}
+            onClick={() => setSelectedKeys(filtered.map(proxyKey))}
             className="font-semibold underline hover:text-white cursor-pointer"
           >
             Chọn tất cả {filtered.length} proxy đang lọc
@@ -1189,10 +1742,10 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                     onChange={(e) => toggleSelectVisible(e.target.checked)}
                   />
                 </th>
-                <th className="px-3 py-3">Port</th>
+                <th className="px-3 py-3">{isExit ? 'Relay Endpoint' : 'Port'}</th>
                 <th className="px-3 py-3">Giao thức</th>
                 <th className="px-3 py-3">Tài khoản</th>
-                <th className="px-3 py-3">Egress IP (Gen)</th>
+                <th className="px-3 py-3">{isRelay || isExit ? 'Egress / Tunnel' : 'Egress IP (Gen)'}</th>
                 <th className="px-3 py-3">Conns / Traffic</th>
                 <th className="px-3 py-3 text-right">Thao tác</th>
               </tr>
@@ -1201,20 +1754,37 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
               {visibleProxies.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="px-4 py-8 text-center text-slate-400">
-                    Chưa có proxy nào trên Node này. Nhấn <strong>Tạo Proxy</strong> để cấp phát.
+                    Chưa có proxy nào trên Node này. Nhấn{' '}
+                    <strong>{isVPN ? 'Tạo VPN Proxy' : isRelay ? 'Tạo Relay Proxy' : isExit ? 'Tạo Proxy qua Relay' : 'Tạo Proxy'}</strong>{' '}
+                    để cấp phát.
                   </td>
                 </tr>
               ) : (
-                visibleProxies.map((p) => (
-                  <tr key={p.port} className="hover:bg-slate-800/30">
+                visibleProxies.map((p) => {
+                  const rowKey = proxyKey(p);
+                  const isRowRelay = isRelay || isExit || p.backend === 'relay';
+                  const rowOwnerOnline = isExit ? p.node_online : node.online;
+                  return (
+                  <tr key={rowKey} className="hover:bg-slate-800/30">
                     <td className="px-3 py-2.5">
                       <input
                         type="checkbox"
-                        checked={selectedPorts.includes(p.port)}
-                        onChange={() => toggleSelect(p.port)}
+                        checked={selectedKeys.includes(rowKey)}
+                        onChange={() => toggleSelect(rowKey)}
                       />
                     </td>
-                    <td className="px-3 py-2.5 font-mono font-semibold text-white">{p.port}</td>
+                    <td className="px-3 py-2.5 font-mono font-semibold text-white">
+                      {isExit ? (
+                        <div>
+                          <div>{p.node_ipv4 || p.node_fqdn || '—'}:{p.port}</div>
+                          <div className="text-[10px] font-sans font-normal text-cyan-300">
+                            qua {p.node_name || p.node_id}
+                          </div>
+                        </div>
+                      ) : (
+                        p.port
+                      )}
+                    </td>
                     <td className="px-3 py-2.5">
                       <span className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-sky-300 uppercase">
                         {p.protocol}
@@ -1254,6 +1824,28 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                               {p.last_error}
                             </div>
                           )}
+                        </div>
+                      ) : isRowRelay ? (
+                        <div className="space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {relayStateBadge(p.relay_state, p.relay_transport)}
+                            <span>{p.egress_ip || 'IPv4 mạng nhà'}</span>
+                            {p.latency_ms ? <span className="text-[10px] text-slate-400">{p.latency_ms}ms</span> : null}
+                          </div>
+                          <div className="text-[10px] text-slate-400 flex flex-wrap items-center gap-1.5 font-sans">
+                            <span className="font-mono text-indigo-300">
+                              -{getProxyEgressMode(p)} ({p.egress_family})
+                            </span>
+                            <span>· gen #{p.generation}</span>
+                            {!isExit && (
+                              <span className="text-amber-300">
+                                → {p.relay_exit_node_name || p.relay_exit_node_id}
+                              </span>
+                            )}
+                            {p.auto_rotate_min > 0 && (
+                              <span className="text-sky-300">· tự xoay {p.auto_rotate_min}p</span>
+                            )}
+                          </div>
                         </div>
                       ) : (
                         <>
@@ -1296,22 +1888,24 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                           title={`Copy proxy (${copyFormat})`}
                           className="rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 p-1.5 text-emerald-300 cursor-pointer"
                         >
-                          {copiedPort === p.port ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                          {copiedKey === rowKey ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
                         </button>
-                        {copiedPort === p.port && (
+                        {copiedKey === rowKey && (
                           <span className="pointer-events-none absolute -top-8 left-1/2 -translate-x-1/2 rounded bg-emerald-600 px-2 py-0.5 text-[10px] font-semibold text-white shadow-lg whitespace-nowrap">
                             Đã copy!
                           </span>
                         )}
                       </span>
-                      <button
-                        onClick={() => void openPortSettings(p)}
-                        disabled={!node.online || busy}
-                        title={isVPN ? 'Cài đặt xoay IP, tự ngắt VPN & đổi Geo' : 'Cài đặt tự xoay IP cho port'}
-                        className="rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 p-1.5 text-violet-300 cursor-pointer"
-                      >
-                        <SlidersHorizontal className="h-3.5 w-3.5" />
-                      </button>
+                      {!isRowRelay && (
+                        <button
+                          onClick={() => void openPortSettings(p)}
+                          disabled={!node.online || busy}
+                          title={isVPN ? 'Cài đặt xoay IP, tự ngắt VPN & đổi Geo' : 'Cài đặt tự xoay IP cho port'}
+                          className="rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 p-1.5 text-violet-300 cursor-pointer"
+                        >
+                          <SlidersHorizontal className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                       {(isVPN || p.backend === 'vpn') && p.vpn_provider !== 'microwarp' && (
                         <button
                           onClick={() => void handleToggleSleep(p)}
@@ -1325,31 +1919,41 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                         </button>
                       )}
                       <button
-                        onClick={() => void handleRotate([p.port], false, false)}
-                        disabled={!node.online || busy}
-                        title={isVPN ? 'Đổi IP VPN (theo chiến lược xoay của port)' : 'Xoay IPv6 (<5ms)'}
+                        onClick={() => void handleRotate([p], false, false)}
+                        disabled={!rowOwnerOnline || busy || (isRowRelay && p.egress_family === 'ipv4')}
+                        title={
+                          isVPN
+                            ? 'Đổi IP VPN (theo chiến lược xoay của port)'
+                            : isRowRelay
+                            ? p.egress_family === 'ipv4'
+                              ? 'Slot IPv4 chỉ có 1 IP mạng nhà, không xoay IPv6'
+                              : 'Xoay IPv6 mới trên máy NAT Exit (giữ nguyên Relay port)'
+                            : 'Xoay IPv6 (<5ms)'
+                        }
                         className="rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 p-1.5 text-sky-300 cursor-pointer"
                       >
                         <RotateCw className="h-3.5 w-3.5" />
                       </button>
                       <button
-                        onClick={() => void handleIssueRotateLink(p.port)}
+                        onClick={() => void handleIssueRotateLink(p)}
                         title="Tạo Quick Rotate Link"
                         className="rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 p-1.5 text-amber-300 cursor-pointer"
                       >
                         <Link2 className="h-3.5 w-3.5" />
                       </button>
+                      {!isRowRelay && (
+                        <button
+                          onClick={() => void handleCheck(p.port)}
+                          disabled={!node.online || busy}
+                          title="Kiểm tra 2 chiều (Egress + Reachability)"
+                          className="rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 p-1.5 text-emerald-300 cursor-pointer"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                       <button
-                        onClick={() => void handleCheck(p.port)}
-                        disabled={!node.online || busy}
-                        title="Kiểm tra 2 chiều (Egress + Reachability)"
-                        className="rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 p-1.5 text-emerald-300 cursor-pointer"
-                      >
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        onClick={() => void handleDeletePorts([p.port])}
-                        disabled={!node.online || busy}
+                        onClick={() => void handleDeleteProxies([p])}
+                        disabled={!rowOwnerOnline || busy}
                         title="Xóa port"
                         className="rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 p-1.5 text-rose-400 cursor-pointer"
                       >
@@ -1357,7 +1961,8 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                       </button>
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -1407,6 +2012,200 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
           </div>
         )}
       </div>
+
+      {/* Create Relay Proxy Modal (Relay Node & NAT Exit Node) */}
+      {showCreateRelay && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 overflow-y-auto">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl space-y-4">
+            <h3 className="text-lg font-bold text-white">
+              {isExit ? `Tạo Proxy qua Relay từ ${node.name}` : `Tạo Relay Proxy trên ${node.name}`}
+            </h3>
+            {selectableRelayPartners.length === 0 ? (
+              <div className="space-y-4">
+                <p className="text-sm text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg p-3">
+                  {isExit
+                    ? 'Chưa có Relay Node nào trên Hub. Hãy cài đặt ít nhất 1 Relay Node (VPS public) trước.'
+                    : 'Chưa có NAT Exit Node (máy Windows/Linux) nào trên Hub. Hãy cài đặt ít nhất 1 NAT Exit Node trước.'}
+                </p>
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setShowCreateRelay(false)}
+                    className="rounded-lg bg-slate-800 px-4 py-2 text-xs text-white cursor-pointer"
+                  >
+                    Đóng
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <form onSubmit={handleCreateRelayProxies} className="space-y-3">
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">
+                    {isExit ? 'Relay Node mở port public (VPS hỗ trợ) *' : 'NAT Exit Node (máy đích Windows/Linux) *'}
+                  </label>
+                  <select
+                    required
+                    value={relayPartnerId}
+                    onChange={(e) => {
+                      const id = e.target.value;
+                      setRelayPartnerId(id);
+                      if (!isExit) {
+                        const ex = allNodes.find((n) => n.id === id);
+                        setRelayEgressMode(ex?.ipv6_multi_ready ? '64' : '4');
+                      }
+                    }}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  >
+                    {selectableRelayPartners.map((partner) => (
+                      <option key={partner.id} value={partner.id}>
+                        {partner.name} ·{' '}
+                        {isExit
+                          ? `${partner.relay_public_addr || partner.ipv4_public} · ${partner.online ? 'Online' : 'Offline'}`
+                          : `${(partner.os_type || 'os').toUpperCase()} · ${
+                              partner.ipv6_multi_ready ? 'Đa IPv6 ✓' : 'IPv4 Only'
+                            } · ${partner.online ? 'Online' : 'Offline'}`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {selectedExitForModal && (
+                  <div
+                    className={`rounded-lg border px-3 py-2 text-[11px] ${
+                      selectedExitForModal.ipv6_multi_ready
+                        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                        : 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+                    }`}
+                  >
+                    {selectedExitForModal.ipv6_multi_ready
+                      ? `Máy đích "${selectedExitForModal.name}" hỗ trợ Đa IPv6 (${selectedExitForModal.ipv6_subnet || '/64'}) — mỗi port sẽ có 1 địa chỉ IPv6 riêng biệt và xoay được độc lập.`
+                      : `Máy đích "${selectedExitForModal.name}" hiện ở chế độ IPv4 Only (${selectedExitForModal.ipv6_multi_reason || 'chưa có /64'}) — các port sẽ ra Internet bằng IPv4 mạng nhà của máy đích.`}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Số lượng port</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={500}
+                      value={relayCount}
+                      onChange={(e) => setRelayCount(Math.max(1, Number(e.target.value) || 1))}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Giao thức</label>
+                    <select
+                      value={relayProto}
+                      onChange={(e) => setRelayProto(e.target.value)}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                    >
+                      <option value="mixed">Mixed (SOCKS5 + HTTP)</option>
+                      <option value="socks5">SOCKS5</option>
+                      <option value="http">HTTP/HTTPS</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Chế độ Egress trên máy đích</label>
+                    <select
+                      value={relayEgressMode}
+                      onChange={(e) => setRelayEgressMode(e.target.value as '64' | '6' | '4' | '46')}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                    >
+                      <option value="64" disabled={!selectedExitForModal?.ipv6_multi_ready}>
+                        -64 — Ưu tiên IPv6 riêng, fallback IPv4
+                      </option>
+                      <option value="6" disabled={!selectedExitForModal?.ipv6_multi_ready}>
+                        -6 — IPv6 riêng thuần
+                      </option>
+                      <option value="4">-4 — IPv4 mạng nhà</option>
+                      <option value="46" disabled={!selectedExitForModal?.ipv6_multi_ready}>
+                        -46 — Ưu tiên IPv4, fallback IPv6
+                      </option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Cách sinh IPv6</label>
+                    <select
+                      value={relayIPv6Mode}
+                      disabled={relayEgressMode === '4'}
+                      onChange={(e) => setRelayIPv6Mode(e.target.value as 'random' | 'sequential')}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white disabled:opacity-40"
+                    >
+                      <option value="random">Random (khuyên dùng)</option>
+                      <option value="sequential">Sequential</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Tiền tố Username</label>
+                    <input
+                      type="text"
+                      value={relayUser}
+                      onChange={(e) => setRelayUser(e.target.value)}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Tự xoay IPv6 (phút, 0 = tắt)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      disabled={relayEgressMode === '4'}
+                      value={relayAutoRot}
+                      onChange={(e) => setRelayAutoRot(Math.max(0, Number(e.target.value) || 0))}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white disabled:opacity-40"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Mật khẩu chung (để trống nếu tự sinh)</label>
+                  <input
+                    type="text"
+                    disabled={relayRandPass}
+                    value={relayPass}
+                    onChange={(e) => setRelayPass(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white disabled:opacity-40"
+                  />
+                  <label className="mt-2 inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={relayRandPass}
+                      onChange={(e) => setRelayRandPass(e.target.checked)}
+                    />
+                    Random mật khẩu riêng cho mỗi port
+                  </label>
+                </div>
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowCreateRelay(false)}
+                    className="rounded-lg border border-slate-700 px-4 py-2 text-xs text-slate-300 cursor-pointer"
+                  >
+                    Hủy
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={busy || !relayPartnerId}
+                    className="rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+                  >
+                    {busy ? 'Đang cấp phát...' : 'Tạo Relay Proxy'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Bulk Create Modal */}
       {showBulk && (

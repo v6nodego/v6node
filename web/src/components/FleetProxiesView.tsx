@@ -292,6 +292,13 @@ export const FleetProxiesView: React.FC = () => {
                             VPN · {p.vpn_state || 'starting'} · {p.vpn_location || p.vpn_provider}
                           </div>
                         )}
+                        {p.backend === 'relay' && (
+                          <div className="text-[10px] text-cyan-300 font-sans">
+                            RELAY{p.relay_transport ? ` · ${p.relay_transport.toUpperCase()}` : ''} ·{' '}
+                            {p.relay_state === 'online' ? 'online' : 'exit offline'} →{' '}
+                            {p.relay_exit_node_name || p.relay_exit_node_id}
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-2.5 text-slate-400">
                         {p.active_conns} conn · ↓{formatBytes(p.bytes_out)} ↑{formatBytes(p.bytes_in)}

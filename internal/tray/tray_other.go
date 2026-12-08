@@ -1,0 +1,13 @@
+//go:build !windows
+
+package tray
+
+import (
+	"context"
+	"errors"
+)
+
+// Run is only supported on Windows desktops.
+func Run(ctx context.Context, cb Callbacks) error {
+	return errors.New("system tray chỉ hỗ trợ trên Windows")
+}

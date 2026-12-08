@@ -1,0 +1,1344 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/google/uuid"
+
+	"v6node/internal/auth"
+	"v6node/internal/db"
+	"v6node/internal/model"
+	"v6node/internal/netmgr"
+	"v6node/internal/proxyengine"
+	"v6node/internal/relaytunnel"
+	"v6node/internal/tunnel"
+)
+
+// ExitConfig configures a NAT Exit Node daemon (`v6node exit-agent`) for Windows & Linux behind NAT routers.
+// Opens ZERO inbound firewall ports: dials outbound to Hub (WSS) and assigned Relay Node (QUIC UDP -> TCP fallback).
+type ExitConfig struct {
+	DataDir            string
+	SocketPath         string // Local control socket for Windows System Tray / CLI (e.g. tcp://127.0.0.1:18039)
+	DriverMode         string // auto | mock
+	Iface              string
+	IPv6Subnet         string
+	TransportMode      string // auto (QUIC -> TCP fallback) | quic | tcp
+	TCPPoolSize        int    // default 2
+	QUICProbeTimeout   time.Duration
+	HubURL             string
+	InsecureSkipVerify bool
+	AllowInsecureHub   bool
+	BlockPort25        bool
+	IdleTimeoutSec     int
+	GraceDrainSec      int
+	CleanupIPv6OnExit  bool // Remove managed IPv6 addresses from PC NIC on clean stop (default true)
+	Logger             *slog.Logger
+}
+
+// ExitTrayStatus is returned over the local control socket to the Windows System Tray Companion.
+type ExitTrayStatus struct {
+	NodeID          string                  `json:"node_id"`
+	NodeName        string                  `json:"node_name"`
+	HubURL          string                  `json:"hub_url"`
+	HubConnected    bool                    `json:"hub_connected"`
+	RelayConnected  bool                    `json:"relay_connected"`
+	RelayAddr       string                  `json:"relay_addr,omitempty"`
+	RelayTransport  string                  `json:"relay_transport,omitempty"`
+	RelayLastError  string                  `json:"relay_last_error,omitempty"`
+	SlotCount       int                     `json:"slot_count"`
+	ActiveConns     int64                   `json:"active_conns"`
+	BytesIn         int64                   `json:"bytes_in"`
+	BytesOut        int64                   `json:"bytes_out"`
+	Capabilities    netmgr.ExitCapabilities `json:"capabilities"`
+	DataDir         string                  `json:"data_dir"`
+	Version         string                  `json:"version"`
+}
+
+// ExitService runs on a Windows or Linux PC behind a NAT router with zero port forwarding.
+type ExitService struct {
+	cfg           ExitConfig
+	logger        *slog.Logger
+	repo          *db.NodeRepo
+	driver        netmgr.NetDriver
+	canManageIPv6 bool
+	initReason    string
+	reconciler    *netmgr.Reconciler
+	ssrf          *proxyengine.SSRFGuard
+	dialer        *proxyengine.EgressDialer
+	relayCli      *relaytunnel.Client
+	localToken    string
+
+	pubKey    ed25519.PublicKey
+	privKey   ed25519.PrivateKey
+	machineID string
+	bootID    string
+	startedAt time.Time
+
+	capsMu sync.RWMutex
+	caps   netmgr.ExitCapabilities
+
+	slotsMu sync.RWMutex
+	slots   map[string]model.ExitSlot
+
+	ipv4Mu     sync.RWMutex
+	ipv4Public string
+
+	activeConns atomic.Int64
+	bytesIn     atomic.Int64
+	bytesOut    atomic.Int64
+
+	tunnelMu     sync.RWMutex
+	tunnelCli    *tunnel.AgentClient
+	tunnelCancel context.CancelFunc
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+// NewExitService initializes a NAT Exit Node for Windows or Linux.
+func NewExitService(ctx context.Context, cfg ExitConfig) (*ExitService, error) {
+	if cfg.DataDir == "" {
+		if runtime.GOOS == "windows" {
+			cfg.DataDir = filepath.Join(os.Getenv("ProgramData"), "v6node-exit")
+			if cfg.DataDir == "v6node-exit" {
+				cfg.DataDir = `.v6node-exit-data`
+			}
+		} else {
+			cfg.DataDir = "/var/lib/v6node-exit"
+		}
+	}
+	if cfg.IdleTimeoutSec <= 0 {
+		cfg.IdleTimeoutSec = 300
+	}
+	if cfg.GraceDrainSec <= 0 {
+		cfg.GraceDrainSec = 10
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create exit data dir: %w", err)
+	}
+
+	repo, err := db.OpenNodeRepo(filepath.Join(cfg.DataDir, "exit.db"))
+	if err != nil {
+		return nil, err
+	}
+	pub, priv, err := auth.LoadOrCreateEd25519Key(filepath.Join(cfg.DataDir, "identity.key"))
+	if err != nil {
+		_ = repo.Close()
+		return nil, fmt.Errorf("exit identity key: %w", err)
+	}
+	if cfg.HubURL != "" {
+		_ = repo.SetMeta(ctx, "hub_url", strings.TrimRight(cfg.HubURL, "/"))
+	}
+
+	// Local control token (protects 127.0.0.1:18039 Tray Companion API)
+	localTok, err := loadOrCreateLocalToken(filepath.Join(cfg.DataDir, "local.token"))
+	if err != nil {
+		localTok, _ = auth.RandomTokenURL(24)
+	}
+
+	drv, canManage, initReason, err := netmgr.NewExitNetDriver(ctx, cfg.DriverMode, cfg.Iface, cfg.IPv6Subnet)
+	if err != nil {
+		_ = repo.Close()
+		return nil, fmt.Errorf("init exit net driver: %w", err)
+	}
+
+	// CRITICAL SECURITY: Always enable SSRFGuard on NAT Exit Node so proxy clients CANNOT access home LAN (192.168.x.x / router admin)!
+	ssrf := proxyengine.NewSSRFGuard(cfg.BlockPort25)
+	if cfg.DriverMode == model.DriverMock && os.Getenv("V6NODE_ALLOW_LOOPBACK_TEST") == "1" {
+		ssrf.SetAllowLoopbackForTests(true)
+	}
+	dialer := proxyengine.NewEgressDialer(ssrf, nil, drv.UsesFreebind())
+	if cfg.DriverMode == model.DriverMock {
+		dialer.MockLocalBypass = true
+	}
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	nodeID, _ := repo.GetMeta(ctx, "node_id")
+
+	s := &ExitService{
+		cfg:           cfg,
+		logger:        cfg.Logger,
+		repo:          repo,
+		driver:        drv,
+		canManageIPv6: canManage,
+		initReason:    initReason,
+		ssrf:          ssrf,
+		dialer:        dialer,
+		localToken:    localTok,
+		pubKey:        pub,
+		privKey:       priv,
+		machineID:     tunnel.ReadMachineID(cfg.DataDir),
+		bootID:        tunnel.ReadBootID(),
+		startedAt:     time.Now(),
+		slots:         make(map[string]model.ExitSlot),
+		ctx:           runCtx,
+		cancel:        runCancel,
+	}
+	if canManage {
+		s.reconciler = netmgr.NewReconciler(drv, repo, cfg.Logger)
+	}
+
+	s.relayCli = relaytunnel.NewClient(relaytunnel.ClientConfig{
+		ExitNodeID:       nodeID,
+		PrivKey:          priv,
+		TransportMode:    cfg.TransportMode,
+		TCPPoolSize:      cfg.TCPPoolSize,
+		QUICProbeTimeout: cfg.QUICProbeTimeout,
+		IdleTimeout:      time.Duration(cfg.IdleTimeoutSec) * time.Second,
+		DialHandler:      s.handleRelayDial,
+		Logger:           cfg.Logger,
+	})
+	return s, nil
+}
+
+// LocalToken returns the loopback Tray control token persisted in DataDir/local.token.
+func (s *ExitService) LocalToken() string { return s.localToken }
+
+// Driver returns the underlying NetDriver (useful for tests, e.g. SimulateSubnetChange).
+func (s *ExitService) Driver() netmgr.NetDriver { return s.driver }
+
+// Start sets up the OS driver, probes real IPv6 capabilities, restores local slots & assigned relays,
+// and starts outbound Relay tunnels + Hub WSS control plane.
+func (s *ExitService) Start(ctx context.Context) error {
+	if err := s.driver.Setup(ctx); err != nil {
+		s.logger.Warn("exit net driver setup warning", "err", err)
+	}
+	s.refreshSSRFLocalIPs()
+
+	// Load persisted exit slots into memory & ensure IPv6 addresses exist on NIC
+	slots, err := s.repo.ListExitSlots(ctx)
+	if err != nil {
+		return fmt.Errorf("load exit slots: %w", err)
+	}
+	s.slotsMu.Lock()
+	for _, sl := range slots {
+		s.slots[sl.SlotID] = sl
+	}
+	s.slotsMu.Unlock()
+
+	// Probe verified IPv4 / IPv6 multi-address capabilities
+	_ = s.ProbeCapabilities(ctx)
+
+	// Restore IPv6 addresses for existing slots (or rebind if ISP changed /64 prefix while PC was off!)
+	if s.canManageIPv6 {
+		if err := s.reconcileSlotsOnBoot(ctx); err != nil {
+			s.logger.Warn("exit slot boot reconcile warning", "err", err)
+		}
+	}
+
+	// Restore persisted Relay targets & start outbound QUIC/TCP tunnel immediately (works even when Hub is offline!)
+	relays, err := s.repo.ListAssignedRelays(ctx)
+	if err == nil && len(relays) > 0 {
+		s.applyAssignedRelays(relays)
+	}
+	s.relayCli.Start(s.ctx)
+
+	if s.reconciler != nil {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.reconciler.Run(s.ctx)
+		}()
+	}
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.schedulerLoop(s.ctx)
+	}()
+
+	if err := s.StartTunnelIfEnrolled(ctx); err != nil {
+		s.logger.Warn("exit hub tunnel start skipped", "err", err)
+	}
+	return nil
+}
+
+// Close shuts down outbound Relay tunnels, Hub tunnel, optionally removes managed IPv6 addresses from PC NIC, and closes DB.
+func (s *ExitService) Close() error {
+	s.cancel()
+	s.tunnelMu.Lock()
+	if s.tunnelCancel != nil {
+		s.tunnelCancel()
+	}
+	s.tunnelMu.Unlock()
+
+	if s.relayCli != nil {
+		_ = s.relayCli.Close()
+	}
+	s.wg.Wait()
+
+	// Leave personal Windows/Linux PC NIC clean on graceful exit (never remove IPv6Base!)
+	if s.cfg.CleanupIPv6OnExit && s.canManageIPv6 && s.driver != nil {
+		base := s.driver.Info().IPv6Base
+		s.slotsMu.RLock()
+		for _, sl := range s.slots {
+			if sl.SharedBase || sl.EgressFamily != model.FamilyIPv6 || sl.EgressIP == "" {
+				continue
+			}
+			if ip, err := netip.ParseAddr(sl.EgressIP); err == nil && ip.Unmap() != base {
+				_ = s.driver.DelIP(ip.Unmap())
+			}
+		}
+		s.slotsMu.RUnlock()
+	}
+	if s.driver != nil {
+		_ = s.driver.Close()
+	}
+	if s.repo != nil {
+		return s.repo.Close()
+	}
+	return nil
+}
+
+func (s *ExitService) refreshSSRFLocalIPs() {
+	if s.driver == nil || s.ssrf == nil {
+		return
+	}
+	if ips, err := s.driver.ListLocalIPs(); err == nil {
+		s.ssrf.SetLocalIPs(ips)
+	}
+}
+
+// ProbeCapabilities runs netmgr.ProbeIPv6Multi and stores the verified result.
+func (s *ExitService) ProbeCapabilities(ctx context.Context) netmgr.ExitCapabilities {
+	hubURL, _ := s.repo.GetMeta(ctx, "hub_url")
+	probeURL := ""
+	if hubURL != "" {
+		probeURL = strings.TrimRight(hubURL, "/") + "/api/v1/echo"
+	}
+	caps := netmgr.ProbeIPv6Multi(ctx, s.driver, s.canManageIPv6, s.initReason, probeURL)
+	s.capsMu.Lock()
+	s.caps = caps
+	s.capsMu.Unlock()
+	return caps
+}
+
+func (s *ExitService) getCaps() netmgr.ExitCapabilities {
+	s.capsMu.RLock()
+	defer s.capsMu.RUnlock()
+	return s.caps
+}
+
+func (s *ExitService) applyAssignedRelays(items []model.ExitRelaySyncItem) {
+	relays := make([]relaytunnel.AssignedRelay, 0, len(items))
+	for _, it := range items {
+		pk, err := base64.StdEncoding.DecodeString(it.RelayPubKeyB64)
+		if err != nil || len(pk) != ed25519.PublicKeySize {
+			continue
+		}
+		relays = append(relays, relaytunnel.AssignedRelay{
+			RelayNodeID: it.RelayNodeID,
+			RelayAddr:   it.RelayAddr,
+			RelayPubKey: ed25519.PublicKey(pk),
+		})
+	}
+	s.relayCli.SetRelays(relays)
+}
+
+func (s *ExitService) reconcileSlotsOnBoot(ctx context.Context) error {
+	info := s.driver.Info()
+	if _, err := s.rebindStaleIPv6(ctx, "boot-prefix-changed"); err != nil {
+		return err
+	}
+	s.slotsMu.RLock()
+	list := make([]model.ExitSlot, 0, len(s.slots))
+	for _, sl := range s.slots {
+		list = append(list, sl)
+	}
+	s.slotsMu.RUnlock()
+
+	for _, sl := range list {
+		if sl.EgressFamily != model.FamilyIPv6 || sl.SharedBase || sl.EgressIP == "" {
+			continue
+		}
+		ip, err := netip.ParseAddr(sl.EgressIP)
+		if err != nil || !info.IPv6Subnet.Contains(ip.Unmap()) {
+			continue
+		}
+		_ = s.driver.AddIP(ip.Unmap())
+		_ = s.repo.UpsertManagedAddr(ctx, model.ManagedAddr{IP: ip.Unmap().String(), Port: sl.RelayPort, State: model.AddrStateActive})
+	}
+	return nil
+}
+
+// handleRelayDial handles an incoming DIAL stream from a Relay Node on this NAT Exit Node.
+func (s *ExitService) handleRelayDial(ctx context.Context, req relaytunnel.DialRequest) (net.Conn, byte, string) {
+	s.slotsMu.RLock()
+	slot, ok := s.slots[req.SlotID]
+	s.slotsMu.RUnlock()
+	if !ok {
+		return nil, relaytunnel.StatusErrSlotNotFound, fmt.Sprintf("exit slot %q not found", req.SlotID)
+	}
+
+	conn, err := s.dialer.DialTarget(ctx, req.Host, int(req.Port), slot.EgressFamily, slot.EgressIP, slot.IPv4Fallback)
+	if err != nil {
+		if errors.Is(err, proxyengine.ErrPort25Blocked) {
+			return nil, relaytunnel.StatusErrPort25, err.Error()
+		}
+		if errors.Is(err, proxyengine.ErrSSRFBlocked) {
+			return nil, relaytunnel.StatusErrSSRF, err.Error()
+		}
+		return nil, relaytunnel.StatusErrDialFailed, err.Error()
+	}
+
+	s.activeConns.Add(1)
+	return &exitCountingConn{
+		Conn: conn,
+		svc:  s,
+	}, relaytunnel.StatusOK, ""
+}
+
+type exitCountingConn struct {
+	net.Conn
+	svc       *ExitService
+	closeOnce sync.Once
+}
+
+func (c *exitCountingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.svc.bytesOut.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *exitCountingConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.svc.bytesIn.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *exitCountingConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+func (c *exitCountingConn) Close() error {
+	var err error
+	c.closeOnce.Do(func() {
+		c.svc.activeConns.Add(-1)
+		err = c.Conn.Close()
+	})
+	return err
+}
+
+// AllocateSlots allocates N new egress slots (IPv6 unique per slot if supported, or IPv4 / shared_base IPv6)
+// and adds any newly allocated IPv6 addresses to the Windows/Linux NIC.
+func (s *ExitService) AllocateSlots(ctx context.Context, req model.CreateExitSlotsRequest) (*model.CreateExitSlotsResponse, error) {
+	count := req.Count
+	if count <= 0 {
+		count = 1
+	}
+	if count > 500 {
+		return nil, errors.New("tối đa 500 slot mỗi lần cấp phát trên Exit Node")
+	}
+
+	caps := s.getCaps()
+	info := s.driver.Info()
+
+	// Determine egress family & fallback from requested mode ("64", "6", "4", "46")
+	mode := strings.TrimSpace(req.EgressMode)
+	if mode == "" {
+		if caps.IPv6MultiReady {
+			mode = "64"
+		} else {
+			mode = "4"
+		}
+	}
+	var family string
+	var v4Fallback bool
+	switch mode {
+	case "6":
+		family = model.FamilyIPv6
+		v4Fallback = false
+	case "4":
+		family = model.FamilyIPv4
+		v4Fallback = false
+	case "46":
+		family = model.FamilyIPv4
+		v4Fallback = true
+	default: // "64"
+		family = model.FamilyIPv6
+		v4Fallback = true
+	}
+
+	needUniqueV6 := family == model.FamilyIPv6 && !req.SharedBase
+	if needUniqueV6 && !caps.IPv6MultiReady {
+		if caps.IPv6BaseReady && count == 1 {
+			// Automatically fall back to shared_base when user only asks for 1 IPv6 proxy on non-multi host
+			req.SharedBase = true
+			needUniqueV6 = false
+		} else {
+			reason := caps.IPv6MultiReason
+			if reason == "" {
+				reason = "máy này chưa hỗ trợ thêm nhiều IPv6"
+			}
+			return nil, fmt.Errorf("không thể tạo nhiều proxy IPv6 trên Exit Node: %s (hãy chọn chế độ IPv4 -4 hoặc bật quyền Service/Admin trên mạng có IPv6 /64)", reason)
+		}
+	}
+
+	s.slotsMu.Lock()
+	defer s.slotsMu.Unlock()
+
+	exclude := make(map[netip.Addr]struct{}, len(s.slots)+2)
+	if info.IPv6Base.IsValid() {
+		exclude[info.IPv6Base] = struct{}{}
+	}
+	for _, sl := range s.slots {
+		if ip, err := netip.ParseAddr(sl.EgressIP); err == nil {
+			exclude[ip.Unmap()] = struct{}{}
+		}
+	}
+
+	var created []model.ExitSlot
+	var addedIPs []netip.Addr
+	now := time.Now().UTC()
+
+	rollbackAdded := func() {
+		for _, ip := range addedIPs {
+			_ = s.driver.DelIP(ip)
+			_ = s.repo.DeleteManagedAddr(ctx, ip.String())
+		}
+	}
+
+	for i := 0; i < count; i++ {
+		slotID := "slot_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+		var egressIP string
+		if family == model.FamilyIPv4 {
+			s.ipv4Mu.RLock()
+			egressIP = s.ipv4Public
+			s.ipv4Mu.RUnlock()
+			if egressIP == "" {
+				egressIP = info.IPv4LAN
+			}
+		} else if req.SharedBase {
+			if !info.IPv6Base.IsValid() {
+				rollbackAdded()
+				return nil, errors.New("máy Exit không có địa chỉ IPv6 nền")
+			}
+			egressIP = info.IPv6Base.String()
+		} else {
+			var ip netip.Addr
+			var err error
+			if req.IPv6Mode == "sequential" {
+				ip, _, err = netmgr.GenerateSequential(info.IPv6Subnet, uint64(len(s.slots)+i+1), exclude)
+			} else {
+				ip, err = netmgr.GenerateRandom(info.IPv6Subnet, exclude)
+			}
+			if err != nil {
+				rollbackAdded()
+				return nil, err
+			}
+			exclude[ip] = struct{}{}
+			if err := s.repo.UpsertManagedAddr(ctx, model.ManagedAddr{IP: ip.String(), State: model.AddrStatePending}); err != nil {
+				rollbackAdded()
+				return nil, err
+			}
+			if err := s.driver.AddIP(ip); err != nil {
+				_ = s.repo.DeleteManagedAddr(ctx, ip.String())
+				rollbackAdded()
+				return nil, fmt.Errorf("gắn IPv6 %s thất bại: %w", ip, err)
+			}
+			_ = s.repo.UpsertManagedAddr(ctx, model.ManagedAddr{IP: ip.String(), State: model.AddrStateActive})
+			addedIPs = append(addedIPs, ip)
+			egressIP = ip.String()
+		}
+
+		created = append(created, model.ExitSlot{
+			SlotID:        slotID,
+			RelayNodeID:   req.RelayNodeID,
+			EgressIP:      egressIP,
+			EgressFamily:  family,
+			IPv4Fallback:  v4Fallback,
+			SharedBase:    req.SharedBase,
+			AutoRotateMin: req.AutoRotateMin,
+			Generation:    1,
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		})
+	}
+
+	if err := s.repo.UpsertExitSlotsBatch(ctx, created); err != nil {
+		rollbackAdded()
+		return nil, err
+	}
+	for _, sl := range created {
+		s.slots[sl.SlotID] = sl
+	}
+	return &model.CreateExitSlotsResponse{Slots: created}, nil
+}
+
+// BindRelayPorts records the Relay Node's assigned public port numbers onto existing exit slots.
+func (s *ExitService) BindRelayPorts(ctx context.Context, bindings map[string]int) error {
+	s.slotsMu.Lock()
+	defer s.slotsMu.Unlock()
+	var updated []model.ExitSlot
+	for slotID, port := range bindings {
+		sl, ok := s.slots[slotID]
+		if !ok {
+			continue
+		}
+		sl.RelayPort = port
+		s.slots[slotID] = sl
+		updated = append(updated, sl)
+	}
+	return s.repo.UpsertExitSlotsBatch(ctx, updated)
+}
+
+// RotateSlots rotates egress IPv6 addresses for specified slot_ids (or all IPv6 slots if All=true),
+// draining old IPv6s after GraceDrainSec, and notifies Hub so Relay mirrors update seamlessly.
+func (s *ExitService) RotateSlots(ctx context.Context, req model.ExitSlotRotateRequest) ([]model.ExitSlotRotateResult, error) {
+	caps := s.getCaps()
+	info := s.driver.Info()
+
+	s.slotsMu.Lock()
+	var targets []model.ExitSlot
+	if req.All {
+		for _, sl := range s.slots {
+			targets = append(targets, sl)
+		}
+	} else {
+		for _, id := range req.SlotIDs {
+			if sl, ok := s.slots[id]; ok {
+				targets = append(targets, sl)
+			}
+		}
+	}
+
+	exclude := make(map[netip.Addr]struct{}, len(s.slots)+2)
+	if info.IPv6Base.IsValid() {
+		exclude[info.IPv6Base] = struct{}{}
+	}
+	for _, sl := range s.slots {
+		if ip, err := netip.ParseAddr(sl.EgressIP); err == nil {
+			exclude[ip.Unmap()] = struct{}{}
+		}
+	}
+
+	var results []model.ExitSlotRotateResult
+	var syncItems []model.RelayExitSlotSync
+	var toSave []model.ExitSlot
+	now := time.Now().UTC()
+
+	for _, sl := range targets {
+		if sl.EgressFamily != model.FamilyIPv6 || sl.SharedBase || !caps.IPv6MultiReady {
+			results = append(results, model.ExitSlotRotateResult{
+				SlotID:     sl.SlotID,
+				RelayPort:  sl.RelayPort,
+				OldIP:      sl.EgressIP,
+				NewIP:      sl.EgressIP,
+				Generation: sl.Generation,
+				Error:      "slot không hỗ trợ xoay IPv6 (chế độ IPv4 hoặc shared_base)",
+			})
+			continue
+		}
+		newIP, err := netmgr.GenerateRandom(info.IPv6Subnet, exclude)
+		if err != nil {
+			results = append(results, model.ExitSlotRotateResult{SlotID: sl.SlotID, RelayPort: sl.RelayPort, Error: err.Error()})
+			continue
+		}
+		exclude[newIP] = struct{}{}
+		if err := s.repo.UpsertManagedAddr(ctx, model.ManagedAddr{IP: newIP.String(), Port: sl.RelayPort, State: model.AddrStatePending}); err != nil {
+			results = append(results, model.ExitSlotRotateResult{SlotID: sl.SlotID, RelayPort: sl.RelayPort, Error: err.Error()})
+			continue
+		}
+		if err := s.driver.AddIP(newIP); err != nil {
+			_ = s.repo.DeleteManagedAddr(ctx, newIP.String())
+			results = append(results, model.ExitSlotRotateResult{SlotID: sl.SlotID, RelayPort: sl.RelayPort, Error: err.Error()})
+			continue
+		}
+		_ = s.repo.UpsertManagedAddr(ctx, model.ManagedAddr{IP: newIP.String(), Port: sl.RelayPort, State: model.AddrStateActive})
+
+		oldIP := sl.EgressIP
+		sl.EgressIP = newIP.String()
+		sl.Generation++
+		sl.LastRotatedAt = &now
+		sl.UpdatedAt = now
+		s.slots[sl.SlotID] = sl
+		toSave = append(toSave, sl)
+
+		// Schedule Grace Drain deletion of old IPv6 (immediate if Force=true)
+		if oldIP != "" && oldIP != newIP.String() {
+			if req.Force {
+				if parsed, perr := netip.ParseAddr(oldIP); perr == nil {
+					_ = s.driver.DelIP(parsed.Unmap())
+				}
+				_ = s.repo.DeleteManagedAddr(ctx, oldIP)
+			} else {
+				delAt := now.Add(time.Duration(s.cfg.GraceDrainSec) * time.Second)
+				_ = s.repo.UpsertManagedAddr(ctx, model.ManagedAddr{IP: oldIP, Port: sl.RelayPort, State: model.AddrStateDraining, DeleteAt: &delAt})
+			}
+		}
+
+		results = append(results, model.ExitSlotRotateResult{
+			SlotID:     sl.SlotID,
+			RelayPort:  sl.RelayPort,
+			OldIP:      oldIP,
+			NewIP:      sl.EgressIP,
+			Generation: sl.Generation,
+		})
+		syncItems = append(syncItems, model.RelayExitSlotSync{
+			SlotID:       sl.SlotID,
+			RelayNodeID:  sl.RelayNodeID,
+			RelayPort:    sl.RelayPort,
+			EgressIP:     sl.EgressIP,
+			EgressFamily: sl.EgressFamily,
+			IPv4Fallback: sl.IPv4Fallback,
+			Generation:   sl.Generation,
+		})
+	}
+	s.slotsMu.Unlock()
+
+	if len(toSave) > 0 {
+		_ = s.repo.UpsertExitSlotsBatch(ctx, toSave)
+	}
+	if len(syncItems) > 0 {
+		go s.pushSlotSyncToHub(s.ctx, syncItems)
+	}
+	return results, nil
+}
+
+// DeleteSlots deletes exit slots and removes their managed IPv6 addresses from the Windows/Linux NIC.
+func (s *ExitService) DeleteSlots(ctx context.Context, slotIDs []string) error {
+	if len(slotIDs) == 0 {
+		return nil
+	}
+	s.slotsMu.Lock()
+	var toDelIPs []string
+	for _, id := range slotIDs {
+		if sl, ok := s.slots[id]; ok {
+			if sl.EgressFamily == model.FamilyIPv6 && !sl.SharedBase && sl.EgressIP != "" {
+				toDelIPs = append(toDelIPs, sl.EgressIP)
+			}
+			delete(s.slots, id)
+		}
+	}
+	s.slotsMu.Unlock()
+
+	if err := s.repo.DeleteExitSlotsBatch(ctx, slotIDs); err != nil {
+		return err
+	}
+	base := s.driver.Info().IPv6Base
+	for _, ipStr := range toDelIPs {
+		if ip, err := netip.ParseAddr(ipStr); err == nil && ip.Unmap() != base {
+			_ = s.driver.DelIP(ip.Unmap())
+		}
+		_ = s.repo.DeleteManagedAddr(ctx, ipStr)
+	}
+	return nil
+}
+
+// rebindStaleIPv6 detects if the home ISP router changed the /64 IPv6 prefix and automatically regenerates
+// all managed IPv6 exit slots in the new prefix without touching Relay Node configuration!
+func (s *ExitService) rebindStaleIPv6(ctx context.Context, reason string) (int, error) {
+	if !s.canManageIPv6 {
+		return 0, nil
+	}
+	info, _, err := s.driver.RefreshInfo()
+	if err != nil || !info.IPv6Subnet.IsValid() || info.IPv6Subnet.Bits() > 64 {
+		return 0, err
+	}
+
+	s.slotsMu.Lock()
+	var stale []model.ExitSlot
+	for _, sl := range s.slots {
+		if sl.EgressFamily != model.FamilyIPv6 || sl.EgressIP == "" {
+			continue
+		}
+		ip, perr := netip.ParseAddr(sl.EgressIP)
+		if perr != nil || !info.IPv6Subnet.Contains(ip.Unmap()) {
+			stale = append(stale, sl)
+		}
+	}
+	if len(stale) == 0 {
+		s.slotsMu.Unlock()
+		return 0, nil
+	}
+
+	exclude := map[netip.Addr]struct{}{}
+	if info.IPv6Base.IsValid() {
+		exclude[info.IPv6Base] = struct{}{}
+	}
+	var updated []model.ExitSlot
+	var syncItems []model.RelayExitSlotSync
+	now := time.Now().UTC()
+
+	for _, sl := range stale {
+		oldIP := sl.EgressIP
+		var newIPStr string
+		if sl.SharedBase {
+			if info.IPv6Base.IsValid() {
+				newIPStr = info.IPv6Base.String()
+			}
+		} else {
+			ip, gerr := netmgr.GenerateRandom(info.IPv6Subnet, exclude)
+			if gerr != nil {
+				continue
+			}
+			exclude[ip] = struct{}{}
+			if err := s.driver.AddIP(ip); err != nil {
+				continue
+			}
+			_ = s.repo.UpsertManagedAddr(ctx, model.ManagedAddr{IP: ip.String(), Port: sl.RelayPort, State: model.AddrStateActive})
+			newIPStr = ip.String()
+		}
+		if newIPStr == "" {
+			continue
+		}
+		if oldIP != "" && oldIP != newIPStr && !sl.SharedBase {
+			if oip, perr := netip.ParseAddr(oldIP); perr == nil {
+				_ = s.driver.DelIP(oip.Unmap())
+			}
+			_ = s.repo.DeleteManagedAddr(ctx, oldIP)
+		}
+		sl.EgressIP = newIPStr
+		sl.Generation++
+		sl.LastRotatedAt = &now
+		sl.UpdatedAt = now
+		s.slots[sl.SlotID] = sl
+		updated = append(updated, sl)
+		syncItems = append(syncItems, model.RelayExitSlotSync{
+			SlotID:       sl.SlotID,
+			RelayNodeID:  sl.RelayNodeID,
+			RelayPort:    sl.RelayPort,
+			EgressIP:     sl.EgressIP,
+			EgressFamily: sl.EgressFamily,
+			IPv4Fallback: sl.IPv4Fallback,
+			Generation:   sl.Generation,
+		})
+	}
+	s.slotsMu.Unlock()
+
+	if len(updated) > 0 {
+		_ = s.repo.UpsertExitSlotsBatch(ctx, updated)
+		s.logger.Info("rebound NAT exit IPv6 slots after prefix change", "reason", reason, "count", len(updated), "subnet", info.IPv6Subnet.String())
+		go s.pushSlotSyncToHub(s.ctx, syncItems)
+	}
+	return len(updated), nil
+}
+
+func (s *ExitService) pushSlotSyncToHub(ctx context.Context, items []model.RelayExitSlotSync) {
+	s.tunnelMu.RLock()
+	cli := s.tunnelCli
+	s.tunnelMu.RUnlock()
+	if cli == nil || !cli.IsConnected() || len(items) == 0 {
+		return
+	}
+	_ = cli.PushToHub(ctx, "/_tunnel/exit-slots-sync", items)
+}
+
+func (s *ExitService) schedulerLoop(ctx context.Context) {
+	drainTick := time.NewTicker(5 * time.Second)
+	prefixTick := time.NewTicker(30 * time.Second)
+	defer drainTick.Stop()
+	defer prefixTick.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-drainTick.C:
+			// Clean up expired draining IPv6 addresses
+			if s.canManageIPv6 {
+				if addrs, err := s.repo.ListManagedAddrs(ctx); err == nil {
+					now := time.Now().UTC()
+					for _, a := range addrs {
+						if a.State != model.AddrStateDraining || a.DeleteAt == nil || a.DeleteAt.After(now) {
+							continue
+						}
+						if ip, perr := netip.ParseAddr(a.IP); perr == nil {
+							_ = s.driver.DelIP(ip.Unmap())
+						}
+						_ = s.repo.DeleteManagedAddr(ctx, a.IP)
+					}
+				}
+			}
+			// Check per-slot AutoRotateMin
+			s.runDueAutoRotations(ctx)
+		case <-prefixTick.C:
+			if s.canManageIPv6 {
+				_, _ = s.rebindStaleIPv6(ctx, "isp-prefix-changed")
+			}
+		}
+	}
+}
+
+func (s *ExitService) runDueAutoRotations(ctx context.Context) {
+	now := time.Now().UTC()
+	var due []string
+	s.slotsMu.RLock()
+	for _, sl := range s.slots {
+		if sl.AutoRotateMin <= 0 || sl.EgressFamily != model.FamilyIPv6 || sl.SharedBase {
+			continue
+		}
+		ref := sl.CreatedAt
+		if sl.LastRotatedAt != nil {
+			ref = *sl.LastRotatedAt
+		}
+		if now.Sub(ref) >= time.Duration(sl.AutoRotateMin)*time.Minute {
+			due = append(due, sl.SlotID)
+		}
+	}
+	s.slotsMu.RUnlock()
+	if len(due) > 0 {
+		_, _ = s.RotateSlots(ctx, model.ExitSlotRotateRequest{SlotIDs: due, Reason: "auto-rotate"})
+	}
+}
+
+// Status returns live NAT Exit Node metadata for Hub and CLI.
+func (s *ExitService) Status(ctx context.Context) model.NodeStatus {
+	nodeID, _ := s.repo.GetMeta(ctx, "node_id")
+	name, _ := s.repo.GetMeta(ctx, "node_name")
+	rev, _ := s.repo.CurrentRev(ctx)
+	info := s.driver.Info()
+	caps := s.getCaps()
+	rc := s.relayCli.Status()
+
+	s.slotsMu.RLock()
+	slotCount := len(s.slots)
+	s.slotsMu.RUnlock()
+
+	s.ipv4Mu.RLock()
+	ipv4Pub := s.ipv4Public
+	s.ipv4Mu.RUnlock()
+	if ipv4Pub == "" {
+		ipv4Pub = info.IPv4LAN
+	}
+
+	s.tunnelMu.RLock()
+	hubConn := s.tunnelCli != nil && s.tunnelCli.IsConnected()
+	s.tunnelMu.RUnlock()
+
+	v6Base := ""
+	if info.IPv6Base.IsValid() {
+		v6Base = info.IPv6Base.String()
+	}
+	v6Sub := ""
+	if info.IPv6Subnet.IsValid() {
+		v6Sub = info.IPv6Subnet.String()
+	}
+
+	return model.NodeStatus{
+		NodeID:          nodeID,
+		NodeKind:        model.NodeKindExit,
+		HostID:          s.machineID,
+		Name:            name,
+		Driver:          s.driver.Mode(),
+		Iface:           info.Iface,
+		IPv4LAN:         info.IPv4LAN,
+		IPv4Public:      ipv4Pub,
+		IPv6Base:        v6Base,
+		IPv6Subnet:      v6Sub,
+		PrefixLen:       info.PrefixLen,
+		MaxProxies:      500,
+		ActiveProxies:   slotCount,
+		TotalProxies:    slotCount,
+		DBEpoch:         s.repo.DBEpoch(),
+		Rev:             rev,
+		MachineID:       s.machineID,
+		BootID:          s.bootID,
+		Version:         Version,
+		UptimeSec:       int64(time.Since(s.startedAt).Seconds()),
+		HubConnected:    hubConn,
+		Enrolled:        nodeID != "",
+		BlockPort25:     s.cfg.BlockPort25,
+		IdleTimeoutSec:  s.cfg.IdleTimeoutSec,
+		ActiveConns:     s.activeConns.Load(),
+		OSType:          runtime.GOOS,
+		Arch:            runtime.GOARCH,
+		IPv4Ready:       caps.IPv4Ready,
+		IPv6BaseReady:   caps.IPv6BaseReady,
+		IPv6MultiReady:  caps.IPv6MultiReady,
+		IPv6MultiReason: caps.IPv6MultiReason,
+		RelayConnected:  rc.Connected,
+		RelayTransport:  rc.Transport,
+		AttachedRelayID: rc.RelayNodeID,
+	}
+}
+
+// TrayStatus returns a compact live status snapshot for the Windows System Tray Companion.
+func (s *ExitService) TrayStatus(ctx context.Context) ExitTrayStatus {
+	nodeID, _ := s.repo.GetMeta(ctx, "node_id")
+	name, _ := s.repo.GetMeta(ctx, "node_name")
+	hubURL, _ := s.repo.GetMeta(ctx, "hub_url")
+	rc := s.relayCli.Status()
+	s.tunnelMu.RLock()
+	hubConn := s.tunnelCli != nil && s.tunnelCli.IsConnected()
+	s.tunnelMu.RUnlock()
+	s.slotsMu.RLock()
+	slotCount := len(s.slots)
+	s.slotsMu.RUnlock()
+	return ExitTrayStatus{
+		NodeID:         nodeID,
+		NodeName:       name,
+		HubURL:         hubURL,
+		HubConnected:   hubConn,
+		RelayConnected: rc.Connected,
+		RelayAddr:      rc.RelayAddr,
+		RelayTransport: rc.Transport,
+		RelayLastError: rc.LastError,
+		SlotCount:      slotCount,
+		ActiveConns:    s.activeConns.Load(),
+		BytesIn:        s.bytesIn.Load(),
+		BytesOut:       s.bytesOut.Load(),
+		Capabilities:   s.getCaps(),
+		DataDir:        s.cfg.DataDir,
+		Version:        Version,
+	}
+}
+
+// Enroll exchanges a one-time Exit enroll token with the Central Hub and starts the Hub WSS tunnel.
+func (s *ExitService) Enroll(ctx context.Context, hubURL, token string) (*model.EnrollResponse, error) {
+	hubURL = strings.TrimRight(strings.TrimSpace(hubURL), "/")
+	if hubURL == "" || token == "" {
+		return nil, errors.New("hub_url và token là bắt buộc")
+	}
+	st := s.Status(ctx)
+	reqBody := model.EnrollRequest{
+		Token:           token,
+		NodeKind:        model.NodeKindExit,
+		PublicKeyB64:    base64.StdEncoding.EncodeToString(s.pubKey),
+		MachineID:       s.machineID,
+		BootID:          s.bootID,
+		IPv4Public:      st.IPv4Public,
+		IPv4LAN:         st.IPv4LAN,
+		Driver:          st.Driver,
+		Iface:           st.Iface,
+		IPv6Base:        st.IPv6Base,
+		IPv6Subnet:      st.IPv6Subnet,
+		PrefixLen:       st.PrefixLen,
+		MaxProxies:      500,
+		Version:         Version,
+		OSType:          runtime.GOOS,
+		Arch:            runtime.GOARCH,
+		IPv4Ready:       st.IPv4Ready,
+		IPv6BaseReady:   st.IPv6BaseReady,
+		IPv6MultiReady:  st.IPv6MultiReady,
+		IPv6MultiReason: st.IPv6MultiReason,
+	}
+	b, _ := json.Marshal(reqBody)
+	httpCli := tunnel.NewTCP4HTTPClient(15*time.Second, s.cfg.InsecureSkipVerify)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, hubURL+"/api/v1/agent/enroll", bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := httpCli.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("exit enroll request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("exit enroll rejected (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var enr model.EnrollResponse
+	if err := json.Unmarshal(raw, &enr); err != nil {
+		return nil, fmt.Errorf("decode exit enroll response: %w", err)
+	}
+	_ = s.repo.SetMeta(ctx, "node_id", enr.NodeID)
+	_ = s.repo.SetMeta(ctx, "node_name", enr.Name)
+	_ = s.repo.SetMeta(ctx, "hub_url", hubURL)
+	s.relayCli.SetExitNodeID(enr.NodeID)
+
+	if err := s.StartTunnelIfEnrolled(context.Background()); err != nil {
+		return nil, err
+	}
+	return &enr, nil
+}
+
+// StartTunnelIfEnrolled connects outbound to the Central Hub WSS if enrolled.
+func (s *ExitService) StartTunnelIfEnrolled(ctx context.Context) error {
+	nodeID, _ := s.repo.GetMeta(ctx, "node_id")
+	hubURL, _ := s.repo.GetMeta(ctx, "hub_url")
+	if nodeID == "" || hubURL == "" {
+		return nil
+	}
+	s.relayCli.SetExitNodeID(nodeID)
+
+	s.tunnelMu.Lock()
+	if s.tunnelCancel != nil {
+		s.tunnelCancel()
+	}
+	tCtx, tCancel := context.WithCancel(s.ctx)
+	cli := tunnel.NewAgentClient(tunnel.AgentClientConfig{
+		HubURL:             hubURL,
+		NodeID:             nodeID,
+		PubKey:             s.pubKey,
+		PrivKey:            s.privKey,
+		MachineID:          s.machineID,
+		BootID:             s.bootID,
+		InsecureSkipVerify: s.cfg.InsecureSkipVerify,
+		AllowInsecureHub:   s.cfg.AllowInsecureHub,
+		StatusProvider:     s.Status,
+		RPCHandler:         s.HubRPCHandler(),
+		OnConnected: func(cctx context.Context) {
+			if obs := s.tunnelObservedIP(); obs != "" {
+				s.ipv4Mu.Lock()
+				s.ipv4Public = obs
+				s.ipv4Mu.Unlock()
+			}
+		},
+		Logger: s.logger,
+	})
+	s.tunnelCli = cli
+	s.tunnelCancel = tCancel
+	s.tunnelMu.Unlock()
+
+	go cli.Run(tCtx)
+	return nil
+}
+
+func (s *ExitService) tunnelObservedIP() string {
+	s.tunnelMu.RLock()
+	cli := s.tunnelCli
+	s.tunnelMu.RUnlock()
+	if cli == nil {
+		return ""
+	}
+	return cli.ObservedIP()
+}
+
+// HubRPCHandler builds the HTTP handler exposed over the Hub <-> Exit yamux tunnel and local Tray socket.
+func (s *ExitService) HubRPCHandler() http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /agent/v1/status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.Status(r.Context()))
+	})
+	mux.HandleFunc("GET /agent/v1/exit/tray-status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.TrayStatus(r.Context()))
+	})
+	mux.HandleFunc("POST /agent/v1/exit/relays", func(w http.ResponseWriter, r *http.Request) {
+		var relays []model.ExitRelaySyncItem
+		if err := json.NewDecoder(r.Body).Decode(&relays); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := s.repo.ReplaceAssignedRelays(r.Context(), relays); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.applyAssignedRelays(relays)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(relays)})
+	})
+	mux.HandleFunc("POST /agent/v1/exit/probe", func(w http.ResponseWriter, r *http.Request) {
+		caps := s.ProbeCapabilities(r.Context())
+		writeJSON(w, http.StatusOK, caps)
+	})
+	mux.HandleFunc("GET /agent/v1/exit/slots", func(w http.ResponseWriter, r *http.Request) {
+		list, err := s.repo.ListExitSlots(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if list == nil {
+			list = []model.ExitSlot{}
+		}
+		writeJSON(w, http.StatusOK, list)
+	})
+	mux.HandleFunc("POST /agent/v1/exit/slots/bulk", func(w http.ResponseWriter, r *http.Request) {
+		var req model.CreateExitSlotsRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		res, err := s.AllocateSlots(r.Context(), req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, res)
+	})
+	mux.HandleFunc("POST /agent/v1/exit/slots/bind-ports", func(w http.ResponseWriter, r *http.Request) {
+		var bindings map[string]int
+		if err := json.NewDecoder(r.Body).Decode(&bindings); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := s.BindRelayPorts(r.Context(), bindings); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("POST /agent/v1/exit/slots/rotate", func(w http.ResponseWriter, r *http.Request) {
+		var req model.ExitSlotRotateRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		results, err := s.RotateSlots(r.Context(), req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"results": results})
+	})
+	mux.HandleFunc("POST /agent/v1/exit/slots/delete", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			SlotIDs []string `json:"slot_ids"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := s.DeleteSlots(r.Context(), body.SlotIDs); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": len(body.SlotIDs)})
+	})
+	mux.HandleFunc("POST /agent/v1/exit/rebind", func(w http.ResponseWriter, r *http.Request) {
+		n, err := s.rebindStaleIPv6(r.Context(), "manual-rebind")
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rebound": n})
+	})
+	// Standard Hub sync endpoints (Exit Node does not own proxy listeners directly; Relay owns them)
+	mux.HandleFunc("GET /agent/v1/sync/outbox", func(w http.ResponseWriter, r *http.Request) {
+		st := s.Status(r.Context())
+		writeJSON(w, http.StatusOK, model.SyncOutboxResponse{
+			DBEpoch:    s.repo.DBEpoch(),
+			CurrentRev: 0,
+			Node:       &st,
+		})
+	})
+	mux.HandleFunc("POST /agent/v1/sync/ack", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("GET /agent/v1/sync/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, model.SnapshotPage{
+			DBEpoch:    s.repo.DBEpoch(),
+			Rev:        0,
+			Page:       1,
+			TotalPages: 1,
+			Node:       s.Status(r.Context()),
+			Proxies:    []model.Proxy{},
+		})
+	})
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+// ServeLocalSocket starts the loopback control endpoint for the Windows System Tray Companion & local CLI.
+func (s *ExitService) ServeLocalSocket(ctx context.Context, socketPath string) (net.Listener, error) {
+	if socketPath == "" {
+		if runtime.GOOS == "windows" {
+			socketPath = "tcp://127.0.0.1:18039"
+		} else {
+			socketPath = DefaultSocketPath(s.cfg.DataDir)
+		}
+	}
+	var (
+		ln  net.Listener
+		err error
+	)
+	if strings.HasPrefix(socketPath, "tcp://") {
+		addr := strings.TrimPrefix(socketPath, "tcp://")
+		if err := validateLoopbackTCPControlAddr(addr); err != nil {
+			return nil, err
+		}
+		ln, err = net.Listen("tcp4", addr)
+	} else {
+		if err := os.MkdirAll(filepath.Dir(socketPath), 0o750); err != nil {
+			return nil, err
+		}
+		_ = os.Remove(socketPath)
+		ln, err = net.Listen("unix", socketPath)
+		if err == nil {
+			_ = os.Chmod(socketPath, 0o600)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	baseHandler := s.HubRPCHandler()
+	localMux := http.NewServeMux()
+	localMux.HandleFunc("POST /agent/v1/enroll", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			HubURL string `json:"hub_url"`
+			Token  string `json:"token"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.HubURL) == "" || strings.TrimSpace(body.Token) == "" {
+			writeErr(w, http.StatusBadRequest, "hub_url và token là bắt buộc")
+			return
+		}
+		res, err := s.Enroll(r.Context(), strings.TrimSpace(body.HubURL), strings.TrimSpace(body.Token))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+	localMux.Handle("/", baseHandler)
+	localHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(socketPath, "tcp://") && s.localToken != "" {
+			if r.Header.Get("X-V6Node-Local-Token") != s.localToken {
+				writeErr(w, http.StatusUnauthorized, "invalid local tray token")
+				return
+			}
+		}
+		localMux.ServeHTTP(w, r)
+	})
+	wrapped := &peerCredListener{Listener: ln}
+	srv := &http.Server{Handler: localHandler, ReadHeaderTimeout: 15 * time.Second}
+	go func() {
+		<-ctx.Done()
+		c, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(c)
+		if !strings.HasPrefix(socketPath, "tcp://") {
+			_ = os.Remove(socketPath)
+		}
+	}()
+	go func() { _ = srv.Serve(wrapped) }()
+	return wrapped, nil
+}
+
+func loadOrCreateLocalToken(path string) (string, error) {
+	if b, err := os.ReadFile(path); err == nil {
+		if tok := strings.TrimSpace(string(b)); tok != "" {
+			return tok, nil
+		}
+	}
+	tok, err := auth.RandomTokenURL(24)
+	if err != nil {
+		return "", err
+	}
+	_ = os.WriteFile(path, []byte(tok+"\n"), 0o600)
+	return tok, nil
+}

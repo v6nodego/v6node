@@ -270,9 +270,16 @@ func (c *AgentClient) connectAndServe(ctx context.Context) error {
 		SingBoxVersion: st.SingBoxVersion,
 		IPv6Subnet:     st.IPv6Subnet,
 		IPv6Base:       st.IPv6Base,
-		PortStart:      st.PortStart,
-		MaxProxies:     st.MaxProxies,
-		Version:        st.Version,
+		PortStart:       st.PortStart,
+		MaxProxies:      st.MaxProxies,
+		Version:         st.Version,
+		RelayPublicAddr: st.RelayPublicAddr,
+		OSType:          st.OSType,
+		Arch:            st.Arch,
+		IPv4Ready:       st.IPv4Ready,
+		IPv6BaseReady:   st.IPv6BaseReady,
+		IPv6MultiReady:  st.IPv6MultiReady,
+		IPv6MultiReason: st.IPv6MultiReason,
 	}
 	_ = ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
 	if err := ws.WriteJSON(authReq); err != nil {
