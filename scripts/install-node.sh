@@ -26,6 +26,7 @@ IFACE="${IFACE:-}"
 SUBNET="${SUBNET:-}"
 ZERO_COPY="${ZERO_COPY:-false}"
 NON_INTERACTIVE="${NON_INTERACTIVE:-false}"
+FORCE_REENROLL="${FORCE_REENROLL:-0}"
 UPGRADE_MODE=false
 
 # VPN Geo-IPv4 service options (v6node-vpn.service, isolated user & 0 capabilities)
@@ -62,6 +63,7 @@ while [[ $# -gt 0 ]]; do
     --iface) IFACE="${2:-}"; shift 2 ;;
     --subnet) SUBNET="${2:-}"; shift 2 ;;
     --zero-copy) ZERO_COPY=true; shift ;;
+    --force-reenroll) FORCE_REENROLL=1; shift ;;
     -h|--help)
       echo "IPv6 Node: curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo HUB_URL=https://api.domain.com ENROLL_TOKEN=<tok> bash"
       echo "VPN Node : curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo VPN_ONLY=1 HUB_URL=https://api.domain.com VPN_ENROLL_TOKEN=<tok> bash"
@@ -97,6 +99,44 @@ echo "======================================================================"
 echo "  v6node — Headless VPS Node Installer (${GITHUB_REPO} @ ${VERSION})"
 echo "  Modes: IPv6=${INSTALL_IPV6} | VPN=${INSTALL_VPN} | Arch=${GOARCH}"
 echo "======================================================================"
+
+# Helper: check if an agent socket is already enrolled AND actively connected to Hub.
+# If the node was deleted/revoked on Hub (hub_connected=false) or FORCE_REENROLL=1, re-enroll with the new token!
+maybe_enroll_node() {
+  local sock="$1"
+  local label="$2"
+  local hub_url="$3"
+  local token="$4"
+  local st_json=""
+  local is_enrolled=false
+  local is_connected=false
+
+  st_json=$(V6NODE_SOCKET="$sock" v6node status --json 2>/dev/null || true)
+  if echo "$st_json" | grep -q '"enrolled":true'; then
+    is_enrolled=true
+    # Wait up to 3s after service restart to see if the existing identity actually connects to Hub
+    for _ in $(seq 1 15); do
+      st_json=$(V6NODE_SOCKET="$sock" v6node status --json 2>/dev/null || true)
+      if echo "$st_json" | grep -q '"hub_connected":true'; then
+        is_connected=true
+        break
+      fi
+      sleep 0.2
+    done
+  fi
+
+  if [[ "$is_enrolled" == true && "$is_connected" == true && "$FORCE_REENROLL" != "1" && "$FORCE_REENROLL" != "true" ]]; then
+    echo "ℹ️  ${label} đang kết nối Hub bình thường — giữ nguyên danh tính (nếu muốn đổi danh tính mới, chạy thêm FORCE_REENROLL=1)."
+    return 0
+  fi
+
+  if [[ "$is_enrolled" == true ]]; then
+    echo "♻️  ${label} chưa kết nối được Hub bằng danh tính cũ (có thể đã bị xóa/thu hồi trên Hub) — đang ghi danh lại bằng token mới..."
+  else
+    echo "🔗 Đang ghi danh ${label} vào Central Hub (${hub_url})..."
+  fi
+  V6NODE_SOCKET="$sock" v6node enroll --hub-url "$hub_url" --token "$token"
+}
 
 # Helper: merge port range into net.ipv4.ip_local_reserved_ports
 merge_reserved_ports() {
@@ -276,12 +316,7 @@ EOF
     echo "♻️  Đang khôi phục Node ${RESTORE_FROM_HUB} từ Hub..."
     v6node restore --hub-url "$HUB_URL" --node-id "$RESTORE_FROM_HUB" --restore-token "$RESTORE_TOKEN"
   elif [[ -n "$ENROLL_TOKEN" && -n "$HUB_URL" ]]; then
-    if v6node status --json 2>/dev/null | grep -q '"enrolled":true'; then
-      echo "ℹ️  IPv6 Node đã enroll trước đó — giữ nguyên danh tính."
-    else
-      echo "🔗 Đang ghi danh IPv6 Node vào Central Hub (${HUB_URL})..."
-      v6node enroll --hub-url "$HUB_URL" --token "$ENROLL_TOKEN"
-    fi
+    maybe_enroll_node /run/v6node/agent.sock "IPv6 Node" "$HUB_URL" "$ENROLL_TOKEN"
   fi
 
   if [[ "$NON_INTERACTIVE" != true && -r /dev/tty ]]; then
@@ -321,6 +356,43 @@ PY
     exit 1
   fi
   VPN_PORT_END=$((VPN_PORT_START + VPN_MAX_PROXIES - 1))
+
+  # Guard against port-range collision with an existing IPv6 v6node.service on the same VPS
+  if command -v v6node >/dev/null 2>&1 && [[ -S /run/v6node/agent.sock ]]; then
+    EX_V6_JSON=$(v6node status --json 2>/dev/null || true)
+    if [[ -n "$EX_V6_JSON" ]]; then
+      read -r V6_PS V6_MP < <(python3 - "$EX_V6_JSON" <<'PY'
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+    print(d.get("port_start", ""), d.get("max_proxies", ""))
+except Exception:
+    print("", "")
+PY
+      )
+      if [[ -n "$V6_PS" && -n "$V6_MP" ]]; then
+        V6_PE=$((V6_PS + V6_MP - 1))
+        if (( VPN_PORT_START <= V6_PE && VPN_PORT_END >= V6_PS )); then
+          SUGGEST_PORT=$((V6_PE + 1))
+          if (( SUGGEST_PORT + VPN_MAX_PROXIES - 1 > 65535 )); then
+            SUGGEST_PORT=$((V6_PS - VPN_MAX_PROXIES))
+            (( SUGGEST_PORT < 1024 )) && SUGGEST_PORT=50000
+          fi
+          if [[ -n "$VPN_ENROLL_TOKEN" ]]; then
+            echo "❌ Xung đột dải port với IPv6 Node trên cùng VPS!" >&2
+            echo "   • IPv6 Node (v6node.service) đang dùng : ${V6_PS}..${V6_PE}" >&2
+            echo "   • VPN Node (v6node-vpn) đang chọn     : ${VPN_PORT_START}..${VPN_PORT_END}" >&2
+            echo "👉 Hãy tạo Enroll Token VPN mới trên Hub với Port bắt đầu = ${SUGGEST_PORT} (không trùng ${V6_PS}..${V6_PE}) rồi chạy lại lệnh mới." >&2
+            exit 1
+          else
+            echo "⚠️  VPN port ${VPN_PORT_START}..${VPN_PORT_END} trùng IPv6 Node (${V6_PS}..${V6_PE}) — tự động chuyển VPN sang ${SUGGEST_PORT}..$((SUGGEST_PORT + VPN_MAX_PROXIES - 1))."
+            VPN_PORT_START="$SUGGEST_PORT"
+            VPN_PORT_END=$((VPN_PORT_START + VPN_MAX_PROXIES - 1))
+          fi
+        fi
+      fi
+    fi
+  fi
 
   # Download & SHA-256 verify official unmodified sing-box 1.14.2 binary (M5/H2)
   SB_BIN="/usr/local/bin/sing-box"
@@ -423,12 +495,7 @@ EOF
     echo "♻️  Đang khôi phục VPN Node ${RESTORE_FROM_HUB} từ Hub..."
     V6NODE_SOCKET=/run/v6node-vpn/agent.sock v6node restore --hub-url "$HUB_URL" --node-id "$RESTORE_FROM_HUB" --restore-token "$RESTORE_TOKEN"
   elif [[ -n "$VPN_ENROLL_TOKEN" && -n "$HUB_URL" ]]; then
-    if V6NODE_SOCKET=/run/v6node-vpn/agent.sock v6node status --json 2>/dev/null | grep -q '"enrolled":true'; then
-      echo "ℹ️  VPN Node đã enroll trước đó — giữ nguyên danh tính."
-    else
-      echo "🔗 Đang ghi danh VPN Node vào Central Hub (${HUB_URL})..."
-      V6NODE_SOCKET=/run/v6node-vpn/agent.sock v6node enroll --hub-url "$HUB_URL" --token "$VPN_ENROLL_TOKEN"
-    fi
+    maybe_enroll_node /run/v6node-vpn/agent.sock "VPN Node" "$HUB_URL" "$VPN_ENROLL_TOKEN"
   fi
 fi
 

@@ -55,6 +55,33 @@ export const DashboardView: React.FC<Props> = ({ onSelectNode }) => {
     return () => clearInterval(t);
   }, []);
 
+  const suggestSafeVPNPortStart = (quota: number): number => {
+    const overlaps = (start: number) => {
+      const end = start + quota - 1;
+      if (start < 1024 || end > 65535) return true;
+      return nodes.some((n) => {
+        const ns = n.port_start;
+        const ne = n.port_start + n.max_proxies - 1;
+        return start <= ne && end >= ns;
+      });
+    };
+    const candidates = [61000, 62000, 63000, 64000, 50000, 51000, 40000];
+    for (const n of nodes) {
+      candidates.push(n.port_start + n.max_proxies);
+    }
+    for (const c of candidates) {
+      if (!overlaps(c)) return c;
+    }
+    return 61000;
+  };
+
+  const overlappingNodes = nodes.filter((n) => {
+    const end = newPortStart + newMaxProxies - 1;
+    const ns = n.port_start;
+    const ne = n.port_start + n.max_proxies - 1;
+    return newPortStart <= ne && end >= ns;
+  });
+
   const handleCreateEnroll = async (e: React.FormEvent) => {
     e.preventDefault();
     setEnrollErr('');
@@ -440,8 +467,8 @@ journalctl -u v6node-vpn -f`}</pre>
                       type="button"
                       onClick={() => {
                         setNewKind('vpn');
-                        setNewPortStart(61000);
                         setNewMaxProxies(30);
+                        setNewPortStart(suggestSafeVPNPortStart(30));
                       }}
                       className={`rounded-lg border px-3 py-2 text-xs font-semibold cursor-pointer ${
                         newKind === 'vpn'
@@ -498,6 +525,25 @@ journalctl -u v6node-vpn -f`}</pre>
                     />
                   </div>
                 </div>
+                {overlappingNodes.length > 0 && (
+                  <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200 space-y-1">
+                    <div>
+                      <strong>Lưu ý dải port ({newPortStart}–{newPortStart + newMaxProxies - 1}):</strong> trùng dải với{' '}
+                      {overlappingNodes.map((n) => `${n.name} (${n.port_start}–${n.port_start + n.max_proxies - 1})`).join(', ')}.
+                    </div>
+                    <div>
+                      Nếu cài trên <strong>VPS khác</strong> thì bình thường; nếu cài chung <strong>cùng 1 VPS</strong> hãy đổi sang port khác (vd{' '}
+                      <button
+                        type="button"
+                        onClick={() => setNewPortStart(suggestSafeVPNPortStart(newMaxProxies))}
+                        className="underline font-semibold text-amber-100 hover:text-white cursor-pointer"
+                      >
+                        {suggestSafeVPNPortStart(newMaxProxies)}
+                      </button>
+                      ).
+                    </div>
+                  </div>
+                )}
                 {enrollErr && <div className="text-sm text-rose-400">{enrollErr}</div>}
                 <div className="flex justify-end gap-2 pt-2">
                   <button
