@@ -202,6 +202,16 @@ export const VPNAccountsView: React.FC = () => {
 
       <Toast message={msg} onClose={() => setMsg(null)} />
 
+      {!loading && vpnNodes.length === 0 && (
+        <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-xs text-amber-200 space-y-1.5">
+          <div className="font-semibold text-amber-100">Chưa có VPN Node (v6node-vpn) nào kết nối về Hub</div>
+          <p>
+            Vào mục <strong>Tổng quan Fleet → Thêm VPS Node → chọn VPN Geo-IPv4 (v6node-vpn)</strong> để lấy lệnh 1-liner cài đặt.
+            Bạn có thể chạy lệnh đó trực tiếp trên <strong>VPS đang chạy sẵn v6node (IPv6)</strong> (tự chạy thêm service tách biệt, không ảnh hưởng proxy IPv6) hoặc trên <strong>VPS mới chỉ có IPv4</strong>.
+          </p>
+        </div>
+      )}
+
       {/* Accounts List */}
       <div className="rounded-xl border border-slate-800 bg-slate-900/70 overflow-hidden">
         <div className="border-b border-slate-800 px-5 py-3.5 flex items-center justify-between">

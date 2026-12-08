@@ -64,6 +64,19 @@ func LicenseHint(walletKey string) string {
 	return "••••-" + k[len(k)-4:]
 }
 
+// FormatLicenseExpiry formats an Avast license expiry timestamp (accepting either Unix milliseconds or seconds)
+// as YYYY-MM-DD in UTC. Returns "" if raw <= 0.
+func FormatLicenseExpiry(raw int64) string {
+	if raw <= 0 {
+		return ""
+	}
+	// Avast get-exact-application-licenses returns epoch milliseconds (e.g. 1816617600000 -> 2027-07-26)
+	if raw >= 1_000_000_000_000 {
+		return time.UnixMilli(raw).UTC().Format("2006-01-02")
+	}
+	return time.Unix(raw, 0).UTC().Format("2006-01-02")
+}
+
 // DeriveFingerprint computes a deterministic 64-hex fingerprint from a stable seed (or random if empty).
 func DeriveFingerprint(seed string) string {
 	seed = strings.TrimSpace(seed)

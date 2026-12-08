@@ -1050,15 +1050,31 @@ func cmdUpdate(args []string) error {
 	fmt.Printf("✅ Đã cài binary mới vào %s\n", exePath)
 
 	if !*noRestart {
-		fmt.Println("🔄 Đang khởi động lại v6node.service...")
-		if out, err := exec.Command("systemctl", "restart", "v6node.service").CombinedOutput(); err != nil {
-			return fmt.Errorf("systemctl restart thất bại: %v (%s)", err, strings.TrimSpace(string(out)))
-		}
-		for i := 0; i < 25; i++ {
-			if _, err := os.Stat(DefaultSocketPath("")); err == nil {
-				break
+		restarted := 0
+		for _, unit := range []struct {
+			name string
+			sock string
+		}{
+			{"v6node.service", DefaultSocketPath("")},
+			{"v6node-vpn.service", DefaultVPNSocketPath("")},
+		} {
+			if _, statErr := os.Stat("/etc/systemd/system/" + unit.name); statErr != nil {
+				continue
 			}
-			time.Sleep(200 * time.Millisecond)
+			fmt.Printf("🔄 Đang khởi động lại %s...\n", unit.name)
+			if out, err := exec.Command("systemctl", "restart", unit.name).CombinedOutput(); err != nil {
+				return fmt.Errorf("systemctl restart %s thất bại: %v (%s)", unit.name, err, strings.TrimSpace(string(out)))
+			}
+			for i := 0; i < 25; i++ {
+				if _, err := os.Stat(unit.sock); err == nil {
+					break
+				}
+				time.Sleep(200 * time.Millisecond)
+			}
+			restarted++
+		}
+		if restarted == 0 {
+			fmt.Println("ℹ️  Không phát hiện v6node.service hoặc v6node-vpn.service đang cài trên máy.")
 		}
 	}
 

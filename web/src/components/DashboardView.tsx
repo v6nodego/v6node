@@ -9,6 +9,7 @@ import {
   Copy,
   Check,
   ChevronRight,
+  BookOpen,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { HubNode, OverviewData } from '../types';
@@ -22,6 +23,7 @@ export const DashboardView: React.FC<Props> = ({ onSelectNode }) => {
   const [nodes, setNodes] = useState<HubNode[]>([]);
   const [loading, setLoading] = useState(true);
   const [showEnroll, setShowEnroll] = useState(false);
+  const [showGuide, setShowGuide] = useState(false);
 
   // Enroll form state
   const [newName, setNewName] = useState('');
@@ -88,6 +90,13 @@ export const DashboardView: React.FC<Props> = ({ onSelectNode }) => {
         </div>
         <div className="flex items-center gap-2.5">
           <button
+            onClick={() => setShowGuide((v) => !v)}
+            className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 px-3.5 py-2 text-sm text-slate-200 transition cursor-pointer"
+          >
+            <BookOpen className="h-4 w-4 text-sky-400" />
+            Hướng dẫn cài Node
+          </button>
+          <button
             onClick={() => void loadData()}
             className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 px-3.5 py-2 text-sm text-slate-200 transition cursor-pointer"
           >
@@ -107,6 +116,67 @@ export const DashboardView: React.FC<Props> = ({ onSelectNode }) => {
           </button>
         </div>
       </div>
+
+      {/* Quick Install & Upgrade Guide */}
+      {showGuide && (
+        <div className="rounded-xl border border-sky-500/30 bg-slate-900/90 p-5 space-y-4 text-xs">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 text-sm font-semibold text-white">
+              <BookOpen className="h-4 w-4 text-sky-400" />
+              <span>Hướng dẫn Cài đặt & Nâng cấp VPS Node (IPv6 & VPN Geo-IPv4)</span>
+            </div>
+            <button
+              onClick={() => setShowGuide(false)}
+              className="rounded border border-slate-700 px-2 py-1 text-slate-400 hover:text-white cursor-pointer"
+            >
+              Ẩn
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3.5 space-y-2">
+              <div className="font-semibold text-violet-300">1. Cài thêm VPN Geo-IPv4 lên VPS đang chạy sẵn v6node (hoặc VPS chỉ có IPv4)</div>
+              <p className="text-slate-400 leading-relaxed">
+                Nhấn <strong className="text-white">Thêm VPS Node → chọn VPN Geo-IPv4 (v6node-vpn)</strong> để tạo lệnh 1-liner (<code>VPN_ONLY=1</code>). Chạy trực tiếp trên VPS đang có sẵn <code>v6node.service</code>:
+              </p>
+              <ul className="list-disc pl-4 space-y-1 text-slate-300">
+                <li>Tự tải & xác thực SHA-256 <code>sing-box 1.14.2</code>, tạo service độc lập <code>v6node-vpn.service</code> (0 capability, dải port <code>61000+</code>).</li>
+                <li>Cập nhật binary nguyên tử (<code>mv -f</code>), <strong>không làm rớt hay thay đổi</strong> các proxy IPv6 đang chạy.</li>
+                <li>Sau khi node online, vào mục <strong className="text-white">Tài khoản VPN → Cấp Lease</strong> cho VPN Node đó để bắt đầu tạo proxy HMA / NordVPN / File.</li>
+              </ul>
+            </div>
+
+            <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3.5 space-y-2.5">
+              <div className="font-semibold text-emerald-300">2. Lệnh nâng cấp & kiểm tra nhanh trên VPS Linux</div>
+              <div className="space-y-1.5">
+                <div className="text-slate-400">Nâng cấp binary mới nhất cho cả IPv6 & VPN (tự verify SHA-256, giữ nguyên proxy/quota):</div>
+                <div className="flex items-center gap-2">
+                  <code className="flex-1 rounded bg-slate-900 border border-slate-800 px-2.5 py-1.5 text-emerald-300 font-mono">
+                    sudo v6node update
+                  </code>
+                  <button
+                    onClick={() => copyText('sudo v6node update')}
+                    className="rounded border border-slate-700 p-1.5 text-slate-300 hover:bg-slate-800 cursor-pointer"
+                    title="Copy lệnh update"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+              <div className="space-y-1">
+                <div className="text-slate-400">Xem trạng thái & log từng service:</div>
+                <pre className="rounded bg-slate-900 border border-slate-800 p-2 text-[11px] text-sky-300 overflow-x-auto">{`# IPv6 Node (v6node.service):
+v6node status
+journalctl -u v6node -f
+
+# VPN Node (v6node-vpn.service):
+V6NODE_SOCKET=/run/v6node-vpn/agent.sock v6node status
+journalctl -u v6node-vpn -f`}</pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -442,6 +512,14 @@ export const DashboardView: React.FC<Props> = ({ onSelectNode }) => {
                     <Copy className="h-3.5 w-3.5" /> Copy lệnh cài đặt
                   </button>
                 </div>
+                {newKind === 'vpn' && (
+                  <div className="rounded-lg border border-violet-500/30 bg-violet-500/10 p-3 text-xs text-violet-200 space-y-1">
+                    <div className="font-semibold">Chạy được ngay trên VPS đang có sẵn v6node (IPv6) hoặc VPS chỉ có IPv4:</div>
+                    <p className="text-violet-200/80">
+                      Script tự tải <code>sing-box 1.14.2</code>, tạo service tách biệt <code>v6node-vpn.service</code> (dải port <code>{newPortStart}+</code>) mà không ảnh hưởng các proxy IPv6 hiện có. Nâng cấp sau này chỉ cần chạy <code>sudo v6node update</code>.
+                    </p>
+                  </div>
+                )}
                 <div className="flex justify-end">
                   <button
                     onClick={() => setShowEnroll(false)}

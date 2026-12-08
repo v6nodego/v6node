@@ -141,12 +141,12 @@ EOF
   sysctl -p "$conf_file" >/dev/null 2>&1 || true
 }
 
-# 1. Download or install v6node binary (shared by v6node.service and v6node-vpn.service)
+# 1. Download or install v6node binary atomically via mv -f (zero ETXTBSY even when v6node.service is running!)
 TARGET_BIN="/usr/local/bin/v6node"
 if [[ -n "$BIN_LOCAL" && -f "$BIN_LOCAL" ]]; then
-  install -m 0755 "$BIN_LOCAL" "$TARGET_BIN"
+  cp "$BIN_LOCAL" "${TARGET_BIN}.tmp"
 elif [[ -f "./bin/v6node-linux-${GOARCH}" ]]; then
-  install -m 0755 "./bin/v6node-linux-${GOARCH}" "$TARGET_BIN"
+  cp "./bin/v6node-linux-${GOARCH}" "${TARGET_BIN}.tmp"
 else
   if [[ -z "$BIN_URL" ]]; then
     if [[ "$VERSION" == "latest" ]]; then
@@ -157,10 +157,15 @@ else
   fi
   echo "📥 Đang tải v6node (${GOARCH}) từ ${BIN_URL}..."
   curl -fsSL "$BIN_URL" -o "${TARGET_BIN}.tmp"
-  install -m 0755 "${TARGET_BIN}.tmp" "$TARGET_BIN"
-  rm -f "${TARGET_BIN}.tmp"
 fi
-echo "✅ Đã cài binary: $TARGET_BIN"
+chmod 0755 "${TARGET_BIN}.tmp"
+chown root:root "${TARGET_BIN}.tmp"
+mv -f "${TARGET_BIN}.tmp" "$TARGET_BIN"
+echo "✅ Đã cài binary (atomic swap): $TARGET_BIN"
+
+if [[ "$INSTALL_IPV6" == false && "$INSTALL_VPN" == true ]] && systemctl is-active --quiet v6node.service 2>/dev/null; then
+  echo "ℹ️  Phát hiện v6node.service (IPv6) đang chạy trên VPS này — giữ nguyên toàn bộ proxy IPv6, chỉ cài thêm v6node-vpn.service độc lập!"
+fi
 
 # -----------------------------------------------------------------------------
 # PART A: IPv6 Node Service (v6node.service, user v6node, CAP_NET_ADMIN)
@@ -354,7 +359,8 @@ PY
   chown -R v6node-vpn:v6node-vpn /var/lib/v6node-vpn /run/v6node-vpn
   chmod 700 /var/lib/v6node-vpn
 
-  merge_reserved_ports /etc/sysctl.d/90-v6node-vpn.conf "$VPN_PORT_START" "$VPN_PORT_END"
+  # Merge VPN ports into shared /etc/sysctl.d/90-v6node.conf so IPv6 & VPN never overwrite each other's reserved ports
+  merge_reserved_ports /etc/sysctl.d/90-v6node.conf "$VPN_PORT_START" "$VPN_PORT_END"
 
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
     ufw allow "${VPN_PORT_START}:${VPN_PORT_END}/tcp" comment "v6node vpn proxies" >/dev/null 2>&1 || true
@@ -380,7 +386,7 @@ RuntimeDirectory=v6node-vpn
 RuntimeDirectoryMode=0750
 AmbientCapabilities=
 CapabilityBoundingSet=
-ExecStartPre=+/sbin/sysctl -p /etc/sysctl.d/90-v6node-vpn.conf
+ExecStartPre=+/sbin/sysctl -p /etc/sysctl.d/90-v6node.conf
 ExecStart=/usr/local/bin/v6node vpn-agent \\
   -data-dir /var/lib/v6node-vpn \\
   -socket /run/v6node-vpn/agent.sock \\

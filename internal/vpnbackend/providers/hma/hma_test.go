@@ -121,7 +121,13 @@ func TestHMASePlatformFlowAndTokenRenewal(t *testing.T) {
 		AvastLicenseHost: mock.URL,
 	})
 
-	// 1. Register device
+	// 1. Register device (and verify millisecond vs second license expiry formatting)
+	if got := hma.FormatLicenseExpiry(1816617600000); got != "2027-07-26" {
+		t.Fatalf("expected 2027-07-26 for ms timestamp, got %q", got)
+	}
+	if got := hma.FormatLicenseExpiry(1893456000); got != "2030-01-01" {
+		t.Fatalf("expected 2030-01-01 for sec timestamp, got %q", got)
+	}
 	fp := hma.DeriveFingerprint("test-account-1")
 	sec, _, err := hma.RegisterDevice(ctx, cli, "TEST-HMA-KEY-1234", fp)
 	if err != nil {

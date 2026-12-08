@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 
 	"v6node/internal/model"
 	fileprovider "v6node/internal/vpnbackend/providers/file"
@@ -106,8 +105,8 @@ func (s *Service) CreateVPNAccount(ctx context.Context, req CreateVPNAccountRequ
 		if len(sec.DeviceUDID) >= 8 {
 			meta["device_hint"] = "…" + sec.DeviceUDID[len(sec.DeviceUDID)-8:]
 		}
-		if sec.LicenseExpiresUnix > 0 {
-			meta["expires_at"] = time.Unix(sec.LicenseExpiresUnix, 0).UTC().Format("2006-01-02")
+		if expStr := hma.FormatLicenseExpiry(sec.LicenseExpiresUnix); expStr != "" {
+			meta["expires_at"] = expStr
 		}
 		defaultConc = 5
 

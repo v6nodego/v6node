@@ -254,7 +254,65 @@ func OpenHubRepo(path string, cipher *auth.CipherBox) (*HubRepo, error) {
 		_ = sqldb.Close()
 		return nil, err
 	}
-	return &HubRepo{db: sqldb, cipher: cipher}, nil
+	r := &HubRepo{db: sqldb, cipher: cipher}
+	r.repairHMAMillisecondExpiries()
+	return r, nil
+}
+
+// repairHMAMillisecondExpiries auto-fixes legacy HMA meta.expires_at values that were formatted
+// from Avast millisecond timestamps as seconds (e.g. "59538-03-28" -> "2027-xx-xx").
+func (r *HubRepo) repairHMAMillisecondExpiries() {
+	if r.cipher == nil {
+		return
+	}
+	rows, err := r.db.Query(`SELECT id, secret_enc, meta_json FROM vpn_accounts WHERE provider = 'hma'`)
+	if err != nil {
+		return
+	}
+	type fixItem struct {
+		id      string
+		metaStr string
+	}
+	var updates []fixItem
+	for rows.Next() {
+		var id, secEnc, metaStr string
+		if rows.Scan(&id, &secEnc, &metaStr) != nil {
+			continue
+		}
+		var meta map[string]string
+		if json.Unmarshal([]byte(metaStr), &meta) != nil || meta == nil {
+			continue
+		}
+		exp := meta["expires_at"]
+		// Normal ISO date is 10 chars (YYYY-MM-DD); >10 chars means year > 9999 (ms treated as sec)
+		if len(exp) <= 10 {
+			continue
+		}
+		plain, err := r.cipher.Decrypt(secEnc)
+		if err != nil {
+			continue
+		}
+		var sec struct {
+			LicenseExpiresUnix int64 `json:"license_expires_unix"`
+		}
+		if json.Unmarshal([]byte(plain), &sec) != nil || sec.LicenseExpiresUnix <= 0 {
+			continue
+		}
+		var fixed string
+		if sec.LicenseExpiresUnix >= 1_000_000_000_000 {
+			fixed = time.UnixMilli(sec.LicenseExpiresUnix).UTC().Format("2006-01-02")
+		} else {
+			fixed = time.Unix(sec.LicenseExpiresUnix, 0).UTC().Format("2006-01-02")
+		}
+		meta["expires_at"] = fixed
+		if b, err := json.Marshal(meta); err == nil {
+			updates = append(updates, fixItem{id: id, metaStr: string(b)})
+		}
+	}
+	_ = rows.Close()
+	for _, u := range updates {
+		_, _ = r.db.Exec(`UPDATE vpn_accounts SET meta_json = ? WHERE id = ?`, u.metaStr, u.id)
+	}
 }
 
 func (r *HubRepo) DB() *sql.DB  { return r.db }
