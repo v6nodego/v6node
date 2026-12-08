@@ -279,30 +279,45 @@ journalctl -u v6node-vpn -f`}</pre>
                 </tr>
               ) : (
                 (() => {
-                  // Group sibling IPv6 & VPN nodes sharing the same VPS host_id (machine_id) together
+                  // Group sibling IPv6 & VPN nodes running on the SAME VPS.
+                  // Include ipv4_public alongside host_id because many VPS templates share the same /etc/machine-id across distinct VPS instances.
+                  const hostGroupKey = (n: HubNode) => {
+                    const hid = n.host_id || n.machine_id || '';
+                    const ip = (n.ipv4_public || '').trim();
+                    if (ip && hid) return `${hid}@${ip}`;
+                    return ip || hid;
+                  };
                   const byHost = new Map<string, HubNode[]>();
                   for (const n of nodes) {
-                    const hid = n.host_id || n.machine_id || '';
-                    if (hid) {
-                      const arr = byHost.get(hid) || [];
+                    const gk = hostGroupKey(n);
+                    if (gk) {
+                      const arr = byHost.get(gk) || [];
                       arr.push(n);
-                      byHost.set(hid, arr);
+                      byHost.set(gk, arr);
                     }
                   }
+                  const groupLabel = (gk: string) => {
+                    const members = byHost.get(gk) || [];
+                    const primary = members.find((m) => m.node_kind !== 'vpn') || members[0];
+                    return primary ? primary.name : gk;
+                  };
                   const ordered = [...nodes].sort((a, b) => {
-                    const ha = a.host_id || a.machine_id || a.id;
-                    const hb = b.host_id || b.machine_id || b.id;
-                    if (ha === hb) {
-                      const ka = a.node_kind === 'vpn' ? 1 : 0;
-                      const kb = b.node_kind === 'vpn' ? 1 : 0;
-                      return ka - kb;
+                    const ga = hostGroupKey(a) || a.id;
+                    const gb = hostGroupKey(b) || b.id;
+                    if (ga !== gb) {
+                      const cmp = groupLabel(ga).localeCompare(groupLabel(gb));
+                      if (cmp !== 0) return cmp;
+                      return ga.localeCompare(gb);
                     }
+                    const ka = a.node_kind === 'vpn' ? 1 : 0;
+                    const kb = b.node_kind === 'vpn' ? 1 : 0;
+                    if (ka !== kb) return ka - kb;
                     return a.name.localeCompare(b.name);
                   });
                   return ordered.map((n) => {
                     const pct = n.max_proxies > 0 ? Math.min(100, Math.round((n.proxy_count / n.max_proxies) * 100)) : 0;
-                    const hid = n.host_id || n.machine_id || '';
-                    const siblings = hid ? (byHost.get(hid) || []).filter((s) => s.id !== n.id) : [];
+                    const gk = hostGroupKey(n);
+                    const siblings = gk ? (byHost.get(gk) || []).filter((s) => s.id !== n.id) : [];
                     return (
                       <tr
                         key={n.id}
@@ -323,7 +338,7 @@ journalctl -u v6node-vpn -f`}</pre>
                             </span>
                             {siblings.length > 0 && (
                               <span
-                                title={`Chạy chung VPS (host_id: ${hid.slice(0, 12)}…) với: ${siblings.map((s) => s.name).join(', ')}`}
+                                title={`Chạy chung VPS (${n.ipv4_public || gk}) với: ${siblings.map((s) => s.name).join(', ')}`}
                                 className="rounded bg-slate-800/90 border border-slate-700 px-1.5 py-0.5 text-[10px] text-emerald-300"
                               >
                                 Cùng VPS: {siblings.map((s) => s.name).join(', ')}
