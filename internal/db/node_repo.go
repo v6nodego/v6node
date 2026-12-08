@@ -899,6 +899,18 @@ func (r *NodeRepo) GetVPNLease(ctx context.Context, id string) (*model.VPNAccoun
 	return &l, nil
 }
 
+// UpdateVPNLeaseSecret persists a refreshed derived secret (e.g. HMA 7-day passage password refresh) encrypted on disk.
+func (r *NodeRepo) UpdateVPNLeaseSecret(ctx context.Context, leaseID, derivedSecretJSON string) error {
+	secEnc, err := r.encryptSecret(derivedSecretJSON)
+	if err != nil {
+		return err
+	}
+	_, err = r.db.ExecContext(ctx, `
+		UPDATE vpn_leases SET derived_secret_enc = ?, updated_at = ? WHERE id = ?
+	`, secEnc, time.Now().UTC().Format(time.RFC3339Nano), leaseID)
+	return err
+}
+
 func (r *NodeRepo) scanVPNLease(s rowScanner) (model.VPNAccountLease, error) {
 	var l model.VPNAccountLease
 	var metaStr, secEnc, created, updated string

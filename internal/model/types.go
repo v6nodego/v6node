@@ -23,10 +23,11 @@ const (
 	BackendVPN    = "vpn"
 )
 
-// Supported VPN providers (v1).
+// Supported VPN providers.
 const (
 	VPNProviderFile    = "file"
 	VPNProviderNordVPN = "nordvpn"
+	VPNProviderHMA     = "hma"
 )
 
 // VPN tunnel health state machine states.

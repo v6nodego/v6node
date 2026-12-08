@@ -132,7 +132,7 @@ export interface RotationLog {
 export interface VPNAccount {
   id: string;
   name: string;
-  provider: 'file' | 'nordvpn' | string;
+  provider: 'file' | 'nordvpn' | 'hma' | string;
   label: string;
   max_concurrent: number;
   allocated_seats: number;

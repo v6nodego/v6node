@@ -7,16 +7,18 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"v6node/internal/model"
 	fileprovider "v6node/internal/vpnbackend/providers/file"
+	"v6node/internal/vpnbackend/providers/hma"
 	"v6node/internal/vpnbackend/providers/nordvpn"
 )
 
-// CreateVPNAccountRequest creates either a `file` (.conf/.ovpn) or `nordvpn` (token/key) VPN account at Hub.
+// CreateVPNAccountRequest creates a `file` (.conf/.ovpn), `nordvpn` (token/key), or `hma` (license key) VPN account at Hub.
 type CreateVPNAccountRequest struct {
 	Name          string `json:"name"`
-	Provider      string `json:"provider"` // file | nordvpn
+	Provider      string `json:"provider"` // file | nordvpn | hma
 	Label         string `json:"label"`
 	MaxConcurrent int    `json:"max_concurrent"`
 
@@ -29,6 +31,9 @@ type CreateVPNAccountRequest struct {
 
 	// NordVPN provider field (either 44-char WireGuard private key OR 64-hex access token exchanged once & discarded)
 	NordCredential string `json:"nord_credential,omitempty"`
+
+	// HMA provider field (Avast/HMA subscription license / wallet key)
+	HMALicenseKey string `json:"hma_license_key,omitempty"`
 }
 
 // CreateVPNAccount validates provider inputs, derives the minimal secret (discarding 1-time tokens),
@@ -79,8 +84,35 @@ func (s *Service) CreateVPNAccount(ctx context.Context, req CreateVPNAccountRequ
 		meta["protocol"] = "wireguard"
 		defaultConc = 6
 
+	case model.VPNProviderHMA:
+		licenseKey := strings.TrimSpace(req.HMALicenseKey)
+		if licenseKey == "" {
+			return nil, errors.New("hma: vui lòng nhập HMA License Key")
+		}
+		// Deterministic fingerprint per account name so re-adding reuses the same HMA device slot!
+		fp := hma.DeriveFingerprint(name)
+		sec, _, err := hma.RegisterDevice(ctx, s.hmaCatalog.Client(), licenseKey, fp)
+		if err != nil {
+			return nil, err
+		}
+		b, err := json.Marshal(sec)
+		if err != nil {
+			return nil, err
+		}
+		derivedJSON = string(b)
+		meta["protocol"] = "openvpn"
+		meta["source"] = "se-platform"
+		meta["license_hint"] = hma.LicenseHint(licenseKey)
+		if len(sec.DeviceUDID) >= 8 {
+			meta["device_hint"] = "…" + sec.DeviceUDID[len(sec.DeviceUDID)-8:]
+		}
+		if sec.LicenseExpiresUnix > 0 {
+			meta["expires_at"] = time.Unix(sec.LicenseExpiresUnix, 0).UTC().Format("2006-01-02")
+		}
+		defaultConc = 5
+
 	default:
-		return nil, fmt.Errorf("provider VPN chưa được hỗ trợ: %q (hỗ trợ v1: file, nordvpn)", provider)
+		return nil, fmt.Errorf("provider VPN chưa được hỗ trợ: %q (hỗ trợ: file, nordvpn, hma)", provider)
 	}
 
 	maxConc := req.MaxConcurrent
@@ -120,6 +152,12 @@ func (s *Service) ListVPNAccountLocations(ctx context.Context, accountID string)
 		return []model.VPNLocation{sec.Location(acc.ID, acc.Name)}, nil
 	case model.VPNProviderNordVPN:
 		return s.nordCatalog.ModelLocations(ctx)
+	case model.VPNProviderHMA:
+		sec, err := hma.DecodeHMASecret(plainSec)
+		if err != nil {
+			return nil, err
+		}
+		return s.hmaCatalog.ModelLocations(ctx, sec.TenantID)
 	default:
 		return []model.VPNLocation{}, nil
 	}

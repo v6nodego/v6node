@@ -34,6 +34,7 @@ import (
 	"v6node/internal/tunnel"
 	"v6node/internal/vpnbackend"
 	fileprovider "v6node/internal/vpnbackend/providers/file"
+	"v6node/internal/vpnbackend/providers/hma"
 	"v6node/internal/vpnbackend/providers/nordvpn"
 )
 
@@ -76,6 +77,7 @@ type VPNConfig struct {
 	ProcessRunner     vpnbackend.ProcessRunner
 	Prober            *vpnbackend.Prober
 	NordCatalog       *nordvpn.Catalog
+	HMACatalog        *hma.Catalog
 	StartQueue        *vpnbackend.StartQueue
 	HealthInterval    time.Duration
 	StartupTimeout    time.Duration
@@ -121,6 +123,7 @@ type VPNService struct {
 	runner         vpnbackend.ProcessRunner
 	prober         *vpnbackend.Prober
 	nordCatalog    *nordvpn.Catalog
+	hmaCatalog     *hma.Catalog
 	startQueue     *vpnbackend.StartQueue
 	singBoxVersion string
 	memAvailFn     func() int64
@@ -265,6 +268,10 @@ func NewVPNService(ctx context.Context, cfg VPNConfig) (*VPNService, error) {
 	if catalog == nil {
 		catalog = nordvpn.NewCatalog(filepath.Join(cfg.DataDir, "nordvpn-servers.json"), nil)
 	}
+	hmaCat := cfg.HMACatalog
+	if hmaCat == nil {
+		hmaCat = hma.NewCatalog(filepath.Join(cfg.DataDir, "hma-catalog.json"), nil)
+	}
 	sq := cfg.StartQueue
 	if sq == nil {
 		sq = vpnbackend.NewStartQueue(3, 2*time.Second, 5*time.Second)
@@ -294,6 +301,7 @@ func NewVPNService(ctx context.Context, cfg VPNConfig) (*VPNService, error) {
 		runner:         runner,
 		prober:         prober,
 		nordCatalog:    catalog,
+		hmaCatalog:     hmaCat,
 		startQueue:     sq,
 		singBoxVersion: sbVer,
 		memAvailFn:     memFn,
@@ -671,6 +679,16 @@ func (s *VPNService) ListLocationsForLease(ctx context.Context, leaseID string) 
 				loc.ServerCount = len(partServers)
 				out = append(out, loc)
 			}
+		case model.VPNProviderHMA:
+			sec, err := hma.DecodeHMASecret(l.DerivedSecretJSON)
+			if err != nil {
+				continue
+			}
+			locs, err := s.hmaCatalog.ModelLocations(ctx, sec.TenantID)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, locs...)
 		}
 	}
 	return out, nil
@@ -1199,6 +1217,14 @@ func (s *VPNService) portSupervisorLoop(ctx context.Context, port int) {
 				return
 			}
 			if authFail {
+				// HMA OpenVPN passwords rotate every 7 days on passage: try refreshing once before failing!
+				if lease.Provider == model.VPNProviderHMA && s.refreshHMALeaseCredentials(ctx, lease) {
+					failures++
+					if !s.sleepRetryBackoff(ctx, port, failures, "đã làm mới OpenVPN credentials HMA, đang nối lại...") {
+						return
+					}
+					continue
+				}
 				// Terminal auth failure — stop retrying to avoid provider bans (H6)
 				s.setRuntimeState(port, model.VPNStateFailed, "", "", 0, "xác thực VPN thất bại: "+startErr.Error(), nil)
 				go s.pushVPNStats(context.Background(), true)
@@ -1206,7 +1232,7 @@ func (s *VPNService) portSupervisorLoop(ctx context.Context, port int) {
 			}
 			// Mark server cooldown and rotate to another server on next attempt
 			_ = s.repo.MarkVPNServerHealth(ctx, lease.AccountID, srvIP, "cooldown", startErr.Error(), 10*time.Minute)
-			if lease.Provider == model.VPNProviderNordVPN {
+			if lease.Provider == model.VPNProviderNordVPN || lease.Provider == model.VPNProviderHMA {
 				if alt, err := s.pickServerForLease(ctx, *lease, p.VPNLocation, s.activeServersForAccount(lease.AccountID, port)); err == nil {
 					p.VPNServerIP = alt
 					_, _ = s.repo.UpsertProxy(ctx, *p)
@@ -1744,6 +1770,43 @@ func (s *VPNService) pickServerForLease(ctx context.Context, lease model.VPNAcco
 		topN := min(3, len(pool))
 		return pool[rand.IntN(topN)].IP, nil
 
+	case model.VPNProviderHMA:
+		sec, err := hma.DecodeHMASecret(lease.DerivedSecretJSON)
+		if err != nil {
+			return "", err
+		}
+		ips, err := s.hmaCatalog.DiscoverOpenVPN(ctx, lease.AccountID, *sec, locKey)
+		if err != nil {
+			return "", err
+		}
+		var inPart, fallbackPool []string
+		for _, ip := range ips {
+			if blocked[ip] || exclude[ip] {
+				continue
+			}
+			if vpnbackend.ServerPartitionMatch(ip, lease.PartitionIndex, lease.PartitionTotal) {
+				inPart = append(inPart, ip)
+			} else {
+				fallbackPool = append(fallbackPool, ip)
+			}
+		}
+		pool := inPart
+		if len(pool) == 0 {
+			pool = fallbackPool
+		}
+		if len(pool) == 0 {
+			// If all discovered gateways are excluded/current (e.g. tiny city), pick first non-blocked IP
+			for _, ip := range ips {
+				if !blocked[ip] {
+					return ip, nil
+				}
+			}
+			return "", fmt.Errorf("hma: hết OpenVPN gateway khả dụng cho %s", locKey)
+		}
+		// Freshly discovered IPs are sorted first by DiscoverOpenVPN; pick from top-3 fresh IPs
+		topN := min(3, len(pool))
+		return pool[rand.IntN(topN)], nil
+
 	default:
 		return "", fmt.Errorf("provider VPN không hỗ trợ: %s", lease.Provider)
 	}
@@ -1763,9 +1826,43 @@ func (s *VPNService) buildEndpointForLease(ctx context.Context, lease model.VPNA
 			return nil, err
 		}
 		return s.nordCatalog.BuildEndpoint(ctx, sec.PrivateKey, serverIP)
+	case model.VPNProviderHMA:
+		sec, err := hma.DecodeHMASecret(lease.DerivedSecretJSON)
+		if err != nil {
+			return nil, err
+		}
+		if sec.CredentialsDue(time.Now().UTC()) {
+			if refreshed, rerr := hma.RefreshCredentials(ctx, s.hmaCatalog.Client(), s.hmaCatalog.MinterFor(lease.AccountID, *sec), sec); rerr == nil && refreshed != nil {
+				sec = refreshed
+				if b, merr := json.Marshal(refreshed); merr == nil {
+					_ = s.repo.UpdateVPNLeaseSecret(ctx, lease.ID, string(b))
+				}
+			}
+		}
+		return sec.BuildEndpoint(serverIP)
 	default:
 		return nil, fmt.Errorf("provider không hỗ trợ: %s", lease.Provider)
 	}
+}
+
+func (s *VPNService) refreshHMALeaseCredentials(ctx context.Context, lease *model.VPNAccountLease) bool {
+	sec, err := hma.DecodeHMASecret(lease.DerivedSecretJSON)
+	if err != nil {
+		return false
+	}
+	refreshed, err := hma.RefreshCredentials(ctx, s.hmaCatalog.Client(), s.hmaCatalog.MinterFor(lease.AccountID, *sec), sec)
+	if err != nil || refreshed == nil {
+		return false
+	}
+	b, err := json.Marshal(refreshed)
+	if err != nil {
+		return false
+	}
+	if err := s.repo.UpdateVPNLeaseSecret(ctx, lease.ID, string(b)); err != nil {
+		return false
+	}
+	lease.DerivedSecretJSON = string(b)
+	return true
 }
 
 func (s *VPNService) hubEchoURL(ctx context.Context) string {
@@ -2457,11 +2554,16 @@ func detectLocalIPv4() string {
 }
 
 func locationCountryCode(locKey string) string {
-	// nordvpn:US-NEW-YORK -> US
-	if strings.HasPrefix(locKey, "nordvpn:") {
-		rest := strings.TrimPrefix(locKey, "nordvpn:")
-		if idx := strings.IndexByte(rest, '-'); idx == 2 {
-			return strings.ToUpper(rest[:2])
+	// nordvpn:US-NEW-YORK -> US | hma:US-NY-NYC -> US
+	for _, pfx := range []string{"nordvpn:", "hma:"} {
+		if strings.HasPrefix(locKey, pfx) {
+			rest := strings.TrimPrefix(locKey, pfx)
+			if len(rest) == 2 {
+				return strings.ToUpper(rest)
+			}
+			if idx := strings.IndexByte(rest, '-'); idx == 2 {
+				return strings.ToUpper(rest[:2])
+			}
 		}
 	}
 	return ""

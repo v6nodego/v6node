@@ -1244,7 +1244,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                   >
                     {filteredVpnLocs.map((loc) => (
                       <option key={loc.key} value={loc.key}>
-                        [{loc.country}] {loc.label} ({loc.server_count} server){loc.virtual ? ' [Virtual]' : ''}
+                        [{loc.country}] {loc.label} ({loc.provider === 'hma' && loc.server_count === 0 ? 'dynamic pool' : `${loc.server_count} server`}){loc.virtual ? ' [Virtual]' : ''}
                       </option>
                     ))}
                   </select>

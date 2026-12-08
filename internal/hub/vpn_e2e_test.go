@@ -24,6 +24,7 @@ import (
 	"v6node/internal/model"
 	"v6node/internal/proxyengine"
 	"v6node/internal/vpnbackend"
+	"v6node/internal/vpnbackend/providers/hma"
 	"v6node/internal/vpnbackend/providers/nordvpn"
 )
 
@@ -692,5 +693,222 @@ func TestHubVPNNodeE2ELifecycle(t *testing.T) {
 	activeAfterRevoke, _, _ := fakeRunner.Stats()
 	if activeAfterRevoke != 0 {
 		t.Fatalf("expected 0 active sing-box processes after lease revocation, got %d", activeAfterRevoke)
+	}
+}
+
+func TestHubHMAVPNE2ELifecycle(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tenant := hma.DefaultHMATenantID
+	udid := "U1." + tenant + ".hma101." + strings.Repeat("ef", 32)
+	devPass := strings.Repeat("12", 32)
+	sampleCA := "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0Z3VS5JJcds3xfn/ygWy\n-----END CERTIFICATE-----"
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	pay := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"sub":"%s","exp":%d}`, udid, time.Now().Add(6*time.Hour).Unix())))
+	validJWT := hdr + "." + pay + ".sig"
+
+	var discoverRound atomic.Int32
+	hmaMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/query/get-exact-application-licenses":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id":"aaaa-bbbb-cccc","walletKeys":["HMA-LIC-9999"],"expires":1893456000,"mode":"PAID"}]`))
+		case r.URL.Path == "/aladdin/v1/authorization/associate-license":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"device_udid":"%s","access_token":"%s","refresh_token":"hma-ref-1"}`, udid, validJWT)
+		case strings.HasPrefix(r.URL.Path, "/passage/v6/devices/"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": map[string]any{"code": 0},
+				"data": map[string]any{
+					"credentials": map[string]any{
+						"device_udid":            udid,
+						"device_password":        devPass,
+						"openvpn_ca_certificate": sampleCA,
+					},
+				},
+			})
+		case r.URL.Path == "/elysium/v1/renew":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"access_token":"%s","refresh_token":"hma-ref-2"}`, validJWT)
+		case r.URL.Path == "/discovery/v12/geos":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":{"code":0},"data":{"geos":[
+				{"location_key":"SG","country_code":"SG","country":"Singapore","state":"active","cities":[
+					{"location_key":"SG-SG-SGP","location_city":"Singapore","state":"active"}
+				]}
+			]}}`))
+		case r.URL.Path == "/discovery/v9/discover":
+			round := discoverRound.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			ip := "198.51.100.81"
+			if round >= 2 {
+				ip = "198.51.100.82"
+			}
+			_, _ = fmt.Fprintf(w, `{"status":{"code":0},"data":{"current_time":1700000000,"expires_at":1700000120,"ips":[
+				{"ip":"%s","protocol":"openvpn","udp_ports":[1194],"geo":{"country_code":"SG","location_key":"SG-SG-SGP","city":"Singapore"}}
+			]}}`, ip)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer hmaMock.Close()
+
+	hubDir := t.TempDir()
+	hmaEps := hma.Endpoints{SEHost: hmaMock.URL, AvastLicenseHost: hmaMock.URL}
+	hubSvc, err := hub.NewService(hub.Config{
+		DataDir:       hubDir,
+		MasterKeyPath: filepath.Join(hubDir, "master.key"),
+		AdminUser:     "admin",
+		AdminPass:     "AdminHMA123!",
+		HMACatalog:    hma.NewCatalog(filepath.Join(hubDir, "hma.json"), hma.NewClient(hmaMock.Client(), hmaEps)),
+	})
+	if err != nil {
+		t.Fatalf("NewService hub: %v", err)
+	}
+	defer hubSvc.Close()
+
+	ts := httptest.NewServer(hubSvc.Handler())
+	defer ts.Close()
+	cli := ts.Client()
+
+	resp, raw := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/auth/login", "", nil, "", map[string]string{
+		"username": "admin", "password": "AdminHMA123!",
+	})
+	var sessCookie *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == "v6node_session" {
+			sessCookie = c
+		}
+	}
+	var loginBody struct{ CSRFToken string `json:"csrf_token"` }
+	_ = json.Unmarshal(raw, &loginBody)
+	csrf := loginBody.CSRFToken
+
+	_, rawTok := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/enroll-token", "", sessCookie, csrf, map[string]any{
+		"name": "vps-hma-01", "node_kind": "vpn", "port_start": 61600, "max_proxies": 10,
+	})
+	var tokResp struct{ Token string `json:"token"` }
+	_ = json.Unmarshal(rawTok, &tokResp)
+
+	fakeRunner := &fakeSingBoxRunner{
+		serverToExitIP: map[string]string{
+			"198.51.100.81": "203.0.113.81",
+			"198.51.100.82": "203.0.113.82",
+		},
+	}
+	prober := vpnbackend.NewProber(proxyengine.NewSSRFGuard(true))
+	prober.Connectivity = "http://connectivity.example.com/generate_204"
+	prober.FallbackEchos = []string{"http://ipify.example.com/json"}
+
+	vpnDir := t.TempDir()
+	vpnAgent, err := agent.NewVPNService(ctx, agent.VPNConfig{
+		DataDir:          vpnDir,
+		ListenHost:       "127.0.0.1",
+		PortStart:        61600,
+		MaxProxies:       10,
+		GraceDrainSec:    1,
+		ProcessRunner:    fakeRunner,
+		Prober:           prober,
+		HMACatalog:       hma.NewCatalog(filepath.Join(vpnDir, "hma.json"), hma.NewClient(hmaMock.Client(), hmaEps)),
+		StartQueue:       vpnbackend.NewStartQueue(3, 0, 0),
+		HealthInterval:   5 * time.Second,
+		StartupTimeout:   5 * time.Second,
+		MemAvailFn:       func() int64 { return 512 },
+		SkipVersionCheck: true,
+	})
+	if err != nil {
+		t.Fatalf("NewVPNService: %v", err)
+	}
+	defer vpnAgent.Close()
+	if err := vpnAgent.Start(ctx); err != nil {
+		t.Fatalf("start vpn: %v", err)
+	}
+	enr, err := vpnAgent.Enroll(ctx, ts.URL, tokResp.Token)
+	if err != nil {
+		t.Fatalf("enroll vpn: %v", err)
+	}
+	for dl := time.Now().Add(4 * time.Second); time.Now().Before(dl) && !hubSvc.Broker().IsOnline(enr.NodeID); {
+		time.Sleep(40 * time.Millisecond)
+	}
+
+	// Add HMA account via license key
+	respAcc, rawAcc := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/vpn/accounts", "", sessCookie, csrf, map[string]any{
+		"name":            "hma-team-1",
+		"provider":        "hma",
+		"hma_license_key": "HMA-LIC-9999",
+		"max_concurrent":  5,
+	})
+	if respAcc.StatusCode != http.StatusCreated {
+		t.Fatalf("create hma account failed: %d %s", respAcc.StatusCode, string(rawAcc))
+	}
+	var acc model.VPNAccount
+	_ = json.Unmarshal(rawAcc, &acc)
+
+	// Lease to VPN node
+	respL, rawL := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/vpn/accounts/"+acc.ID+"/leases", "", sessCookie, csrf, map[string]any{
+		"node_id": enr.NodeID, "seat_budget": 2,
+	})
+	if respL.StatusCode != http.StatusCreated {
+		t.Fatalf("lease hma failed: %d %s", respL.StatusCode, string(rawL))
+	}
+	var lease model.VPNAccountLease
+	_ = json.Unmarshal(rawL, &lease)
+
+	// Fetch geos locations (dynamic: server_count=0 before first discover)
+	_, rawLocs := doJSON(t, cli, http.MethodGet, ts.URL+"/api/v1/vpn/accounts/"+acc.ID+"/locations", "", sessCookie, "", nil)
+	var locs []model.VPNLocation
+	_ = json.Unmarshal(rawLocs, &locs)
+	if len(locs) != 1 || locs[0].Key != "hma:SG-SG-SGP" {
+		t.Fatalf("unexpected HMA geos locations: %+v", locs)
+	}
+
+	// Create HMA proxy -> triggers dynamic discover -> online with exit IP 203.0.113.81
+	respCr, rawCr := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+enr.NodeID+"/vpn/proxies", "", sessCookie, csrf, model.CreateVPNProxyRequest{
+		Port:        61600,
+		Protocol:    model.ProtoMixed,
+		LeaseID:     lease.ID,
+		LocationKey: locs[0].Key,
+	})
+	if respCr.StatusCode != http.StatusCreated {
+		t.Fatalf("create hma proxy failed: %d %s", respCr.StatusCode, string(rawCr))
+	}
+
+	var p1 model.HubMirrorProxy
+	for dl := time.Now().Add(5 * time.Second); time.Now().Before(dl); {
+		_, prRaw := doJSON(t, cli, http.MethodGet, ts.URL+"/api/v1/nodes/"+enr.NodeID+"/proxies", "", sessCookie, "", nil)
+		var list []model.HubMirrorProxy
+		_ = json.Unmarshal(prRaw, &list)
+		if len(list) == 1 && list[0].VPNState == model.VPNStateOnline && list[0].ExitIP == "203.0.113.81" {
+			p1 = list[0]
+			break
+		}
+		time.Sleep(60 * time.Millisecond)
+	}
+	if p1.ExitIP != "203.0.113.81" {
+		t.Fatalf("HMA proxy did not reach online with exit IP 203.0.113.81: %+v", p1)
+	}
+
+	// Rotate HMA proxy -> discovers fresh gateway 198.51.100.82 -> Blue/Green swaps to 203.0.113.82!
+	respRot, _ := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+enr.NodeID+"/proxies/rotate", "", sessCookie, csrf, model.RotateRequest{
+		Ports: []int{61600},
+	})
+	if respRot.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted for HMA rotate, got %d", respRot.StatusCode)
+	}
+	var pAfter model.HubMirrorProxy
+	for dl := time.Now().Add(5 * time.Second); time.Now().Before(dl); {
+		_, prRaw := doJSON(t, cli, http.MethodGet, ts.URL+"/api/v1/nodes/"+enr.NodeID+"/proxies", "", sessCookie, "", nil)
+		var list []model.HubMirrorProxy
+		_ = json.Unmarshal(prRaw, &list)
+		if len(list) == 1 && list[0].Generation >= 2 && list[0].ExitIP == "203.0.113.82" {
+			pAfter = list[0]
+			break
+		}
+		time.Sleep(60 * time.Millisecond)
+	}
+	if pAfter.ExitIP != "203.0.113.82" {
+		t.Fatalf("HMA rotation did not swap to newly discovered IP 203.0.113.82: %+v", pAfter)
 	}
 }

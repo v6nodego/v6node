@@ -15,10 +15,11 @@ export const VPNAccountsView: React.FC = () => {
 
   // Add account modal
   const [showAdd, setShowAdd] = useState(false);
-  const [provider, setProvider] = useState<'nordvpn' | 'file'>('nordvpn');
+  const [provider, setProvider] = useState<'hma' | 'nordvpn' | 'file'>('hma');
   const [name, setName] = useState('');
   const [label, setLabel] = useState('');
-  const [maxConcurrent, setMaxConcurrent] = useState(6);
+  const [maxConcurrent, setMaxConcurrent] = useState(5);
+  const [hmaLicenseKey, setHmaLicenseKey] = useState('');
   const [nordCred, setNordCred] = useState('');
   const [configContent, setConfigContent] = useState('');
   const [ovpnUser, setOvpnUser] = useState('');
@@ -85,6 +86,7 @@ export const VPNAccountsView: React.FC = () => {
           provider,
           label: label.trim(),
           max_concurrent: Number(maxConcurrent),
+          hma_license_key: provider === 'hma' ? hmaLicenseKey.trim() : undefined,
           nord_credential: provider === 'nordvpn' ? nordCred.trim() : undefined,
           config_content: provider === 'file' ? configContent : undefined,
           username: provider === 'file' ? ovpnUser.trim() : undefined,
@@ -96,6 +98,7 @@ export const VPNAccountsView: React.FC = () => {
       setShowAdd(false);
       setName('');
       setLabel('');
+      setHmaLicenseKey('');
       setNordCred('');
       setConfigContent('');
       setOvpnUser('');
@@ -128,7 +131,7 @@ export const VPNAccountsView: React.FC = () => {
   const openAssignLease = (acc: VPNAccount) => {
     setLeaseAccount(acc);
     const avail = Math.max(1, acc.max_concurrent - acc.allocated_seats);
-    setSeatBudget(Math.min(avail, acc.provider === 'nordvpn' ? 2 : 1));
+    setSeatBudget(Math.min(avail, acc.provider === 'file' ? 1 : 2));
     setLeaseNodeId(vpnNodes[0]?.id || '');
   };
 
@@ -174,7 +177,7 @@ export const VPNAccountsView: React.FC = () => {
         <div>
           <h2 className="text-2xl font-bold text-white">Tài khoản VPN & Phân bổ Lease</h2>
           <p className="text-sm text-slate-400">
-            Quản lý tài khoản NordVPN (NordLynx) hoặc file WireGuard/OpenVPN (.conf/.ovpn) và cấp seat budget độc lập cho từng VPN Node.
+            Quản lý tài khoản HMA VPN (License Key), NordVPN (NordLynx) hoặc file WireGuard/OpenVPN (.conf/.ovpn) và cấp seat budget độc lập cho từng VPN Node.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -186,8 +189,8 @@ export const VPNAccountsView: React.FC = () => {
           </button>
           <button
             onClick={() => {
-              setProvider('nordvpn');
-              setMaxConcurrent(6);
+              setProvider('hma');
+              setMaxConcurrent(5);
               setShowAdd(true);
             }}
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
@@ -238,7 +241,9 @@ export const VPNAccountsView: React.FC = () => {
                       <td className="px-4 py-3">
                         <span
                           className={`rounded px-2 py-0.5 text-[11px] font-semibold uppercase ${
-                            a.provider === 'nordvpn'
+                            a.provider === 'hma'
+                              ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                              : a.provider === 'nordvpn'
                               ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
                               : 'bg-violet-500/15 text-violet-300 border border-violet-500/30'
                           }`}
@@ -255,7 +260,11 @@ export const VPNAccountsView: React.FC = () => {
                         </div>
                       </td>
                       <td className="px-4 py-3 text-slate-400 font-mono">
-                        {a.meta?.country ? `${a.meta.country}${a.meta.city ? ' · ' + a.meta.city : ''}` : a.meta?.protocol || '—'}
+                        {a.provider === 'hma'
+                          ? `${a.meta?.license_hint || 'se-platform'}${a.meta?.expires_at ? ' · HSD ' + a.meta.expires_at : ''}`
+                          : a.meta?.country
+                          ? `${a.meta.country}${a.meta.city ? ' · ' + a.meta.city : ''}`
+                          : a.meta?.protocol || '—'}
                       </td>
                       <td className="px-4 py-3 text-right space-x-2">
                         <button
@@ -346,7 +355,21 @@ export const VPNAccountsView: React.FC = () => {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 overflow-y-auto">
           <div className="w-full max-w-xl rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl space-y-4">
             <h3 className="text-lg font-bold text-white">Thêm Tài khoản VPN mới</h3>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setProvider('hma');
+                  setMaxConcurrent(5);
+                }}
+                className={`rounded-lg border px-3 py-2 text-xs font-semibold cursor-pointer ${
+                  provider === 'hma'
+                    ? 'border-amber-500 bg-amber-500/15 text-amber-200'
+                    : 'border-slate-700 bg-slate-950 text-slate-400'
+                }`}
+              >
+                HMA VPN (License)
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -359,7 +382,7 @@ export const VPNAccountsView: React.FC = () => {
                     : 'border-slate-700 bg-slate-950 text-slate-400'
                 }`}
               >
-                NordVPN (NordLynx / WireGuard)
+                NordVPN (NordLynx)
               </button>
               <button
                 type="button"
@@ -373,7 +396,7 @@ export const VPNAccountsView: React.FC = () => {
                     : 'border-slate-700 bg-slate-950 text-slate-400'
                 }`}
               >
-                Import File (.conf / .ovpn)
+                File (.conf / .ovpn)
               </button>
             </div>
 
@@ -384,7 +407,7 @@ export const VPNAccountsView: React.FC = () => {
                   <input
                     type="text"
                     required
-                    placeholder={provider === 'nordvpn' ? 'vd: nord-team-01' : 'vd: mullvad-us-01'}
+                    placeholder={provider === 'hma' ? 'vd: hma-pro-01' : provider === 'nordvpn' ? 'vd: nord-team-01' : 'vd: mullvad-us-01'}
                     value={name}
                     onChange={(e) => setName(e.target.value)}
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
@@ -407,14 +430,29 @@ export const VPNAccountsView: React.FC = () => {
                 <label className="block text-xs text-slate-300 mb-1">Ghi chú / Nhãn</label>
                 <input
                   type="text"
-                  placeholder="vd: Gói 10 thiết bị, giữ 2 slot dự phòng Blue/Green"
+                  placeholder="vd: Gói 5/10 thiết bị, tự động discover IP động"
                   value={label}
                   onChange={(e) => setLabel(e.target.value)}
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                 />
               </div>
 
-              {provider === 'nordvpn' ? (
+              {provider === 'hma' ? (
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">HMA License / Activation Key *</label>
+                  <input
+                    type="password"
+                    required
+                    placeholder="XXXXXX-XXXXXX-XXXXXX"
+                    value={hmaLicenseKey}
+                    onChange={(e) => setHmaLicenseKey(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white"
+                  />
+                  <p className="text-[11px] text-slate-400 mt-1">
+                    Hub sẽ tự đăng ký 1 thiết bị riêng trên nền tảng <strong>se-platform</strong> (không ảnh hưởng app HMA trên máy tính), lấy OpenVPN credentials + CA và tự động <strong>discover</strong> IP gateway động mỗi khi kết nối/xoay IP.
+                  </p>
+                </div>
+              ) : provider === 'nordvpn' ? (
                 <div>
                   <label className="block text-xs text-slate-300 mb-1">
                     Nord Access Token (64 ký tự hex) hoặc NordLynx Private Key (44 ký tự base64) *

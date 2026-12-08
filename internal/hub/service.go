@@ -29,6 +29,7 @@ import (
 	"v6node/internal/model"
 	"v6node/internal/netmgr"
 	"v6node/internal/tunnel"
+	"v6node/internal/vpnbackend/providers/hma"
 	"v6node/internal/vpnbackend/providers/nordvpn"
 )
 
@@ -51,6 +52,8 @@ type Config struct {
 	NordCatalog      *nordvpn.Catalog
 	NordCredURL      string
 	NordSvcURL       string
+	HMACatalog       *hma.Catalog
+	HMAEndpoints     hma.Endpoints
 	Logger           *slog.Logger
 }
 
@@ -68,6 +71,7 @@ type Service struct {
 	dnsCli      cloudflare.DNSClient
 	broker      *tunnel.HubBroker
 	nordCatalog *nordvpn.Catalog
+	hmaCatalog  *hma.Catalog
 
 	// In-memory runtime stats cache (M6: never churn SQLite for connection/byte counters)
 	statsMu sync.RWMutex
@@ -150,6 +154,10 @@ func NewService(cfg Config) (*Service, error) {
 	if nordCat == nil {
 		nordCat = nordvpn.NewCatalog(filepath.Join(cfg.DataDir, "nordvpn-servers.json"), nil)
 	}
+	hmaCat := cfg.HMACatalog
+	if hmaCat == nil {
+		hmaCat = hma.NewCatalog(filepath.Join(cfg.DataDir, "hma-catalog.json"), hma.NewClient(nil, cfg.HMAEndpoints))
+	}
 
 	s := &Service{
 		cfg:           cfg,
@@ -158,6 +166,7 @@ func NewService(cfg Config) (*Service, error) {
 		cipher:        cipher,
 		dnsCli:        cfg.DNSClient,
 		nordCatalog:   nordCat,
+		hmaCatalog:    hmaCat,
 		stats:         make(map[string]*nodeStatsBucket),
 		revConds:      make(map[string]*sync.Cond),
 		revLatest:     make(map[string]int64),
