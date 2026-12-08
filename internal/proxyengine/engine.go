@@ -2,6 +2,7 @@ package proxyengine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -13,10 +14,13 @@ import (
 	"v6node/internal/model"
 )
 
+// ErrExitOverloaded is returned when all eligible Exit Nodes for a Relay port have reached their max_conns cap.
+var ErrExitOverloaded = errors.New("exit node reached max concurrent connections")
+
 // RelayDialer opens a proxied TCP stream through a Relay Node's QUIC/TCP tunnel to a NAT Exit Node.
 // Implementations MUST NOT resolve hostnames on the Relay Node (pass host verbatim to Exit Node).
 type RelayDialer interface {
-	DialRelay(ctx context.Context, exitNodeID, slotID, host string, port int) (net.Conn, error)
+	DialRelay(ctx context.Context, relayPort int, exitNodeID, slotID, host string, port int) (net.Conn, error)
 }
 
 // EngineConfig configures the Native Go TCP Proxy Engine.
@@ -356,7 +360,7 @@ func (e *Engine) dialForPort(ctx context.Context, cfg *portConfig, host string, 
 		e.wakerMu.RLock()
 		rd := e.relayDialer
 		e.wakerMu.RUnlock()
-		if rd == nil || cfg.RelayExitNodeID == "" {
+		if rd == nil {
 			return nil, fmt.Errorf("relay tunnel on port %d is not configured", cfg.Port)
 		}
 		// Pre-check port 25 and literal IP SSRF on the Relay before opening a stream to the home/office Exit Node
@@ -373,7 +377,7 @@ func (e *Engine) dialForPort(ctx context.Context, cfg *portConfig, host string, 
 				}
 			}
 		}
-		return rd.DialRelay(ctx, cfg.RelayExitNodeID, cfg.RelayExitSlotID, host, port)
+		return rd.DialRelay(ctx, cfg.Port, cfg.RelayExitNodeID, cfg.RelayExitSlotID, host, port)
 	}
 
 	up := cfg.Upstream

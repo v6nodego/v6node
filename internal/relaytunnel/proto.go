@@ -32,6 +32,7 @@ const (
 	StatusErrPort25       byte = 0x03
 	StatusErrSlotNotFound byte = 0x04
 	StatusErrDialFailed   byte = 0x05
+	StatusErrOverloaded   byte = 0x06
 
 	maxSlotIDLen = 128
 	maxHostLen   = 512

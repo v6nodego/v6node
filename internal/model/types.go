@@ -29,8 +29,40 @@ const (
 // Relay tunnel health states (for BackendRelay ports).
 const (
 	RelayStateOnline      = "online"
+	RelayStateFailover    = "failover"
+	RelayStateOverloaded  = "overloaded"
 	RelayStateExitOffline = "exit_offline"
 	RelayStateTunnelDown  = "tunnel_down"
+)
+
+// Relay multi-exit routing strategies (per-port on Relay Node).
+const (
+	RelayStrategyPinned        = "pinned"         // default: strictly pinned to 1 primary Exit Node
+	RelayStrategyFailover      = "failover"       // ordered priority list; auto-switch to next online & non-saturated Exit
+	RelayStrategyRoundRobin    = "round_robin"    // distribute each new connection round-robin across online pool Exits
+	RelayStrategyLeastConns    = "least_conns"    // pick online Exit with lowest active connection load / ratio
+	RelayStrategyLowestLatency = "lowest_latency" // pick online Exit with lowest QUIC/TCP ping RTT
+	RelayStrategyRandom        = "random"         // pick a random online Exit in pool per connection
+)
+
+// Relay exit pool sources.
+const (
+	RelayPoolExplicit    = "explicit"     // explicit ordered exit_node_id list in relay_exit_pool
+	RelayPoolAllAttached = "all_attached" // all Exit Nodes attached to this Relay Node
+	RelayPoolTag         = "tag"          // attached Exit Nodes matching any tag in relay_tag_filter
+)
+
+// Relay failback modes (when primary Exit recovers after a failover).
+const (
+	RelayFailbackAuto   = "auto"   // return to primary after 10s continuous healthy debounce
+	RelayFailbackSticky = "sticky" // keep active backup Exit until it fails or is rotated
+)
+
+// Relay IP rotation modes (when Rotate / Auto-Rotate / Quick Rotate Link fires).
+const (
+	RelayRotateIPv6ThenExit = "ipv6_then_exit" // rotate IPv6 on active Exit if multi-IPv6 ready; else switch to next online Exit
+	RelayRotateSwitchExit   = "switch_exit"    // always switch to the next online Exit Node in the pool
+	RelayRotateSameExitOnly = "same_exit_only" // only rotate IPv6 on current Exit; never switch Exit
 )
 
 // Supported VPN providers.
@@ -132,6 +164,12 @@ type Proxy struct {
 	VPNRotatePool     []string   `json:"vpn_rotate_pool,omitempty"`
 	RelayExitNodeID   string     `json:"relay_exit_node_id,omitempty"`
 	RelayExitSlotID   string     `json:"relay_exit_slot_id,omitempty"`
+	RelayStrategy     string     `json:"relay_strategy,omitempty"`      // pinned | failover | round_robin | least_conns | lowest_latency | random
+	RelayPoolScope    string     `json:"relay_pool_scope,omitempty"`    // explicit | all_attached | tag
+	RelayExitPool     []string   `json:"relay_exit_pool,omitempty"`     // ordered backup/pool exit node IDs
+	RelayTagFilter    []string   `json:"relay_tag_filter,omitempty"`    // exit tags when relay_pool_scope == tag
+	RelayFailbackMode string     `json:"relay_failback_mode,omitempty"` // auto | sticky
+	RelayRotateMode   string     `json:"relay_rotate_mode,omitempty"`   // ipv6_then_exit | switch_exit | same_exit_only
 	LastRotatedAt     *time.Time `json:"last_rotated_at,omitempty"`
 	CreatedAt     time.Time  `json:"created_at"`
 	UpdatedAt     time.Time  `json:"updated_at"`
@@ -181,10 +219,13 @@ type ProxyStats struct {
 	TotalConns  int64      `json:"total_conns"`
 	BytesIn     int64      `json:"bytes_in"`
 	BytesOut    int64      `json:"bytes_out"`
-	VPNState       string     `json:"vpn_state,omitempty"`
-	RelayState     string     `json:"relay_state,omitempty"`
-	RelayTransport string     `json:"relay_transport,omitempty"`
-	ExitIP         string     `json:"exit_ip,omitempty"`
+	VPNState         string     `json:"vpn_state,omitempty"`
+	RelayState       string     `json:"relay_state,omitempty"`
+	RelayTransport   string     `json:"relay_transport,omitempty"`
+	ActiveExitNodeID string     `json:"active_exit_node_id,omitempty"`
+	OnlineExitCount  int        `json:"online_exit_count,omitempty"`
+	TotalExitCount   int        `json:"total_exit_count,omitempty"`
+	ExitIP           string     `json:"exit_ip,omitempty"`
 	ExitCountry string     `json:"exit_country,omitempty"`
 	LatencyMs   int64      `json:"latency_ms,omitempty"`
 	LastError   string     `json:"last_error,omitempty"`
@@ -242,6 +283,7 @@ type NodeStatus struct {
 	RelayTransport  string `json:"relay_transport,omitempty"`
 	RelayLatencyMs  int64  `json:"relay_latency_ms,omitempty"`
 	AttachedRelayID string `json:"attached_relay_id,omitempty"`
+	ExitMaxConns    int    `json:"exit_max_conns,omitempty"`
 }
 
 // NodeDefaults holds node-wide default rotation & idle-disconnect policies.
@@ -303,8 +345,15 @@ type EditProxyRequest struct {
 	IdleDisconnectMin *int     `json:"idle_disconnect_min,omitempty"`
 	Note              *string  `json:"note,omitempty"`
 	VPNLocation       *string  `json:"vpn_location,omitempty"`
-	VPNRotateScope *string  `json:"vpn_rotate_scope,omitempty"`
-	VPNRotatePool  []string `json:"vpn_rotate_pool,omitempty"`
+	VPNRotateScope    *string   `json:"vpn_rotate_scope,omitempty"`
+	VPNRotatePool     []string  `json:"vpn_rotate_pool,omitempty"`
+	RelayExitNodeID   *string   `json:"relay_exit_node_id,omitempty"`
+	RelayStrategy     *string   `json:"relay_strategy,omitempty"`
+	RelayPoolScope    *string   `json:"relay_pool_scope,omitempty"`
+	RelayExitPool     *[]string `json:"relay_exit_pool,omitempty"`
+	RelayTagFilter    *[]string `json:"relay_tag_filter,omitempty"`
+	RelayFailbackMode *string   `json:"relay_failback_mode,omitempty"`
+	RelayRotateMode   *string   `json:"relay_rotate_mode,omitempty"`
 }
 
 // BulkEgressModeRequest switches egress mode (-64, -6, -4, -46) for one or more ports.
@@ -572,6 +621,7 @@ type HubNode struct {
 	RelayLatencyMs     int64      `json:"relay_latency_ms,omitempty"`
 	AttachedRelayID    string     `json:"attached_relay_id,omitempty"`
 	AttachedRelayName  string     `json:"attached_relay_name,omitempty"`
+	ExitMaxConns       int        `json:"exit_max_conns,omitempty"`
 	LastSeenAt         *time.Time `json:"last_seen_at,omitempty"`
 	CreatedAt       time.Time  `json:"created_at"`
 	UpdatedAt       time.Time  `json:"updated_at"`
@@ -606,11 +656,21 @@ type HubMirrorProxy struct {
 	VPNRotateScope    string     `json:"vpn_rotate_scope,omitempty"`
 	VPNRotatePool     []string   `json:"vpn_rotate_pool,omitempty"`
 	VPNState          string     `json:"vpn_state,omitempty"`
-	RelayExitNodeID   string     `json:"relay_exit_node_id,omitempty"`
-	RelayExitNodeName string     `json:"relay_exit_node_name,omitempty"`
-	RelayExitSlotID   string     `json:"relay_exit_slot_id,omitempty"`
-	RelayState        string     `json:"relay_state,omitempty"`
-	RelayTransport    string     `json:"relay_transport,omitempty"`
+	RelayExitNodeID    string     `json:"relay_exit_node_id,omitempty"`
+	RelayExitNodeName  string     `json:"relay_exit_node_name,omitempty"`
+	RelayExitSlotID    string     `json:"relay_exit_slot_id,omitempty"`
+	RelayStrategy      string     `json:"relay_strategy,omitempty"`
+	RelayPoolScope     string     `json:"relay_pool_scope,omitempty"`
+	RelayExitPool      []string   `json:"relay_exit_pool,omitempty"`
+	RelayTagFilter     []string   `json:"relay_tag_filter,omitempty"`
+	RelayFailbackMode  string     `json:"relay_failback_mode,omitempty"`
+	RelayRotateMode    string     `json:"relay_rotate_mode,omitempty"`
+	ActiveExitNodeID   string     `json:"active_exit_node_id,omitempty"`
+	ActiveExitNodeName string     `json:"active_exit_node_name,omitempty"`
+	OnlineExitCount    int        `json:"online_exit_count,omitempty"`
+	TotalExitCount     int        `json:"total_exit_count,omitempty"`
+	RelayState         string     `json:"relay_state,omitempty"`
+	RelayTransport     string     `json:"relay_transport,omitempty"`
 	ExitIP            string     `json:"exit_ip,omitempty"`
 	ExitCountry   string     `json:"exit_country,omitempty"`
 	LatencyMs     int64      `json:"latency_ms,omitempty"`
@@ -756,14 +816,27 @@ type RelayAttachment struct {
 	Connected       bool      `json:"connected"`
 	Transport       string    `json:"transport,omitempty"`
 	LatencyMs       int64     `json:"latency_ms,omitempty"`
+	ActiveConns     int64     `json:"active_conns,omitempty"`
+	MaxConns        int       `json:"max_conns,omitempty"`
+	Tags            []string  `json:"tags,omitempty"`
+	IPv6MultiReady  bool      `json:"ipv6_multi_ready,omitempty"`
 	CreatedAt       time.Time `json:"created_at"`
 }
 
-// RelayPeerSyncItem is pushed from Hub to Relay Node to authorize an Exit Node's Ed25519 key.
+// RelayPeerSyncItem is pushed from Hub to Relay Node to authorize an Exit Node's Ed25519 key & routing metadata.
 type RelayPeerSyncItem struct {
-	ExitNodeID   string `json:"exit_node_id"`
-	PublicKeyB64 string `json:"public_key_b64"`
-	Name         string `json:"name"`
+	ExitNodeID     string   `json:"exit_node_id"`
+	PublicKeyB64   string   `json:"public_key_b64"`
+	Name           string   `json:"name"`
+	Tags           []string `json:"tags,omitempty"`
+	IPv6MultiReady bool     `json:"ipv6_multi_ready,omitempty"`
+	IPv4Public     string   `json:"ipv4_public,omitempty"`
+	MaxConns       int      `json:"max_conns,omitempty"`
+}
+
+// ExitLimitsConfig pushes runtime connection limits to a NAT Exit Node.
+type ExitLimitsConfig struct {
+	MaxConns int `json:"max_conns"`
 }
 
 // ExitRelaySyncItem is pushed from Hub to Exit Node to configure its outbound Relay tunnel target.
@@ -805,40 +878,63 @@ type CreateExitSlotsResponse struct {
 	Slots []ExitSlot `json:"slots"`
 }
 
-// CreateRelayProxyRequest provisions 1 or N proxy ports on a Relay Node routed through an Exit Node.
+// CreateRelayProxyRequest provisions 1 or N proxy ports on a Relay Node routed through one or more Exit Nodes.
 type CreateRelayProxyRequest struct {
-	RelayNodeID    string `json:"relay_node_id,omitempty"`
-	ExitNodeID     string `json:"exit_node_id,omitempty"`
-	Port           int    `json:"port,omitempty"`
-	Count          int    `json:"count,omitempty"`
-	Protocol       string `json:"protocol,omitempty"`
-	UsernamePrefix string `json:"username_prefix,omitempty"`
-	Username       string `json:"username,omitempty"`
-	Password       string `json:"password,omitempty"`
-	SamePassword   string `json:"same_password,omitempty"`
-	RandomPassword bool   `json:"random_password,omitempty"`
-	EgressMode     string `json:"egress_mode,omitempty"` // "64" | "6" | "4" | "46"
-	IPv6Mode       string `json:"ipv6_mode,omitempty"`   // random | sequential
-	SharedBase     bool   `json:"shared_base,omitempty"`
-	AutoRotateMin  int    `json:"auto_rotate_min,omitempty"`
-	Note           string `json:"note,omitempty"`
+	RelayNodeID       string   `json:"relay_node_id,omitempty"`
+	ExitNodeID        string   `json:"exit_node_id,omitempty"`
+	Port              int      `json:"port,omitempty"`
+	Count             int      `json:"count,omitempty"`
+	Protocol          string   `json:"protocol,omitempty"`
+	UsernamePrefix    string   `json:"username_prefix,omitempty"`
+	Username          string   `json:"username,omitempty"`
+	Password          string   `json:"password,omitempty"`
+	SamePassword      string   `json:"same_password,omitempty"`
+	RandomPassword    bool     `json:"random_password,omitempty"`
+	EgressMode        string   `json:"egress_mode,omitempty"` // "64" | "6" | "4" | "46"
+	IPv6Mode          string   `json:"ipv6_mode,omitempty"`   // random | sequential
+	SharedBase        bool     `json:"shared_base,omitempty"`
+	AutoRotateMin     int      `json:"auto_rotate_min,omitempty"`
+	RelayStrategy     string   `json:"relay_strategy,omitempty"`      // pinned | failover | round_robin | least_conns | lowest_latency | random
+	RelayPoolScope    string   `json:"relay_pool_scope,omitempty"`    // explicit | all_attached | tag
+	RelayExitPool     []string `json:"relay_exit_pool,omitempty"`     // ordered backup/pool exit node IDs
+	RelayTagFilter    []string `json:"relay_tag_filter,omitempty"`    // exit tags when relay_pool_scope == tag
+	RelayFailbackMode string   `json:"relay_failback_mode,omitempty"` // auto | sticky
+	RelayRotateMode   string   `json:"relay_rotate_mode,omitempty"`   // ipv6_then_exit | switch_exit | same_exit_only
+	Note              string   `json:"note,omitempty"`
 }
 
-// RelayProxyBindSpec is sent from Hub to Relay Node to bind public ports (>=1024) to Exit slots.
+// RelayProxyBindSpec is sent from Hub to Relay Node to bind public ports (>=1024) to Exit slots & routing strategies.
 type RelayProxyBindSpec struct {
-	Port            int    `json:"port,omitempty"`
-	Protocol        string `json:"protocol"`
-	Username        string `json:"username"`
-	Password        string `json:"password"`
-	RelayExitNodeID string `json:"relay_exit_node_id"`
-	RelayExitSlotID string `json:"relay_exit_slot_id"`
-	EgressIP        string `json:"egress_ip"`
-	EgressFamily    string `json:"egress_family"`
-	IPv4Fallback    bool   `json:"ipv4_fallback"`
-	SharedBase      bool   `json:"shared_base"`
-	AutoRotateMin   int    `json:"auto_rotate_min"`
-	Generation      int64  `json:"generation"`
-	Note            string `json:"note,omitempty"`
+	Port              int      `json:"port,omitempty"`
+	Protocol          string   `json:"protocol"`
+	Username          string   `json:"username"`
+	Password          string   `json:"password"`
+	RelayExitNodeID   string   `json:"relay_exit_node_id"`
+	RelayExitSlotID   string   `json:"relay_exit_slot_id"`
+	RelayStrategy     string   `json:"relay_strategy,omitempty"`
+	RelayPoolScope    string   `json:"relay_pool_scope,omitempty"`
+	RelayExitPool     []string `json:"relay_exit_pool,omitempty"`
+	RelayTagFilter    []string `json:"relay_tag_filter,omitempty"`
+	RelayFailbackMode string   `json:"relay_failback_mode,omitempty"`
+	RelayRotateMode   string   `json:"relay_rotate_mode,omitempty"`
+	EgressIP          string   `json:"egress_ip"`
+	EgressFamily      string   `json:"egress_family"`
+	IPv4Fallback      bool     `json:"ipv4_fallback"`
+	SharedBase        bool     `json:"shared_base"`
+	AutoRotateMin     int      `json:"auto_rotate_min"`
+	Generation        int64    `json:"generation"`
+	Note              string   `json:"note,omitempty"`
+}
+
+// RelaySwitchExitResult reports the outcome of switching a Relay port to the next online Exit Node in its pool.
+type RelaySwitchExitResult struct {
+	Port          int    `json:"port"`
+	OldExitNodeID string `json:"old_exit_node_id,omitempty"`
+	NewExitNodeID string `json:"new_exit_node_id,omitempty"`
+	NewExitName   string `json:"new_exit_name,omitempty"`
+	NewIP         string `json:"new_ip,omitempty"`
+	Generation    int64  `json:"generation"`
+	Error         string `json:"error,omitempty"`
 }
 
 // ExitSlotRotateRequest asks a NAT Exit Node to rotate one or more egress slots.

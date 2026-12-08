@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  ArrowUp,
+  ArrowDown,
   RefreshCw,
   RotateCw,
   Plus,
@@ -86,6 +88,16 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   const [relayEgressMode, setRelayEgressMode] = useState<'64' | '6' | '4' | '46'>('64');
   const [relayIPv6Mode, setRelayIPv6Mode] = useState<'random' | 'sequential'>('random');
   const [relayAutoRot, setRelayAutoRot] = useState(0);
+  const [relayStrategy, setRelayStrategy] = useState<'pinned' | 'failover' | 'round_robin' | 'least_conns' | 'lowest_latency' | 'random'>('pinned');
+  const [relayPoolScope, setRelayPoolScope] = useState<'explicit' | 'all_attached' | 'tag'>('explicit');
+  const [relayExitPool, setRelayExitPool] = useState<string[]>([]);
+  const [relayTagFilter, setRelayTagFilter] = useState('');
+  const [relayFailbackMode, setRelayFailbackMode] = useState<'auto' | 'sticky'>('auto');
+  const [relayRotateMode, setRelayRotateMode] = useState<'ipv6_then_exit' | 'switch_exit' | 'same_exit_only'>('ipv6_then_exit');
+
+  // NAT Exit Node max concurrent connections cap (0 = unlimited)
+  const [exitMaxConns, setExitMaxConns] = useState(0);
+  const exitLimitsLoadedRef = useRef(false);
 
   // Bulk create modal (IPv6)
   const [showBulk, setShowBulk] = useState(false);
@@ -137,6 +149,14 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   const [editLocFilter, setEditLocFilter] = useState('');
   const [editPoolFilter, setEditPoolFilter] = useState('');
   const [editLocLoading, setEditLocLoading] = useState(false);
+  // Relay port live strategy editor fields
+  const [editRelayPrimaryExit, setEditRelayPrimaryExit] = useState('');
+  const [editRelayStrategy, setEditRelayStrategy] = useState<'pinned' | 'failover' | 'round_robin' | 'least_conns' | 'lowest_latency' | 'random'>('pinned');
+  const [editRelayPoolScope, setEditRelayPoolScope] = useState<'explicit' | 'all_attached' | 'tag'>('explicit');
+  const [editRelayExitPool, setEditRelayExitPool] = useState<string[]>([]);
+  const [editRelayTagFilter, setEditRelayTagFilter] = useState('');
+  const [editRelayFailback, setEditRelayFailback] = useState<'auto' | 'sticky'>('auto');
+  const [editRelayRotateMode, setEditRelayRotateMode] = useState<'ipv6_then_exit' | 'switch_exit' | 'same_exit_only'>('ipv6_then_exit');
 
   // DNS assignment
   const [dnsDomainId, setDnsDomainId] = useState('');
@@ -173,6 +193,10 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
       setMaxProxies(n.max_proxies);
       setEditName(n.name);
       setEditTags((n.tags || []).join(', '));
+      if (n.node_kind === 'exit' && !exitLimitsLoadedRef.current) {
+        exitLimitsLoadedRef.current = true;
+        setExitMaxConns(n.exit_max_conns || 0);
+      }
       if (n.node_kind === 'vpn') {
         const ls = await apiFetch<VPNAccountLease[]>(`/api/v1/nodes/${nodeId}/vpn/leases`).catch(() => [] as VPNAccountLease[]);
         setVpnLeases(ls);
@@ -206,6 +230,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
 
   useEffect(() => {
     defaultsLoadedRef.current = false;
+    exitLimitsLoadedRef.current = false;
     void loadAll();
   }, [nodeId]);
 
@@ -339,18 +364,84 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
     setRelayRandPass(false);
     setRelayIPv6Mode('random');
     setRelayAutoRot(0);
+    setRelayStrategy('pinned');
+    setRelayPoolScope('explicit');
+    setRelayExitPool(isExitKind ? [node.id] : defaultPartner ? [defaultPartner] : []);
+    setRelayTagFilter('');
+    setRelayFailbackMode('auto');
+    setRelayRotateMode('ipv6_then_exit');
     setShowCreateRelay(true);
+  };
+
+  const toggleOrderedPoolItem = (list: string[], id: string): string[] =>
+    list.includes(id) ? list.filter((x) => x !== id) : [...list, id];
+
+  const moveOrderedPoolItem = (list: string[], idx: number, dir: -1 | 1): string[] => {
+    const next = idx + dir;
+    if (next < 0 || next >= list.length) return list;
+    const cp = [...list];
+    const tmp = cp[idx];
+    cp[idx] = cp[next];
+    cp[next] = tmp;
+    return cp;
+  };
+
+  const handleSaveExitMaxConns = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const cap = Math.max(0, Number(exitMaxConns) || 0);
+      await apiFetch(`/api/v1/nodes/${nodeId}`, {
+        method: 'PATCH',
+        body: { exit_max_conns: cap },
+      });
+      setExitMaxConns(cap);
+      notify(
+        'ok',
+        cap > 0
+          ? `Đã giới hạn tối đa ${cap} kết nối đồng thời trên NAT Exit Node (đã đồng bộ tới Relay)`
+          : 'Đã gỡ giới hạn kết nối tối đa (không giới hạn) trên NAT Exit Node'
+      );
+      await loadAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Cập nhật giới hạn kết nối thất bại');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleCreateRelayProxies = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!node || !relayPartnerId) return;
+    if (!node) return;
+    const isExitKind = node.node_kind === 'exit';
+    if (isExitKind && !relayPartnerId) return;
+    const isMultiExit = relayStrategy !== 'pinned';
+    const parsedTags = relayTagFilter
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!isExitKind && !isMultiExit && !relayPartnerId) {
+      notify('err', 'Vui lòng chọn NAT Exit Node cho chiến lược cố định (Pinned)');
+      return;
+    }
+    if (isMultiExit && relayPoolScope === 'explicit' && relayExitPool.length === 0 && !relayPartnerId) {
+      notify('err', 'Vui lòng chọn ít nhất 1 NAT Exit Node trong danh sách Pool');
+      return;
+    }
+    if (isMultiExit && relayPoolScope === 'tag' && parsedTags.length === 0) {
+      notify('err', 'Vui lòng nhập ít nhất 1 tag khi chọn phạm vi lọc theo Tag');
+      return;
+    }
     setBusy(true);
     try {
-      const isExitKind = node.node_kind === 'exit';
+      const primaryExitId = isExitKind ? node.id : relayPartnerId;
+      let orderedPool = relayExitPool.filter(Boolean);
+      if (isMultiExit && relayPoolScope === 'explicit' && primaryExitId) {
+        orderedPool = [primaryExitId, ...orderedPool.filter((id) => id !== primaryExitId)];
+      }
       const body: Record<string, unknown> = {
         relay_node_id: isExitKind ? relayPartnerId : node.id,
-        exit_node_id: isExitKind ? node.id : relayPartnerId,
+        exit_node_id: primaryExitId,
         count: Number(relayCount),
         protocol: relayProto,
         username_prefix: relayUser.trim() || 'rx',
@@ -359,6 +450,12 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         egress_mode: relayEgressMode,
         ipv6_mode: relayIPv6Mode,
         auto_rotate_min: Number(relayAutoRot) || 0,
+        relay_strategy: relayStrategy,
+        relay_pool_scope: isMultiExit ? relayPoolScope : 'explicit',
+        relay_exit_pool: isMultiExit && relayPoolScope === 'explicit' ? orderedPool : [],
+        relay_tag_filter: isMultiExit && relayPoolScope === 'tag' ? parsedTags : [],
+        relay_failback_mode: relayFailbackMode,
+        relay_rotate_mode: relayRotateMode,
       };
       await apiFetch(`/api/v1/nodes/${nodeId}/relay/proxies`, {
         method: 'POST',
@@ -457,7 +554,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         if (okTotal === 0 && lastErr) {
           notify('err', lastErr);
         } else {
-          notify('ok', `Đã xoay IPv6 thành công cho ${okTotal}/${total} Relay port`);
+          notify('ok', `Đã xoay IP / chuyển Exit thành công cho ${okTotal}/${total} Relay port`);
         }
         setSelectedKeys([]);
         await loadAll();
@@ -465,7 +562,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
       }
 
       const ports = targetProxies.map((p) => p.port);
-      const res = await apiFetch<{ results?: { port: number; error?: string }[] } & Partial<AsyncRotateResponse>>(
+      const res = await apiFetch<{ results?: { port: number; new_ip?: string; error?: string }[] } & Partial<AsyncRotateResponse>>(
         `/api/v1/nodes/${nodeId}/proxies/rotate`,
         {
           method: 'POST',
@@ -480,8 +577,13 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         const list = res.results || [];
         const okCount = list.filter((r) => !r.error).length;
         const firstErr = list.find((r) => r.error)?.error;
+        const switchedItem = list.find((r) => !r.error && r.new_ip?.startsWith('exit:'));
         if (okCount === 0 && firstErr) {
           notify('err', firstErr);
+        } else if (isRelay && switchedItem && list.length === 1) {
+          notify('ok', `Port ${switchedItem.port} đã chuyển sang ${switchedItem.new_ip?.replace(/^exit:/, 'Exit ')}`);
+        } else if (isRelay) {
+          notify('ok', `Đã xoay IP / chuyển Exit thành công cho ${okCount}/${list.length} Relay port`);
         } else {
           notify('ok', `Đã xoay IPv6 thành công cho ${okCount}/${list.length} port (<5ms, 0 ảnh hưởng port khác)`);
         }
@@ -508,6 +610,27 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
     setEditLocFilter('');
     setEditPoolFilter('');
     setEditLocs([]);
+
+    // Populate Relay strategy settings
+    const rs = p.relay_strategy;
+    setEditRelayPrimaryExit(p.relay_exit_node_id || '');
+    setEditRelayStrategy(
+      rs === 'failover' || rs === 'round_robin' || rs === 'least_conns' || rs === 'lowest_latency' || rs === 'random'
+        ? rs
+        : 'pinned'
+    );
+    const rps = p.relay_pool_scope;
+    setEditRelayPoolScope(rps === 'all_attached' || rps === 'tag' ? rps : 'explicit');
+    const initialPool = p.relay_exit_pool && p.relay_exit_pool.length > 0
+      ? [...p.relay_exit_pool]
+      : p.relay_exit_node_id
+      ? [p.relay_exit_node_id]
+      : [];
+    setEditRelayExitPool(initialPool);
+    setEditRelayTagFilter((p.relay_tag_filter || []).join(', '));
+    setEditRelayFailback(p.relay_failback_mode === 'sticky' ? 'sticky' : 'auto');
+    const rrm = p.relay_rotate_mode;
+    setEditRelayRotateMode(rrm === 'switch_exit' || rrm === 'same_exit_only' ? rrm : 'ipv6_then_exit');
 
     const isMultiGeoProvider = (prov?: string) => prov !== 'file' && prov !== 'warp' && prov !== 'microwarp';
     if ((isVPN || p.backend === 'vpn') && isMultiGeoProvider(p.vpn_provider) && p.vpn_lease_id) {
@@ -580,14 +703,34 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
     e.preventDefault();
     if (!editPort) return;
     const isPortVPN = isVPN || editPort.backend === 'vpn';
+    const isPortRelay = isRelay || isExit || editPort.backend === 'relay';
     if (isPortVPN && editRotateScope === 'pool' && editRotatePool.length === 0) {
       notify('err', 'Vui lòng chọn ít nhất 1 vị trí Geo trong danh sách xoay (pool)');
       return;
     }
+    const parsedRelayTags = editRelayTagFilter
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (isPortRelay && editRelayStrategy !== 'pinned') {
+      if (editRelayPoolScope === 'explicit' && editRelayExitPool.length === 0 && !editRelayPrimaryExit) {
+        notify('err', 'Vui lòng chọn ít nhất 1 NAT Exit Node trong Pool');
+        return;
+      }
+      if (editRelayPoolScope === 'tag' && parsedRelayTags.length === 0) {
+        notify('err', 'Vui lòng nhập ít nhất 1 tag khi chọn phạm vi lọc theo Tag');
+        return;
+      }
+    }
     setBusy(true);
     try {
+      const ownerNodeId = editPort.node_id || nodeId;
       const body: Record<string, unknown> = {
-        auto_rotate_min: Number(editAutoRot) < 0 ? -1 : Number(editAutoRot) || 0,
+        auto_rotate_min: isPortRelay
+          ? Math.max(0, Number(editAutoRot) || 0)
+          : Number(editAutoRot) < 0
+          ? -1
+          : Number(editAutoRot) || 0,
       };
       if (isPortVPN) {
         body.idle_disconnect_min = Number(editIdleDisc) < 0 ? -1 : Number(editIdleDisc) || 0;
@@ -597,7 +740,20 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
           body.vpn_location = editVpnLoc;
         }
       }
-      await apiFetch(`/api/v1/nodes/${nodeId}/proxies/${editPort.port}`, {
+      if (isPortRelay) {
+        let orderedPool = editRelayExitPool.filter(Boolean);
+        if (editRelayStrategy !== 'pinned' && editRelayPoolScope === 'explicit' && editRelayPrimaryExit) {
+          orderedPool = [editRelayPrimaryExit, ...orderedPool.filter((id) => id !== editRelayPrimaryExit)];
+        }
+        body.relay_exit_node_id = editRelayPrimaryExit;
+        body.relay_strategy = editRelayStrategy;
+        body.relay_pool_scope = editRelayStrategy === 'pinned' ? 'explicit' : editRelayPoolScope;
+        body.relay_exit_pool = editRelayStrategy !== 'pinned' && editRelayPoolScope === 'explicit' ? orderedPool : [];
+        body.relay_tag_filter = editRelayStrategy !== 'pinned' && editRelayPoolScope === 'tag' ? parsedRelayTags : [];
+        body.relay_failback_mode = editRelayFailback;
+        body.relay_rotate_mode = editRelayRotateMode;
+      }
+      await apiFetch(`/api/v1/nodes/${ownerNodeId}/proxies/${editPort.port}`, {
         method: 'PATCH',
         body,
       });
@@ -605,7 +761,9 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
       setEditPort(null);
       notify(
         'ok',
-        switchedGeo
+        isPortRelay
+          ? `Đã cập nhật chiến lược định tuyến & xoay Exit cho port ${editPort.port}`
+          : switchedGeo
           ? `Đã lưu cài đặt & đang đổi Geo port ${editPort.port} sang ${editVpnLoc} (chạy nền)...`
           : `Đã cập nhật chiến lược xoay & ngắt nhàn rỗi cho port ${editPort.port}`
       );
@@ -614,7 +772,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         window.setTimeout(() => void loadAll(), 2500);
       }
     } catch (err) {
-      notify('err', err instanceof Error ? err.message : 'Lưu cài đặt xoay thất bại');
+      notify('err', err instanceof Error ? err.message : 'Lưu cài đặt thất bại');
     } finally {
       setBusy(false);
     }
@@ -949,20 +1107,50 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   const selectableRelayPartners = allNodes.filter((n) => (isExit ? n.node_kind === 'relay' : n.node_kind === 'exit'));
   const selectedExitForModal = isExit ? node : allNodes.find((n) => n.id === relayPartnerId);
 
+  const allExitNodes = allNodes.filter((n) => n.node_kind === 'exit');
+
+  const relayStrategyLabel = (st?: string) => {
+    switch (st) {
+      case 'failover':
+        return { text: 'FAILOVER', cls: 'bg-amber-500/15 border-amber-500/30 text-amber-300' };
+      case 'round_robin':
+        return { text: 'ROUND-ROBIN', cls: 'bg-sky-500/15 border-sky-500/30 text-sky-300' };
+      case 'least_conns':
+        return { text: 'LEAST CONNS', cls: 'bg-violet-500/15 border-violet-500/30 text-violet-300' };
+      case 'lowest_latency':
+        return { text: 'LOWEST RTT', cls: 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300' };
+      case 'random':
+        return { text: 'RANDOM', cls: 'bg-fuchsia-500/15 border-fuchsia-500/30 text-fuchsia-300' };
+      default:
+        return { text: 'PINNED', cls: 'bg-slate-800 border-slate-700 text-slate-400' };
+    }
+  };
+
   const relayStateBadge = (state?: string, transport?: string) => {
-    const isUp = state === 'online';
+    const isOnline = state === 'online';
+    const isFailover = state === 'failover';
+    const isOverloaded = state === 'overloaded';
+    const isActive = isOnline || isFailover;
+    const badgeCls = isOnline
+      ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+      : isFailover
+      ? 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+      : isOverloaded
+      ? 'bg-orange-500/15 border-orange-500/40 text-orange-300'
+      : 'bg-rose-500/15 border-rose-500/30 text-rose-300';
+    const badgeText = isOnline
+      ? 'online'
+      : isFailover
+      ? 'failover'
+      : isOverloaded
+      ? 'quá tải'
+      : 'exit offline';
     return (
       <span className="inline-flex items-center gap-1">
-        <span
-          className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase border ${
-            isUp
-              ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
-              : 'bg-amber-500/15 border-amber-500/30 text-amber-300'
-          }`}
-        >
-          {isUp ? 'online' : 'exit offline'}
+        <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase border ${badgeCls}`}>
+          {badgeText}
         </span>
-        {isUp && transport && (
+        {isActive && transport && (
           <span
             className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase border ${
               transport === 'quic'
@@ -1318,6 +1506,21 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                             {exitObj.ipv6_multi_ready ? 'Đa IPv6 ✓' : 'IPv4 Only'}
                           </span>
                         )}
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-mono border ${
+                            (att.max_conns || 0) > 0 && (att.active_conns || 0) >= (att.max_conns || 0)
+                              ? 'bg-orange-500/15 border-orange-500/40 text-orange-300 font-semibold'
+                              : 'bg-slate-900 border-slate-700 text-slate-300'
+                          }`}
+                          title="Số kết nối đang mở / Giới hạn kết nối tối đa của NAT Exit"
+                        >
+                          {att.active_conns || 0} / {(att.max_conns || 0) > 0 ? att.max_conns : '∞'} conns
+                        </span>
+                        {(att.tags || exitObj?.tags || []).map((t) => (
+                          <span key={t} className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-cyan-300">
+                            #{t}
+                          </span>
+                        ))}
                       </div>
                       <div className="text-[11px] font-mono text-slate-400 mt-0.5 truncate">
                         {exitObj
@@ -1416,6 +1619,38 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                 <strong>Lý do chưa tạo được nhiều IPv6:</strong> {node.ipv6_multi_reason}
               </div>
             )}
+            <form onSubmit={handleSaveExitMaxConns} className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-slate-200">Giới hạn kết nối tối đa (Max Conns)</span>
+                <span className="font-mono text-[11px] text-cyan-300">
+                  Đang mở: {node.active_conns} / {(node.exit_max_conns || 0) > 0 ? node.exit_max_conns : '∞'}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="number"
+                  min={0}
+                  max={100000}
+                  value={exitMaxConns}
+                  onChange={(e) => setExitMaxConns(Math.max(0, Number(e.target.value) || 0))}
+                  className="w-32 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-mono text-white"
+                  placeholder="0 = không giới hạn"
+                />
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="rounded-lg bg-amber-600/90 hover:bg-amber-500 disabled:opacity-40 px-3 py-1.5 text-xs font-semibold text-white cursor-pointer"
+                >
+                  Lưu giới hạn
+                </button>
+                <span className="text-[11px] text-slate-400">
+                  (<code>0</code> = không giới hạn)
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-400">
+                Khi đạt trần kết nối đồng thời, Relay tự động tràn (overflow) sang NAT Exit Node khác trong pool nếu port dùng chiến lược đa Exit.
+              </p>
+            </form>
             <div className="text-[11px] text-slate-400">
               Máy NAT Exit mở <strong>0 port inbound</strong> trên router, bảo vệ LAN nội bộ (<code>192.168.x.x</code> / router) bằng SSRFGuard &amp; chặn SMTP port 25.
             </div>
@@ -1829,7 +2064,14 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                         <div className="space-y-0.5">
                           <div className="flex flex-wrap items-center gap-1.5">
                             {relayStateBadge(p.relay_state, p.relay_transport)}
-                            <span>{p.egress_ip || 'IPv4 mạng nhà'}</span>
+                            {p.relay_strategy && p.relay_strategy !== 'pinned' && (
+                              <span
+                                className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase border ${relayStrategyLabel(p.relay_strategy).cls}`}
+                              >
+                                {relayStrategyLabel(p.relay_strategy).text}
+                              </span>
+                            )}
+                            <span>{p.egress_ip || 'Dynamic Pool'}</span>
                             {p.latency_ms ? <span className="text-[10px] text-slate-400">{p.latency_ms}ms</span> : null}
                           </div>
                           <div className="text-[10px] text-slate-400 flex flex-wrap items-center gap-1.5 font-sans">
@@ -1838,13 +2080,31 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                             </span>
                             <span>· gen #{p.generation}</span>
                             {!isExit && (
-                              <span className="text-amber-300">
-                                → {p.relay_exit_node_name || p.relay_exit_node_id}
+                              p.active_exit_node_id && p.active_exit_node_id !== p.relay_exit_node_id ? (
+                                <span className="text-amber-300 font-medium">
+                                  → {p.active_exit_node_name || p.active_exit_node_id}{' '}
+                                  {p.relay_state === 'failover' ? '(dự phòng)' : ''}
+                                </span>
+                              ) : (
+                                <span className="text-amber-300">
+                                  → {p.active_exit_node_name || p.relay_exit_node_name || p.relay_exit_node_id || 'Pool'}
+                                </span>
+                              )
+                            )}
+                            {(p.total_exit_count || 0) > 1 && (
+                              <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300">
+                                {p.online_exit_count ?? 0}/{p.total_exit_count} exits
                               </span>
                             )}
-                            {p.auto_rotate_min > 0 && (
-                              <span className="text-sky-300">· tự xoay {p.auto_rotate_min}p</span>
-                            )}
+                            <button
+                              type="button"
+                              onClick={() => void openPortSettings(p)}
+                              title="Cấu hình chiến lược đa Exit, Failover, Pool & Tự xoay"
+                              className="rounded border border-slate-700/80 bg-slate-950/80 hover:border-cyan-500/60 px-1.5 py-0.5 text-[10px] text-cyan-300 cursor-pointer"
+                            >
+                              {relayStrategyLabel(p.relay_strategy).text}
+                              {p.auto_rotate_min > 0 ? ` · ${p.auto_rotate_min}p` : ''}
+                            </button>
                           </div>
                         </div>
                       ) : (
@@ -1896,16 +2156,20 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                           </span>
                         )}
                       </span>
-                      {!isRowRelay && (
-                        <button
-                          onClick={() => void openPortSettings(p)}
-                          disabled={!node.online || busy}
-                          title={isVPN ? 'Cài đặt xoay IP, tự ngắt VPN & đổi Geo' : 'Cài đặt tự xoay IP cho port'}
-                          className="rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 p-1.5 text-violet-300 cursor-pointer"
-                        >
-                          <SlidersHorizontal className="h-3.5 w-3.5" />
-                        </button>
-                      )}
+                      <button
+                        onClick={() => void openPortSettings(p)}
+                        disabled={!rowOwnerOnline || busy}
+                        title={
+                          isRowRelay
+                            ? 'Cấu hình chiến lược đa Exit, Failover, Pool & Xoay Exit'
+                            : isVPN
+                            ? 'Cài đặt xoay IP, tự ngắt VPN & đổi Geo'
+                            : 'Cài đặt tự xoay IP cho port'
+                        }
+                        className="rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 p-1.5 text-violet-300 cursor-pointer"
+                      >
+                        <SlidersHorizontal className="h-3.5 w-3.5" />
+                      </button>
                       {(isVPN || p.backend === 'vpn') && p.vpn_provider !== 'microwarp' && (
                         <button
                           onClick={() => void handleToggleSleep(p)}
@@ -1918,22 +2182,33 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                           {p.vpn_state === 'sleeping' ? <Zap className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
                         </button>
                       )}
-                      <button
-                        onClick={() => void handleRotate([p], false, false)}
-                        disabled={!rowOwnerOnline || busy || (isRowRelay && p.egress_family === 'ipv4')}
-                        title={
-                          isVPN
-                            ? 'Đổi IP VPN (theo chiến lược xoay của port)'
-                            : isRowRelay
-                            ? p.egress_family === 'ipv4'
-                              ? 'Slot IPv4 chỉ có 1 IP mạng nhà, không xoay IPv6'
-                              : 'Xoay IPv6 mới trên máy NAT Exit (giữ nguyên Relay port)'
-                            : 'Xoay IPv6 (<5ms)'
-                        }
-                        className="rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 p-1.5 text-sky-300 cursor-pointer"
-                      >
-                        <RotateCw className="h-3.5 w-3.5" />
-                      </button>
+                      {(() => {
+                        const canSwitchExit =
+                          isRowRelay &&
+                          Boolean(p.relay_strategy && p.relay_strategy !== 'pinned') &&
+                          p.relay_rotate_mode !== 'same_exit_only';
+                        const disableRotate = !rowOwnerOnline || busy || (isRowRelay && p.egress_family === 'ipv4' && !canSwitchExit);
+                        return (
+                          <button
+                            onClick={() => void handleRotate([p], false, false)}
+                            disabled={disableRotate}
+                            title={
+                              isVPN
+                                ? 'Đổi IP VPN (theo chiến lược xoay của port)'
+                                : isRowRelay
+                                ? canSwitchExit
+                                  ? 'Xoay IP / Chuyển sang NAT Exit Node tiếp theo trong pool'
+                                  : p.egress_family === 'ipv4'
+                                  ? 'Slot IPv4 cố định (pinned) chỉ có 1 IP — hãy đổi chiến lược sang Failover/Pool để xoay Exit'
+                                  : 'Xoay IPv6 mới trên máy NAT Exit (giữ nguyên Relay port)'
+                                : 'Xoay IPv6 (<5ms)'
+                            }
+                            className="rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 p-1.5 text-sky-300 cursor-pointer"
+                          >
+                            <RotateCw className="h-3.5 w-3.5" />
+                          </button>
+                        );
+                      })()}
                       <button
                         onClick={() => void handleIssueRotateLink(p)}
                         title="Tạo Quick Rotate Link"
@@ -2041,10 +2316,14 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
               <form onSubmit={handleCreateRelayProxies} className="space-y-3">
                 <div>
                   <label className="block text-xs text-slate-300 mb-1">
-                    {isExit ? 'Relay Node mở port public (VPS hỗ trợ) *' : 'NAT Exit Node (máy đích Windows/Linux) *'}
+                    {isExit
+                      ? 'Relay Node mở port public (VPS hỗ trợ) *'
+                      : relayStrategy === 'pinned'
+                      ? 'NAT Exit Node (máy đích Windows/Linux) *'
+                      : 'NAT Exit Node chính (tùy chọn nếu dùng Pool động)'}
                   </label>
                   <select
-                    required
+                    required={isExit || relayStrategy === 'pinned'}
                     value={relayPartnerId}
                     onChange={(e) => {
                       const id = e.target.value;
@@ -2052,10 +2331,16 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                       if (!isExit) {
                         const ex = allNodes.find((n) => n.id === id);
                         setRelayEgressMode(ex?.ipv6_multi_ready ? '64' : '4');
+                        if (id && !relayExitPool.includes(id)) {
+                          setRelayExitPool([id, ...relayExitPool]);
+                        }
                       }
                     }}
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                   >
+                    {!isExit && relayStrategy !== 'pinned' && (
+                      <option value="">-- Tự động theo Pool (Dynamic Auto-Slot) --</option>
+                    )}
                     {selectableRelayPartners.map((partner) => (
                       <option key={partner.id} value={partner.id}>
                         {partner.name} ·{' '}
@@ -2067,6 +2352,165 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                       </option>
                     ))}
                   </select>
+                </div>
+
+                {/* Multi-Strategy Exit Routing Selector */}
+                <div className="rounded-xl border border-cyan-500/25 bg-slate-950/60 p-3 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-cyan-300">Chiến lược định tuyến NAT Exit</span>
+                    <span className="text-[10px] text-slate-400">Chạy 100% cục bộ trên Relay (kể cả khi mất Hub)</span>
+                  </div>
+                  <select
+                    value={relayStrategy}
+                    onChange={(e) =>
+                      setRelayStrategy(
+                        e.target.value as 'pinned' | 'failover' | 'round_robin' | 'least_conns' | 'lowest_latency' | 'random'
+                      )
+                    }
+                    className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-white"
+                  >
+                    <option value="pinned">Pinned — Cố định 1 NAT Exit duy nhất (mặc định)</option>
+                    <option value="failover">Failover — Tự chuyển sang Exit dự phòng khi mất mạng / quá tải</option>
+                    <option value="round_robin">Round-Robin — Xoay vòng tuần tự qua các Exit online</option>
+                    <option value="least_conns">Least Conns — Chọn Exit ít kết nối nhất (tự cân bằng tải)</option>
+                    <option value="lowest_latency">Lowest Latency — Ưu tiên Exit có ping RTT thấp nhất</option>
+                    <option value="random">Random — Chọn ngẫu nhiên Exit online cho mỗi kết nối</option>
+                  </select>
+
+                  {relayStrategy !== 'pinned' && (
+                    <div className="space-y-2.5 pt-1 border-t border-slate-800/80">
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">Nguồn Pool Exit</label>
+                          <select
+                            value={relayPoolScope}
+                            onChange={(e) => setRelayPoolScope(e.target.value as 'explicit' | 'all_attached' | 'tag')}
+                            className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                          >
+                            <option value="explicit">Danh sách chọn tay (có thứ tự)</option>
+                            <option value="all_attached">Tất cả Exit gắn vào Relay</option>
+                            <option value="tag">Lọc tự động theo Tag Exit</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">Hành vi khi bấm Xoay IP</label>
+                          <select
+                            value={relayRotateMode}
+                            onChange={(e) =>
+                              setRelayRotateMode(e.target.value as 'ipv6_then_exit' | 'switch_exit' | 'same_exit_only')
+                            }
+                            className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                          >
+                            <option value="ipv6_then_exit">Xoay IPv6 trước, hết thì đổi Exit</option>
+                            <option value="switch_exit">Luôn chuyển sang Exit tiếp theo</option>
+                            <option value="same_exit_only">Chỉ xoay IPv6 trên Exit hiện tại</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      {relayStrategy === 'failover' && (
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">Khi Exit chính online trở lại</label>
+                          <select
+                            value={relayFailbackMode}
+                            onChange={(e) => setRelayFailbackMode(e.target.value as 'auto' | 'sticky')}
+                            className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                          >
+                            <option value="auto">Auto Failback — Tự quay về Exit chính sau 10s ổn định</option>
+                            <option value="sticky">Sticky — Giữ nguyên Exit dự phòng cho đến khi lỗi hoặc xoay tay</option>
+                          </select>
+                        </div>
+                      )}
+
+                      {relayPoolScope === 'explicit' && (
+                        <div className="space-y-1.5">
+                          <div className="text-[11px] text-slate-300">
+                            Thứ tự ưu tiên Exit trong Pool ({relayExitPool.length} đã chọn — tự gắn vào Relay nếu chưa liên kết):
+                          </div>
+                          <div className="max-h-36 overflow-y-auto rounded-lg border border-slate-800 bg-slate-900 divide-y divide-slate-800/70">
+                            {relayExitPool.map((eid, idx) => {
+                              const ex = allExitNodes.find((n) => n.id === eid);
+                              return (
+                                <div key={eid} className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs">
+                                  <label className="flex items-center gap-2 min-w-0 cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked
+                                      onChange={() => setRelayExitPool(toggleOrderedPoolItem(relayExitPool, eid))}
+                                    />
+                                    <span className="rounded bg-cyan-500/15 px-1 text-[10px] font-mono text-cyan-300">
+                                      #{idx + 1}
+                                    </span>
+                                    <span className="truncate text-white">{ex?.name || eid}</span>
+                                    <span className={`text-[10px] ${ex?.online ? 'text-emerald-400' : 'text-slate-500'}`}>
+                                      {ex?.online ? 'online' : 'offline'}
+                                    </span>
+                                  </label>
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <button
+                                      type="button"
+                                      disabled={idx === 0}
+                                      onClick={() => setRelayExitPool(moveOrderedPoolItem(relayExitPool, idx, -1))}
+                                      className="rounded border border-slate-700 p-0.5 text-slate-300 hover:bg-slate-800 disabled:opacity-30 cursor-pointer"
+                                    >
+                                      <ArrowUp className="h-3 w-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={idx === relayExitPool.length - 1}
+                                      onClick={() => setRelayExitPool(moveOrderedPoolItem(relayExitPool, idx, 1))}
+                                      className="rounded border border-slate-700 p-0.5 text-slate-300 hover:bg-slate-800 disabled:opacity-30 cursor-pointer"
+                                    >
+                                      <ArrowDown className="h-3 w-3" />
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                            {allExitNodes
+                              .filter((ex) => !relayExitPool.includes(ex.id))
+                              .map((ex) => (
+                                <label
+                                  key={ex.id}
+                                  className="flex items-center gap-2 px-2.5 py-1.5 text-xs text-slate-400 hover:bg-slate-800/50 cursor-pointer"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={false}
+                                    onChange={() => setRelayExitPool(toggleOrderedPoolItem(relayExitPool, ex.id))}
+                                  />
+                                  <span className="truncate">{ex.name}</span>
+                                  <span className="text-[10px] text-slate-500">
+                                    ({ex.ipv6_multi_ready ? 'Đa IPv6' : 'IPv4'} · {ex.online ? 'online' : 'offline'})
+                                  </span>
+                                </label>
+                              ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {relayPoolScope === 'all_attached' && (
+                        <div className="text-[11px] text-cyan-200/90 bg-cyan-500/10 border border-cyan-500/30 rounded-lg px-2.5 py-1.5">
+                          Pool tự động gồm toàn bộ NAT Exit Node đã gắn vào Relay này (và tự nhận thêm máy Exit mới gắn sau này).
+                        </div>
+                      )}
+
+                      {relayPoolScope === 'tag' && (
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">
+                            Tag lọc Exit Node (phân tách dấu phẩy, vd: <code>vn, fpt, win</code>)
+                          </label>
+                          <input
+                            type="text"
+                            value={relayTagFilter}
+                            onChange={(e) => setRelayTagFilter(e.target.value)}
+                            placeholder="vn, fpt"
+                            className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {selectedExitForModal && (
@@ -2117,14 +2561,14 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                       onChange={(e) => setRelayEgressMode(e.target.value as '64' | '6' | '4' | '46')}
                       className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
                     >
-                      <option value="64" disabled={!selectedExitForModal?.ipv6_multi_ready}>
+                      <option value="64" disabled={Boolean(selectedExitForModal && !selectedExitForModal.ipv6_multi_ready)}>
                         -64 — Ưu tiên IPv6 riêng, fallback IPv4
                       </option>
-                      <option value="6" disabled={!selectedExitForModal?.ipv6_multi_ready}>
+                      <option value="6" disabled={Boolean(selectedExitForModal && !selectedExitForModal.ipv6_multi_ready)}>
                         -6 — IPv6 riêng thuần
                       </option>
                       <option value="4">-4 — IPv4 mạng nhà</option>
-                      <option value="46" disabled={!selectedExitForModal?.ipv6_multi_ready}>
+                      <option value="46" disabled={Boolean(selectedExitForModal && !selectedExitForModal.ipv6_multi_ready)}>
                         -46 — Ưu tiên IPv4, fallback IPv6
                       </option>
                     </select>
@@ -2154,11 +2598,13 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                     />
                   </div>
                   <div>
-                    <label className="block text-xs text-slate-400 mb-1">Tự xoay IPv6 (phút, 0 = tắt)</label>
+                    <label className="block text-xs text-slate-400 mb-1">
+                      {relayStrategy !== 'pinned' ? 'Tự xoay IP / đổi Exit (phút, 0 = tắt)' : 'Tự xoay IPv6 (phút, 0 = tắt)'}
+                    </label>
                     <input
                       type="number"
                       min={0}
-                      disabled={relayEgressMode === '4'}
+                      disabled={relayEgressMode === '4' && relayStrategy === 'pinned'}
                       value={relayAutoRot}
                       onChange={(e) => setRelayAutoRot(Math.max(0, Number(e.target.value) || 0))}
                       className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white disabled:opacity-40"
@@ -2195,7 +2641,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                   </button>
                   <button
                     type="submit"
-                    disabled={busy || !relayPartnerId}
+                    disabled={busy || (isExit && !relayPartnerId) || (!isExit && relayStrategy === 'pinned' && !relayPartnerId)}
                     className="rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
                   >
                     {busy ? 'Đang cấp phát...' : 'Tạo Relay Proxy'}
@@ -2502,7 +2948,9 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
             <div className="flex items-center justify-between">
               <div>
                 <h3 className="text-lg font-bold text-white">
-                  Chiến lược xoay IP {isVPN || editPort.backend === 'vpn' ? '& Đổi Geo' : ''} — Port {editPort.port}
+                  {isRelay || isExit || editPort.backend === 'relay'
+                    ? `Chiến lược định tuyến NAT Exit — Port ${editPort.port}`
+                    : `Chiến lược xoay IP ${isVPN || editPort.backend === 'vpn' ? '& Đổi Geo' : ''} — Port ${editPort.port}`}
                 </h3>
                 <p className="text-xs text-slate-400">
                   Giữ nguyên port, tài khoản <code>{editPort.username}</code> và Quick Rotate Link.
@@ -2521,39 +2969,59 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
               {/* Auto-rotate timer */}
               <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-2.5">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold uppercase text-slate-300">Tự xoay IP định kỳ</span>
-                  <span className="text-[11px] text-slate-400">
-                    Mặc định Node: {nodeDefaults.default_auto_rotate_min > 0 ? `${nodeDefaults.default_auto_rotate_min} phút` : 'Tắt'}
+                  <span className="text-xs font-semibold uppercase text-slate-300">
+                    {isRelay || isExit || editPort.backend === 'relay' ? 'Tự xoay IP / Chuyển Exit định kỳ' : 'Tự xoay IP định kỳ'}
                   </span>
+                  {!(isRelay || isExit || editPort.backend === 'relay') && (
+                    <span className="text-[11px] text-slate-400">
+                      Mặc định Node: {nodeDefaults.default_auto_rotate_min > 0 ? `${nodeDefaults.default_auto_rotate_min} phút` : 'Tắt'}
+                    </span>
+                  )}
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-sm text-slate-200">
                   <span>Tự xoay mỗi</span>
                   <input
                     type="number"
-                    min={-1}
+                    min={isRelay || isExit || editPort.backend === 'relay' ? 0 : -1}
                     max={10080}
                     value={editAutoRot}
-                    onChange={(e) => setEditAutoRot(Math.max(-1, Number(e.target.value) || 0))}
+                    onChange={(e) =>
+                      setEditAutoRot(
+                        Math.max(
+                          isRelay || isExit || editPort.backend === 'relay' ? 0 : -1,
+                          Number(e.target.value) || 0
+                        )
+                      )
+                    }
                     className="w-24 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-center font-mono text-white"
                   />
                   <span>phút</span>
                   <span className="text-xs text-slate-400">
-                    ({editAutoRot < 0
+                    ({editAutoRot < 0 && !(isRelay || isExit || editPort.backend === 'relay')
                       ? `Theo Node (${nodeDefaults.default_auto_rotate_min > 0 ? nodeDefaults.default_auto_rotate_min + 'p' : 'Tắt'})`
                       : editAutoRot === 0
-                      ? 'Đang tắt riêng'
-                      : `Riêng port này: mỗi ${editAutoRot} phút`})
+                      ? 'Đang tắt'
+                      : `Mỗi ${editAutoRot} phút`})
                   </span>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
-                  {[
-                    { v: -1, label: 'Theo mặc định Node' },
-                    { v: 0, label: 'Tắt' },
-                    { v: 5, label: '5 phút' },
-                    { v: 15, label: '15 phút' },
-                    { v: 30, label: '30 phút' },
-                    { v: 60, label: '60 phút' },
-                  ].map((opt) => (
+                  {(isRelay || isExit || editPort.backend === 'relay'
+                    ? [
+                        { v: 0, label: 'Tắt' },
+                        { v: 5, label: '5 phút' },
+                        { v: 15, label: '15 phút' },
+                        { v: 30, label: '30 phút' },
+                        { v: 60, label: '60 phút' },
+                      ]
+                    : [
+                        { v: -1, label: 'Theo mặc định Node' },
+                        { v: 0, label: 'Tắt' },
+                        { v: 5, label: '5 phút' },
+                        { v: 15, label: '15 phút' },
+                        { v: 30, label: '30 phút' },
+                        { v: 60, label: '60 phút' },
+                      ]
+                  ).map((opt) => (
                     <button
                       key={opt.v}
                       type="button"
@@ -2569,6 +3037,212 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                   ))}
                 </div>
               </div>
+
+              {/* Relay Multi-Strategy Live Editor */}
+              {(isRelay || isExit || editPort.backend === 'relay') && (
+                <div className="rounded-xl border border-cyan-500/30 bg-slate-950/60 p-4 space-y-3">
+                  <div className="text-xs font-semibold uppercase text-cyan-300">
+                    Chiến lược định tuyến NAT Exit (cập nhật trực tiếp, 0 ngắt port)
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    {(
+                      [
+                        { id: 'pinned', title: 'Pinned (Cố định)', desc: 'Chỉ đi qua 1 Exit chính, offline sẽ báo lỗi' },
+                        { id: 'failover', title: 'Failover (Dự phòng)', desc: 'Tự nhảy sang Exit dự phòng khi lỗi / đầy max_conns' },
+                        { id: 'round_robin', title: 'Round-Robin', desc: 'Xoay vòng tuần tự các Exit online theo từng kết nối' },
+                        { id: 'least_conns', title: 'Least Conns', desc: 'Chọn Exit ít kết nối / ít tải nhất trong pool' },
+                        { id: 'lowest_latency', title: 'Lowest Latency', desc: 'Chọn Exit có ping RTT thấp nhất (ưu tiên QUIC)' },
+                        { id: 'random', title: 'Random', desc: 'Chọn ngẫu nhiên 1 Exit online cho mỗi kết nối' },
+                      ] as const
+                    ).map((st) => (
+                      <button
+                        key={st.id}
+                        type="button"
+                        onClick={() => setEditRelayStrategy(st.id)}
+                        className={`rounded-lg border p-2.5 text-left cursor-pointer transition ${
+                          editRelayStrategy === st.id
+                            ? 'border-cyan-500 bg-cyan-500/15 text-white'
+                            : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-600'
+                        }`}
+                      >
+                        <div className="text-xs font-semibold">{st.title}</div>
+                        <div className="text-[10px] text-slate-400 mt-0.5">{st.desc}</div>
+                      </button>
+                    ))}
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">NAT Exit Node chính</label>
+                    <select
+                      value={editRelayPrimaryExit}
+                      onChange={(e) => {
+                        const id = e.target.value;
+                        setEditRelayPrimaryExit(id);
+                        if (id && !editRelayExitPool.includes(id)) {
+                          setEditRelayExitPool([id, ...editRelayExitPool]);
+                        }
+                      }}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-white"
+                    >
+                      {editRelayStrategy !== 'pinned' && (
+                        <option value="">-- Không cố định (tự động theo Pool) --</option>
+                      )}
+                      {allExitNodes.map((ex) => (
+                        <option key={ex.id} value={ex.id}>
+                          {ex.name} ({ex.ipv6_multi_ready ? 'Đa IPv6' : 'IPv4'} · {ex.online ? 'Online' : 'Offline'})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {editRelayStrategy !== 'pinned' && (
+                    <div className="space-y-3 pt-2 border-t border-slate-800">
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">Phạm vi Pool Exit</label>
+                          <select
+                            value={editRelayPoolScope}
+                            onChange={(e) =>
+                              setEditRelayPoolScope(e.target.value as 'explicit' | 'all_attached' | 'tag')
+                            }
+                            className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                          >
+                            <option value="explicit">Danh sách chọn tay (có thứ tự)</option>
+                            <option value="all_attached">Tất cả Exit gắn vào Relay</option>
+                            <option value="tag">Lọc tự động theo Tag Exit</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">Khi bấm Xoay IP / Quick Link</label>
+                          <select
+                            value={editRelayRotateMode}
+                            onChange={(e) =>
+                              setEditRelayRotateMode(
+                                e.target.value as 'ipv6_then_exit' | 'switch_exit' | 'same_exit_only'
+                              )
+                            }
+                            className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                          >
+                            <option value="ipv6_then_exit">Xoay IPv6 trước, hết thì đổi Exit</option>
+                            <option value="switch_exit">Luôn chuyển sang Exit tiếp theo</option>
+                            <option value="same_exit_only">Chỉ xoay IPv6 trên Exit hiện tại</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      {editRelayStrategy === 'failover' && (
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">Chế độ quay về (Failback)</label>
+                          <select
+                            value={editRelayFailback}
+                            onChange={(e) => setEditRelayFailback(e.target.value as 'auto' | 'sticky')}
+                            className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                          >
+                            <option value="auto">Auto — Tự quay về Exit chính sau 10s online ổn định</option>
+                            <option value="sticky">Sticky — Giữ nguyên Exit dự phòng tới khi lỗi hoặc xoay</option>
+                          </select>
+                        </div>
+                      )}
+
+                      {editRelayPoolScope === 'explicit' && (
+                        <div className="space-y-1.5">
+                          <div className="text-[11px] text-slate-300">
+                            Thứ tự ưu tiên Pool ({editRelayExitPool.length} Exit đã chọn):
+                          </div>
+                          <div className="max-h-40 overflow-y-auto rounded-lg border border-slate-800 bg-slate-900 divide-y divide-slate-800/70">
+                            {editRelayExitPool.map((eid, idx) => {
+                              const ex = allExitNodes.find((n) => n.id === eid);
+                              return (
+                                <div key={eid} className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs">
+                                  <label className="flex items-center gap-2 min-w-0 cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked
+                                      onChange={() =>
+                                        setEditRelayExitPool(toggleOrderedPoolItem(editRelayExitPool, eid))
+                                      }
+                                    />
+                                    <span className="rounded bg-cyan-500/15 px-1 text-[10px] font-mono text-cyan-300">
+                                      #{idx + 1}
+                                    </span>
+                                    <span className="truncate text-white">{ex?.name || eid}</span>
+                                    <span className={`text-[10px] ${ex?.online ? 'text-emerald-400' : 'text-slate-500'}`}>
+                                      {ex?.online ? 'online' : 'offline'}
+                                    </span>
+                                  </label>
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <button
+                                      type="button"
+                                      disabled={idx === 0}
+                                      onClick={() =>
+                                        setEditRelayExitPool(moveOrderedPoolItem(editRelayExitPool, idx, -1))
+                                      }
+                                      className="rounded border border-slate-700 p-0.5 text-slate-300 hover:bg-slate-800 disabled:opacity-30 cursor-pointer"
+                                    >
+                                      <ArrowUp className="h-3 w-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={idx === editRelayExitPool.length - 1}
+                                      onClick={() =>
+                                        setEditRelayExitPool(moveOrderedPoolItem(editRelayExitPool, idx, 1))
+                                      }
+                                      className="rounded border border-slate-700 p-0.5 text-slate-300 hover:bg-slate-800 disabled:opacity-30 cursor-pointer"
+                                    >
+                                      <ArrowDown className="h-3 w-3" />
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                            {allExitNodes
+                              .filter((ex) => !editRelayExitPool.includes(ex.id))
+                              .map((ex) => (
+                                <label
+                                  key={ex.id}
+                                  className="flex items-center gap-2 px-2.5 py-1.5 text-xs text-slate-400 hover:bg-slate-800/50 cursor-pointer"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={false}
+                                    onChange={() =>
+                                      setEditRelayExitPool(toggleOrderedPoolItem(editRelayExitPool, ex.id))
+                                    }
+                                  />
+                                  <span className="truncate">{ex.name}</span>
+                                  <span className="text-[10px] text-slate-500">
+                                    ({ex.ipv6_multi_ready ? 'Đa IPv6' : 'IPv4'} · {ex.online ? 'online' : 'offline'})
+                                  </span>
+                                </label>
+                              ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {editRelayPoolScope === 'all_attached' && (
+                        <div className="text-[11px] text-cyan-200/90 bg-cyan-500/10 border border-cyan-500/30 rounded-lg px-2.5 py-1.5">
+                          Tự động sử dụng tất cả NAT Exit Node gắn vào Relay Node này.
+                        </div>
+                      )}
+
+                      {editRelayPoolScope === 'tag' && (
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">
+                            Tag lọc Exit Node (phân tách dấu phẩy, vd: <code>vn, fpt</code>)
+                          </label>
+                          <input
+                            type="text"
+                            value={editRelayTagFilter}
+                            onChange={(e) => setEditRelayTagFilter(e.target.value)}
+                            placeholder="vn, fpt"
+                            className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {(isVPN || editPort.backend === 'vpn') && editPort.vpn_provider === 'microwarp' && (
                 <div className="rounded-xl border border-teal-500/30 bg-teal-500/10 p-3.5 text-xs text-teal-200">

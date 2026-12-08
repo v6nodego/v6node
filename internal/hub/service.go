@@ -358,9 +358,13 @@ func (s *Service) OnNodeConnected(ctx context.Context, nodeID string, req model.
 			if err := s.SyncExitRelays(ctx, nodeID); err != nil {
 				s.logger.Warn("initial exit relays sync failed", "node_id", nodeID, "err", err)
 			}
+			if err := s.SyncExitLimits(ctx, nodeID, node.ExitMaxConns); err != nil {
+				s.logger.Warn("initial exit limits sync failed", "node_id", nodeID, "err", err)
+			}
 			if err := s.FlushPendingExitCleanups(ctx, nodeID); err != nil {
 				s.logger.Warn("flush pending exit cleanups failed", "node_id", nodeID, "err", err)
 			}
+			go s.SyncRelaysForExit(context.Background(), nodeID)
 		}
 	}
 }
@@ -1081,8 +1085,8 @@ func (s *Service) EnrichNodes(nodes []model.HubNode) []model.HubNode {
 }
 
 func (s *Service) EnrichProxies(proxies []model.HubMirrorProxy) []model.HubMirrorProxy {
+	needExitNames := false
 	s.statsMu.RLock()
-	defer s.statsMu.RUnlock()
 	for i := range proxies {
 		proxies[i].NodeOnline = s.broker.IsOnline(proxies[i].NodeID)
 		if b := s.stats[proxies[i].NodeID]; b != nil {
@@ -1093,11 +1097,32 @@ func (s *Service) EnrichProxies(proxies []model.HubMirrorProxy) []model.HubMirro
 				proxies[i].VPNState = st.VPNState
 				proxies[i].RelayState = st.RelayState
 				proxies[i].RelayTransport = st.RelayTransport
+				proxies[i].ActiveExitNodeID = st.ActiveExitNodeID
+				proxies[i].OnlineExitCount = st.OnlineExitCount
+				proxies[i].TotalExitCount = st.TotalExitCount
 				proxies[i].ExitIP = st.ExitIP
 				proxies[i].ExitCountry = st.ExitCountry
 				proxies[i].LatencyMs = st.LatencyMs
 				proxies[i].LastError = st.LastError
 				proxies[i].RetryAt = st.RetryAt
+				if st.ActiveExitNodeID != "" {
+					needExitNames = true
+				}
+			}
+		}
+	}
+	s.statsMu.RUnlock()
+
+	if needExitNames {
+		if nodes, err := s.repo.ListNodes(context.Background()); err == nil {
+			names := make(map[string]string, len(nodes))
+			for _, n := range nodes {
+				names[n.ID] = n.Name
+			}
+			for i := range proxies {
+				if proxies[i].ActiveExitNodeID != "" {
+					proxies[i].ActiveExitNodeName = names[proxies[i].ActiveExitNodeID]
+				}
 			}
 		}
 	}
@@ -1154,6 +1179,9 @@ func (s *Service) UpdateNodeQuota(ctx context.Context, nodeID, name string, tags
 		return nil, http.StatusInternalServerError, err
 	}
 	updated, _ := s.repo.GetNode(ctx, nodeID)
+	if updated != nil && updated.NodeKind == model.NodeKindExit {
+		go s.SyncRelaysForExit(context.Background(), nodeID)
+	}
 	return updated, http.StatusOK, nil
 }
 

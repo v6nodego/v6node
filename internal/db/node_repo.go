@@ -171,9 +171,24 @@ func OpenNodeRepo(path string) (*NodeRepo, error) {
 		{"idle_disconnect_min", "INTEGER NOT NULL DEFAULT 0"},
 		{"relay_exit_node_id", "TEXT NOT NULL DEFAULT ''"},
 		{"relay_exit_slot_id", "TEXT NOT NULL DEFAULT ''"},
+		{"relay_strategy", "TEXT NOT NULL DEFAULT ''"},
+		{"relay_pool_scope", "TEXT NOT NULL DEFAULT ''"},
+		{"relay_exit_pool_json", "TEXT NOT NULL DEFAULT ''"},
+		{"relay_tag_filter_json", "TEXT NOT NULL DEFAULT ''"},
+		{"relay_failback_mode", "TEXT NOT NULL DEFAULT ''"},
+		{"relay_rotate_mode", "TEXT NOT NULL DEFAULT ''"},
 	}); err != nil {
 		_ = sqldb.Close()
 		return nil, fmt.Errorf("migrate node proxies columns: %w", err)
+	}
+	if err := EnsureColumns(sqldb, "authorized_exits", []struct{ Name, Def string }{
+		{"tags_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"ipv6_multi_ready", "INTEGER NOT NULL DEFAULT 0"},
+		{"ipv4_public", "TEXT NOT NULL DEFAULT ''"},
+		{"max_conns", "INTEGER NOT NULL DEFAULT 0"},
+	}); err != nil {
+		_ = sqldb.Close()
+		return nil, fmt.Errorf("migrate authorized_exits columns: %w", err)
 	}
 	r := &NodeRepo{db: sqldb}
 	epoch, err := r.ensureMeta(context.Background(), "db_epoch", uuid.NewString())
@@ -348,6 +363,18 @@ func upsertProxyTx(ctx context.Context, tx *sql.Tx, p model.Proxy) error {
 			poolJSON = string(b)
 		}
 	}
+	relayPoolJSON := ""
+	if len(p.RelayExitPool) > 0 {
+		if b, merr := json.Marshal(p.RelayExitPool); merr == nil {
+			relayPoolJSON = string(b)
+		}
+	}
+	relayTagJSON := ""
+	if len(p.RelayTagFilter) > 0 {
+		if b, merr := json.Marshal(p.RelayTagFilter); merr == nil {
+			relayTagJSON = string(b)
+		}
+	}
 	_, err := tx.ExecContext(ctx, `
 		INSERT INTO proxies(
 			port, backend, protocol, username, password, egress_ip, egress_family,
@@ -355,8 +382,10 @@ func upsertProxyTx(ctx context.Context, tx *sql.Tx, p model.Proxy) error {
 			note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
 			vpn_rotate_scope, vpn_rotate_pool_json,
 			relay_exit_node_id, relay_exit_slot_id,
+			relay_strategy, relay_pool_scope, relay_exit_pool_json, relay_tag_filter_json,
+			relay_failback_mode, relay_rotate_mode,
 			last_rotated_at, created_at, updated_at
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(port) DO UPDATE SET
 			backend=excluded.backend,
 			protocol=excluded.protocol,
@@ -379,6 +408,12 @@ func upsertProxyTx(ctx context.Context, tx *sql.Tx, p model.Proxy) error {
 			vpn_rotate_pool_json=excluded.vpn_rotate_pool_json,
 			relay_exit_node_id=excluded.relay_exit_node_id,
 			relay_exit_slot_id=excluded.relay_exit_slot_id,
+			relay_strategy=excluded.relay_strategy,
+			relay_pool_scope=excluded.relay_pool_scope,
+			relay_exit_pool_json=excluded.relay_exit_pool_json,
+			relay_tag_filter_json=excluded.relay_tag_filter_json,
+			relay_failback_mode=excluded.relay_failback_mode,
+			relay_rotate_mode=excluded.relay_rotate_mode,
 			last_rotated_at=excluded.last_rotated_at,
 			updated_at=excluded.updated_at
 	`,
@@ -388,6 +423,8 @@ func upsertProxyTx(ctx context.Context, tx *sql.Tx, p model.Proxy) error {
 		p.VPNLeaseID, p.VPNProvider, p.VPNLocation, p.VPNServerIP,
 		p.VPNRotateScope, poolJSON,
 		p.RelayExitNodeID, p.RelayExitSlotID,
+		p.RelayStrategy, p.RelayPoolScope, relayPoolJSON, relayTagJSON,
+		p.RelayFailbackMode, p.RelayRotateMode,
 		lastRot,
 		p.CreatedAt.UTC().Format(time.RFC3339Nano),
 		p.UpdatedAt.UTC().Format(time.RFC3339Nano),
@@ -446,6 +483,8 @@ func (r *NodeRepo) GetProxy(ctx context.Context, port int) (*model.Proxy, error)
 		       note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
 		       vpn_rotate_scope, vpn_rotate_pool_json,
 		       relay_exit_node_id, relay_exit_slot_id,
+		       relay_strategy, relay_pool_scope, relay_exit_pool_json, relay_tag_filter_json,
+		       relay_failback_mode, relay_rotate_mode,
 		       last_rotated_at, created_at, updated_at
 		FROM proxies WHERE port = ?
 	`, port)
@@ -467,6 +506,8 @@ func (r *NodeRepo) ListProxies(ctx context.Context) ([]model.Proxy, error) {
 		       note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
 		       vpn_rotate_scope, vpn_rotate_pool_json,
 		       relay_exit_node_id, relay_exit_slot_id,
+		       relay_strategy, relay_pool_scope, relay_exit_pool_json, relay_tag_filter_json,
+		       relay_failback_mode, relay_rotate_mode,
 		       last_rotated_at, created_at, updated_at
 		FROM proxies ORDER BY port ASC
 	`)
@@ -505,6 +546,8 @@ func (r *NodeRepo) SnapshotAllProxies(ctx context.Context) (string, int64, []mod
 		       note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
 		       vpn_rotate_scope, vpn_rotate_pool_json,
 		       relay_exit_node_id, relay_exit_slot_id,
+		       relay_strategy, relay_pool_scope, relay_exit_pool_json, relay_tag_filter_json,
+		       relay_failback_mode, relay_rotate_mode,
 		       last_rotated_at, created_at, updated_at
 		FROM proxies ORDER BY port ASC
 	`)
@@ -773,7 +816,7 @@ func scanProxy(s rowScanner) (model.Proxy, error) {
 	var p model.Proxy
 	var v4fb, shared, enabled int
 	var lastRot sql.NullString
-	var poolJSON string
+	var poolJSON, relayPoolJSON, relayTagJSON string
 	var created, updated string
 	err := s.Scan(
 		&p.Port, &p.Backend, &p.Protocol, &p.Username, &p.Password, &p.EgressIP, &p.EgressFamily,
@@ -781,6 +824,8 @@ func scanProxy(s rowScanner) (model.Proxy, error) {
 		&p.Note, &p.VPNLeaseID, &p.VPNProvider, &p.VPNLocation, &p.VPNServerIP,
 		&p.VPNRotateScope, &poolJSON,
 		&p.RelayExitNodeID, &p.RelayExitSlotID,
+		&p.RelayStrategy, &p.RelayPoolScope, &relayPoolJSON, &relayTagJSON,
+		&p.RelayFailbackMode, &p.RelayRotateMode,
 		&lastRot, &created, &updated,
 	)
 	if err != nil {
@@ -791,6 +836,12 @@ func scanProxy(s rowScanner) (model.Proxy, error) {
 	}
 	if poolJSON != "" {
 		_ = json.Unmarshal([]byte(poolJSON), &p.VPNRotatePool)
+	}
+	if relayPoolJSON != "" {
+		_ = json.Unmarshal([]byte(relayPoolJSON), &p.RelayExitPool)
+	}
+	if relayTagJSON != "" {
+		_ = json.Unmarshal([]byte(relayTagJSON), &p.RelayTagFilter)
 	}
 	p.IPv4Fallback = v4fb != 0
 	p.SharedBase = shared != 0
@@ -1054,9 +1105,15 @@ func (r *NodeRepo) ReplaceAuthorizedExits(ctx context.Context, peers []model.Rel
 		if p.ExitNodeID == "" || p.PublicKeyB64 == "" {
 			continue
 		}
+		tagsJSON := "[]"
+		if len(p.Tags) > 0 {
+			if b, merr := json.Marshal(p.Tags); merr == nil {
+				tagsJSON = string(b)
+			}
+		}
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO authorized_exits(exit_node_id, public_key_b64, name, updated_at) VALUES(?, ?, ?, ?)`,
-			p.ExitNodeID, p.PublicKeyB64, p.Name, now,
+			`INSERT INTO authorized_exits(exit_node_id, public_key_b64, name, tags_json, ipv6_multi_ready, ipv4_public, max_conns, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+			p.ExitNodeID, p.PublicKeyB64, p.Name, tagsJSON, boolInt(p.IPv6MultiReady), p.IPv4Public, p.MaxConns, now,
 		); err != nil {
 			return err
 		}
@@ -1066,7 +1123,7 @@ func (r *NodeRepo) ReplaceAuthorizedExits(ctx context.Context, peers []model.Rel
 
 // ListAuthorizedExits loads all persisted Exit Node peers authorized on this Relay Node.
 func (r *NodeRepo) ListAuthorizedExits(ctx context.Context) ([]model.RelayPeerSyncItem, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT exit_node_id, public_key_b64, name FROM authorized_exits ORDER BY exit_node_id ASC`)
+	rows, err := r.db.QueryContext(ctx, `SELECT exit_node_id, public_key_b64, name, tags_json, ipv6_multi_ready, ipv4_public, max_conns FROM authorized_exits ORDER BY exit_node_id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -1074,8 +1131,14 @@ func (r *NodeRepo) ListAuthorizedExits(ctx context.Context) ([]model.RelayPeerSy
 	var out []model.RelayPeerSyncItem
 	for rows.Next() {
 		var p model.RelayPeerSyncItem
-		if err := rows.Scan(&p.ExitNodeID, &p.PublicKeyB64, &p.Name); err != nil {
+		var tagsJSON string
+		var v6Ready int
+		if err := rows.Scan(&p.ExitNodeID, &p.PublicKeyB64, &p.Name, &tagsJSON, &v6Ready, &p.IPv4Public, &p.MaxConns); err != nil {
 			return nil, err
+		}
+		p.IPv6MultiReady = v6Ready != 0
+		if tagsJSON != "" {
+			_ = json.Unmarshal([]byte(tagsJSON), &p.Tags)
 		}
 		out = append(out, p)
 	}

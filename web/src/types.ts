@@ -40,6 +40,7 @@ export interface HubNode {
   relay_latency_ms?: number;
   attached_relay_id?: string;
   attached_relay_name?: string;
+  exit_max_conns?: number;
   last_seen_at?: string;
   created_at: string;
 }
@@ -75,6 +76,16 @@ export interface HubMirrorProxy {
   relay_exit_node_id?: string;
   relay_exit_node_name?: string;
   relay_exit_slot_id?: string;
+  relay_strategy?: 'pinned' | 'failover' | 'round_robin' | 'least_conns' | 'lowest_latency' | 'random' | string;
+  relay_pool_scope?: 'explicit' | 'all_attached' | 'tag' | string;
+  relay_exit_pool?: string[];
+  relay_tag_filter?: string[];
+  relay_failback_mode?: 'auto' | 'sticky' | string;
+  relay_rotate_mode?: 'ipv6_then_exit' | 'switch_exit' | 'same_exit_only' | string;
+  active_exit_node_id?: string;
+  active_exit_node_name?: string;
+  online_exit_count?: number;
+  total_exit_count?: number;
   relay_state?: string;
   relay_transport?: string;
   exit_ip?: string;
@@ -219,6 +230,10 @@ export interface RelayAttachment {
   connected: boolean;
   transport?: string;
   latency_ms?: number;
+  active_conns?: number;
+  max_conns?: number;
+  tags?: string[];
+  ipv6_multi_ready?: boolean;
   created_at: string;
 }
 

@@ -35,6 +35,7 @@ type ExitConnStatus struct {
 	Transport    string `json:"transport,omitempty"` // quic | tcp
 	LatencyMs    int64  `json:"latency_ms,omitempty"`
 	SessionCount int    `json:"session_count"`
+	ActiveConns  int64  `json:"active_conns,omitempty"`
 	RemoteIP     string `json:"remote_ip,omitempty"`
 }
 

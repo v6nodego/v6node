@@ -54,29 +54,7 @@ type RelayConfig struct {
 	Logger             *slog.Logger
 }
 
-// relayDialerAdapter bridges *relaytunnel.Server to proxyengine.RelayDialer and translates SSRF/Port25 errors.
-type relayDialerAdapter struct {
-	srv *relaytunnel.Server
-}
-
-func (a *relayDialerAdapter) DialRelay(ctx context.Context, exitNodeID, slotID, host string, port int) (net.Conn, error) {
-	conn, err := a.srv.DialRelay(ctx, exitNodeID, slotID, host, port)
-	if err != nil {
-		var de *relaytunnel.DialError
-		if errors.As(err, &de) {
-			switch de.Status {
-			case relaytunnel.StatusErrSSRF:
-				return nil, fmt.Errorf("%w: %s", proxyengine.ErrSSRFBlocked, de.Message)
-			case relaytunnel.StatusErrPort25:
-				return nil, fmt.Errorf("%w: %s", proxyengine.ErrPort25Blocked, de.Message)
-			}
-		}
-		return nil, err
-	}
-	return conn, nil
-}
-
-// RelayService coordinates the public Relay Node: Dual-Stack QUIC/TCP tunnel server + ProxyEngine + Hub WSS tunnel.
+// RelayService coordinates the public Relay Node: Dual-Stack QUIC/TCP tunnel server + RelayRouter + ProxyEngine + Hub WSS tunnel.
 type RelayService struct {
 	cfg      RelayConfig
 	logger   *slog.Logger
@@ -84,6 +62,7 @@ type RelayService struct {
 	ssrf     *proxyengine.SSRFGuard
 	engine   *proxyengine.Engine
 	relaySrv *relaytunnel.Server
+	router   *RelayRouter
 
 	keyMu     sync.RWMutex
 	pubKey    ed25519.PublicKey
@@ -197,6 +176,9 @@ func NewRelayService(ctx context.Context, cfg RelayConfig) (*RelayService, error
 		EnableTCP:   cfg.EnableTCP,
 		Logger:      cfg.Logger,
 		OnChange: func(exitNodeID string, connected bool) {
+			if s.router != nil {
+				s.router.OnExitChanged(exitNodeID, connected)
+			}
 			go s.pushStatsOnce(s.ctx)
 		},
 	})
@@ -206,6 +188,7 @@ func NewRelayService(ctx context.Context, cfg RelayConfig) (*RelayService, error
 		return nil, fmt.Errorf("init relay tunnel server: %w", err)
 	}
 	s.relaySrv = relaySrv
+	s.router = NewRelayRouter(relaySrv, nodeID)
 
 	eng := proxyengine.NewEngine(nil, proxyengine.EngineConfig{
 		ListenHost:       cfg.ListenHost,
@@ -217,7 +200,7 @@ func NewRelayService(ctx context.Context, cfg RelayConfig) (*RelayService, error
 		ZeroCopy:         cfg.ZeroCopy,
 		ClientAllowlist:  cfg.ClientAllowlist,
 		SSRF:             ssrf,
-		RelayDialer:      &relayDialerAdapter{srv: relaySrv},
+		RelayDialer:      s.router,
 	})
 	s.engine = eng
 
@@ -239,6 +222,9 @@ func NewRelayService(ctx context.Context, cfg RelayConfig) (*RelayService, error
 // RelayServer returns the underlying Dual-Stack QUIC/TCP relay server (useful for diagnostics & tests).
 func (s *RelayService) RelayServer() *relaytunnel.Server { return s.relaySrv }
 
+// Router returns the local multi-exit RelayRouter (useful for diagnostics & tests).
+func (s *RelayService) Router() *RelayRouter { return s.router }
+
 // Start boots the Dual-Stack QUIC/TCP tunnel listener, restores persisted authorized exits & proxy ports,
 // and connects outbound to the Central Hub if enrolled.
 func (s *RelayService) Start(ctx context.Context) error {
@@ -258,6 +244,7 @@ func (s *RelayService) Start(ctx context.Context) error {
 		return fmt.Errorf("load relay proxies: %w", err)
 	}
 	for _, p := range proxies {
+		s.router.UpsertPort(p)
 		if !p.Enabled {
 			continue
 		}
@@ -266,10 +253,14 @@ func (s *RelayService) Start(ctx context.Context) error {
 		}
 	}
 
-	s.wg.Add(1)
+	s.wg.Add(2)
 	go func() {
 		defer s.wg.Done()
 		s.statsLoop(s.ctx)
+	}()
+	go func() {
+		defer s.wg.Done()
+		s.autoRotateLoop(s.ctx)
 	}()
 
 	if err := s.StartTunnelIfEnrolled(ctx); err != nil {
@@ -313,6 +304,9 @@ func (s *RelayService) applyAuthorizedExits(peers []model.RelayPeerSyncItem) {
 		})
 	}
 	s.relaySrv.SetAuthorizedExits(list)
+	if s.router != nil {
+		s.router.SetPeers(peers)
+	}
 }
 
 func (s *RelayService) effectiveRelayPublicAddr() string {
@@ -459,6 +453,7 @@ func (s *RelayService) Enroll(ctx context.Context, hubURL, token string) (*model
 	_ = s.repo.SetMeta(ctx, "node_name", enr.Name)
 	_ = s.repo.SetMeta(ctx, "hub_url", hubURL)
 	s.relaySrv.SetRelayNodeID(enr.NodeID)
+	s.router.SetRelayNodeID(enr.NodeID)
 
 	if err := s.StartTunnelIfEnrolled(context.Background()); err != nil {
 		return nil, err
@@ -474,6 +469,7 @@ func (s *RelayService) StartTunnelIfEnrolled(ctx context.Context) error {
 		return nil
 	}
 	s.relaySrv.SetRelayNodeID(nodeID)
+	s.router.SetRelayNodeID(nodeID)
 
 	s.tunnelMu.Lock()
 	if s.tunnelCancel != nil {
@@ -563,16 +559,13 @@ func (s *RelayService) pushStatsOnce(ctx context.Context) {
 		ps := statByPort[p.Port]
 		ps.Port = p.Port
 		ps.UpdatedAt = now
-		if p.RelayExitNodeID != "" {
-			es := s.relaySrv.ExitStatus(p.RelayExitNodeID)
-			if es.Connected {
-				ps.RelayState = model.RelayStateOnline
-				ps.RelayTransport = es.Transport
-				ps.LatencyMs = es.LatencyMs
-			} else {
-				ps.RelayState = model.RelayStateExitOffline
-			}
-		}
+		info := s.router.PortRuntimeStatus(p.Port)
+		ps.ActiveExitNodeID = info.ActiveExitNodeID
+		ps.RelayState = info.RelayState
+		ps.RelayTransport = info.RelayTransport
+		ps.LatencyMs = info.LatencyMs
+		ps.OnlineExitCount = info.OnlineExitCount
+		ps.TotalExitCount = info.TotalExitCount
 		out = append(out, ps)
 	}
 	s.ipv4Mu.RLock()
@@ -641,8 +634,34 @@ func (s *RelayService) BindRelayProxiesBulk(ctx context.Context, specs []model.R
 
 	toCreate := make([]model.Proxy, 0, len(specs))
 	for _, sp := range specs {
-		if sp.RelayExitNodeID == "" || sp.RelayExitSlotID == "" {
-			return nil, errors.New("relay_exit_node_id và relay_exit_slot_id là bắt buộc")
+		if !isValidRelayStrategy(sp.RelayStrategy) {
+			return nil, fmt.Errorf("chiến lược định tuyến không hợp lệ %q", sp.RelayStrategy)
+		}
+		if !isValidRelayPoolScope(sp.RelayPoolScope) {
+			return nil, fmt.Errorf("phạm vi pool không hợp lệ %q", sp.RelayPoolScope)
+		}
+		if !isValidRelayFailback(sp.RelayFailbackMode) {
+			return nil, fmt.Errorf("chế độ failback không hợp lệ %q", sp.RelayFailbackMode)
+		}
+		if !isValidRelayRotateMode(sp.RelayRotateMode) {
+			return nil, fmt.Errorf("chế độ xoay không hợp lệ %q", sp.RelayRotateMode)
+		}
+		strategy := normalizeRelayStrategy(sp.RelayStrategy)
+		poolScope := normalizeRelayPoolScope(sp.RelayPoolScope)
+		failback := normalizeRelayFailback(sp.RelayFailbackMode)
+		rotateMode := normalizeRelayRotateMode(sp.RelayRotateMode)
+
+		if strategy == model.RelayStrategyPinned {
+			if sp.RelayExitNodeID == "" || sp.RelayExitSlotID == "" {
+				return nil, errors.New("relay_exit_node_id và relay_exit_slot_id là bắt buộc với chiến lược pinned")
+			}
+		} else {
+			if poolScope == model.RelayPoolExplicit && sp.RelayExitNodeID == "" && len(sp.RelayExitPool) == 0 {
+				return nil, errors.New("chiến lược đa Exit với phạm vi explicit cần ít nhất 1 Exit Node")
+			}
+			if poolScope == model.RelayPoolTag && len(sp.RelayTagFilter) == 0 {
+				return nil, errors.New("phạm vi tag cần ít nhất 1 tag lọc Exit Node")
+			}
 		}
 		port, err := allocPort(sp.Port)
 		if err != nil {
@@ -672,30 +691,39 @@ func (s *RelayService) BindRelayProxiesBulk(ctx context.Context, specs []model.R
 			gen = 1
 		}
 		toCreate = append(toCreate, model.Proxy{
-			Port:            port,
-			Backend:         model.BackendRelay,
-			Protocol:        proto,
-			Username:        user,
-			Password:        pass,
-			EgressIP:        sp.EgressIP,
-			EgressFamily:    fam,
-			IPv4Fallback:    sp.IPv4Fallback,
-			SharedBase:      sp.SharedBase,
-			Enabled:         true,
-			AutoRotateMin:   sp.AutoRotateMin,
-			Generation:      gen,
-			Note:            sp.Note,
-			RelayExitNodeID: sp.RelayExitNodeID,
-			RelayExitSlotID: sp.RelayExitSlotID,
+			Port:              port,
+			Backend:           model.BackendRelay,
+			Protocol:          proto,
+			Username:          user,
+			Password:          pass,
+			EgressIP:          sp.EgressIP,
+			EgressFamily:      fam,
+			IPv4Fallback:      sp.IPv4Fallback,
+			SharedBase:        sp.SharedBase,
+			Enabled:           true,
+			AutoRotateMin:     sp.AutoRotateMin,
+			Generation:        gen,
+			Note:              sp.Note,
+			RelayExitNodeID:   sp.RelayExitNodeID,
+			RelayExitSlotID:   sp.RelayExitSlotID,
+			RelayStrategy:     strategy,
+			RelayPoolScope:    poolScope,
+			RelayExitPool:     sp.RelayExitPool,
+			RelayTagFilter:    sp.RelayTagFilter,
+			RelayFailbackMode: failback,
+			RelayRotateMode:   rotateMode,
 		})
 	}
 
-	// Start listeners first; rollback on any bind error
+	// Register in RelayRouter and start listeners first; rollback on any bind error
 	var started []int
 	for _, p := range toCreate {
+		s.router.UpsertPort(p)
 		if err := s.engine.UpsertProxy(p); err != nil {
+			s.router.RemovePort(p.Port)
 			for _, sp := range started {
 				s.engine.RemoveProxy(sp, true)
+				s.router.RemovePort(sp)
 			}
 			return nil, fmt.Errorf("không mở được port %d trên Relay Node: %w", p.Port, err)
 		}
@@ -706,6 +734,7 @@ func (s *RelayService) BindRelayProxiesBulk(ctx context.Context, specs []model.R
 	if err != nil {
 		for _, sp := range started {
 			s.engine.RemoveProxy(sp, true)
+			s.router.RemovePort(sp)
 		}
 		return nil, err
 	}
@@ -757,6 +786,7 @@ func (s *RelayService) SyncSlotUpdates(ctx context.Context, updates []model.Rela
 		}
 		p.LastRotatedAt = &now
 		changed = append(changed, p)
+		s.router.UpsertPort(p)
 		_ = s.engine.UpsertProxy(p)
 	}
 	if len(changed) == 0 {
@@ -800,6 +830,46 @@ func (s *RelayService) EditProxy(ctx context.Context, port int, req model.EditPr
 	if req.Note != nil {
 		p.Note = *req.Note
 	}
+	if req.RelayExitNodeID != nil {
+		newPrimary := strings.TrimSpace(*req.RelayExitNodeID)
+		if newPrimary != p.RelayExitNodeID {
+			p.RelayExitNodeID = newPrimary
+			// Clear old primary slot binding when switching primary exit; dynamic auto-slot takes over smoothly.
+			p.RelayExitSlotID = ""
+		}
+	}
+	if req.RelayStrategy != nil {
+		if !isValidRelayStrategy(*req.RelayStrategy) {
+			return nil, fmt.Errorf("chiến lược định tuyến không hợp lệ %q", *req.RelayStrategy)
+		}
+		p.RelayStrategy = normalizeRelayStrategy(*req.RelayStrategy)
+	}
+	if req.RelayPoolScope != nil {
+		if !isValidRelayPoolScope(*req.RelayPoolScope) {
+			return nil, fmt.Errorf("phạm vi pool không hợp lệ %q", *req.RelayPoolScope)
+		}
+		p.RelayPoolScope = normalizeRelayPoolScope(*req.RelayPoolScope)
+	}
+	if req.RelayExitPool != nil {
+		p.RelayExitPool = append([]string(nil), (*req.RelayExitPool)...)
+	}
+	if req.RelayTagFilter != nil {
+		p.RelayTagFilter = append([]string(nil), (*req.RelayTagFilter)...)
+	}
+	if req.RelayFailbackMode != nil {
+		if !isValidRelayFailback(*req.RelayFailbackMode) {
+			return nil, fmt.Errorf("chế độ failback không hợp lệ %q", *req.RelayFailbackMode)
+		}
+		p.RelayFailbackMode = normalizeRelayFailback(*req.RelayFailbackMode)
+	}
+	if req.RelayRotateMode != nil {
+		if !isValidRelayRotateMode(*req.RelayRotateMode) {
+			return nil, fmt.Errorf("chế độ xoay không hợp lệ %q", *req.RelayRotateMode)
+		}
+		p.RelayRotateMode = normalizeRelayRotateMode(*req.RelayRotateMode)
+	}
+
+	s.router.UpsertPort(*p)
 	if p.Enabled {
 		if err := s.engine.UpsertProxy(*p); err != nil {
 			return nil, err
@@ -812,7 +882,129 @@ func (s *RelayService) EditProxy(ctx context.Context, port int, req model.EditPr
 		return nil, err
 	}
 	s.notifyHubOutbox()
+	go s.pushStatsOnce(s.ctx)
 	return &model.MutationResponse{Rev: rev, DBEpoch: s.repo.DBEpoch(), Proxy: p}, nil
+}
+
+// SwitchPortsExit rotates one or more Relay ports onto the next online Exit Node in their pool.
+func (s *RelayService) SwitchPortsExit(ctx context.Context, ports []int, all bool) ([]model.RelaySwitchExitResult, error) {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	allProxies, err := s.repo.ListProxies(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byPort := make(map[int]model.Proxy, len(allProxies))
+	for _, p := range allProxies {
+		byPort[p.Port] = p
+	}
+	var targets []model.Proxy
+	if all {
+		targets = allProxies
+	} else {
+		for _, port := range ports {
+			if p, ok := byPort[port]; ok {
+				targets = append(targets, p)
+			}
+		}
+	}
+
+	now := time.Now().UTC()
+	var results []model.RelaySwitchExitResult
+	var changed []model.Proxy
+	for _, p := range targets {
+		oldID, newID, err := s.router.SwitchNextExit(p.Port)
+		if err != nil {
+			results = append(results, model.RelaySwitchExitResult{
+				Port:          p.Port,
+				OldExitNodeID: oldID,
+				NewExitNodeID: newID,
+				Error:         err.Error(),
+			})
+			continue
+		}
+		p.Generation++
+		p.LastRotatedAt = &now
+		s.router.UpsertPort(p)
+		if p.Enabled {
+			_ = s.engine.UpsertProxy(p)
+		}
+		changed = append(changed, p)
+		newName := ""
+		newIP := ""
+		if peer, ok := s.router.PeerMeta(newID); ok {
+			newName = peer.Name
+			newIP = peer.IPv4Public
+		}
+		results = append(results, model.RelaySwitchExitResult{
+			Port:          p.Port,
+			OldExitNodeID: oldID,
+			NewExitNodeID: newID,
+			NewExitName:   newName,
+			NewIP:         newIP,
+			Generation:    p.Generation,
+		})
+	}
+	if len(changed) > 0 {
+		if _, err := s.repo.UpsertProxiesBatch(ctx, changed); err != nil {
+			return results, err
+		}
+		s.notifyHubOutbox()
+		go s.pushStatsOnce(s.ctx)
+	}
+	return results, nil
+}
+
+func (s *RelayService) autoRotateLoop(ctx context.Context) {
+	t := time.NewTicker(30 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s.runDueExitAutoRotations(ctx)
+		}
+	}
+}
+
+func (s *RelayService) runDueExitAutoRotations(ctx context.Context) {
+	proxies, err := s.repo.ListProxies(ctx)
+	if err != nil || len(proxies) == 0 {
+		return
+	}
+	now := time.Now().UTC()
+	var due []int
+	for _, p := range proxies {
+		if !p.Enabled || p.AutoRotateMin <= 0 {
+			continue
+		}
+		if normalizeRelayStrategy(p.RelayStrategy) == model.RelayStrategyPinned {
+			continue
+		}
+		rotMode := normalizeRelayRotateMode(p.RelayRotateMode)
+		if rotMode == model.RelayRotateSameExitOnly {
+			continue
+		}
+		if rotMode == model.RelayRotateIPv6ThenExit {
+			info := s.router.PortRuntimeStatus(p.Port)
+			if peer, ok := s.router.PeerMeta(info.ActiveExitNodeID); ok && peer.IPv6MultiReady && p.EgressFamily == model.FamilyIPv6 && !p.SharedBase && p.RelayExitSlotID != "" && info.ActiveExitNodeID == p.RelayExitNodeID {
+				// Primary Exit handles its own IPv6 slot auto-rotation.
+				continue
+			}
+		}
+		ref := p.UpdatedAt
+		if p.LastRotatedAt != nil {
+			ref = *p.LastRotatedAt
+		}
+		if !ref.IsZero() && now.Sub(ref) >= time.Duration(p.AutoRotateMin)*time.Minute {
+			due = append(due, p.Port)
+		}
+	}
+	if len(due) > 0 {
+		_, _ = s.SwitchPortsExit(ctx, due, false)
+	}
 }
 
 // DeleteProxies closes listeners and removes ports from the Relay Node DB.
@@ -823,6 +1015,7 @@ func (s *RelayService) DeleteProxies(ctx context.Context, ports []int) (*model.M
 	var lastRev int64
 	for _, port := range ports {
 		s.engine.RemoveProxy(port, true)
+		s.router.RemovePort(port)
 		rev, err := s.repo.DeleteProxy(ctx, port)
 		if err != nil {
 			return nil, err
@@ -856,7 +1049,27 @@ func (s *RelayService) HubRPCHandler() http.Handler {
 		writeJSON(w, http.StatusOK, list)
 	})
 	mux.HandleFunc("GET /agent/v1/relay/peers", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, s.relaySrv.AllExitStatuses())
+		list := s.relaySrv.AllExitStatuses()
+		for i := range list {
+			list[i].ActiveConns = s.router.ExitActiveConns(list[i].ExitNodeID)
+		}
+		writeJSON(w, http.StatusOK, list)
+	})
+	mux.HandleFunc("POST /agent/v1/relay/proxies/switch-exit", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Ports []int `json:"ports"`
+			All   bool  `json:"all"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		results, err := s.SwitchPortsExit(r.Context(), body.Ports, body.All)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"results": results})
 	})
 	mux.HandleFunc("POST /agent/v1/relay/peers", func(w http.ResponseWriter, r *http.Request) {
 		var peers []model.RelayPeerSyncItem

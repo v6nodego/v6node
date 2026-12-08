@@ -293,10 +293,20 @@ export const FleetProxiesView: React.FC = () => {
                           </div>
                         )}
                         {p.backend === 'relay' && (
-                          <div className="text-[10px] text-cyan-300 font-sans">
-                            RELAY{p.relay_transport ? ` · ${p.relay_transport.toUpperCase()}` : ''} ·{' '}
-                            {p.relay_state === 'online' ? 'online' : 'exit offline'} →{' '}
-                            {p.relay_exit_node_name || p.relay_exit_node_id}
+                          <div className="text-[10px] text-cyan-300 font-sans flex flex-wrap items-center gap-1">
+                            <span>
+                              RELAY{p.relay_strategy && p.relay_strategy !== 'pinned' ? ` [${p.relay_strategy.toUpperCase()}]` : ''}
+                              {p.relay_transport ? ` · ${p.relay_transport.toUpperCase()}` : ''} ·{' '}
+                              {p.relay_state === 'online'
+                                ? 'online'
+                                : p.relay_state === 'failover'
+                                ? 'failover'
+                                : p.relay_state === 'overloaded'
+                                ? 'quá tải'
+                                : 'exit offline'}{' '}
+                              → {p.active_exit_node_name || p.relay_exit_node_name || p.active_exit_node_id || p.relay_exit_node_id || 'pool'}
+                              {(p.total_exit_count || 0) > 1 ? ` (${p.online_exit_count ?? 0}/${p.total_exit_count} exits)` : ''}
+                            </span>
                           </div>
                         )}
                       </td>

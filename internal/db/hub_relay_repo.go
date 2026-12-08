@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -13,6 +14,18 @@ import (
 
 	"v6node/internal/model"
 )
+
+// UpdateNodeExitMaxConns persists the maximum simultaneous connection cap for a NAT Exit Node (0 = unlimited).
+func (r *HubRepo) UpdateNodeExitMaxConns(ctx context.Context, nodeID string, maxConns int) error {
+	if maxConns < 0 {
+		maxConns = 0
+	}
+	_, err := r.db.ExecContext(ctx,
+		`UPDATE nodes SET exit_max_conns = ?, updated_at = ? WHERE id = ?`,
+		maxConns, time.Now().UTC().Format(time.RFC3339Nano), nodeID,
+	)
+	return err
+}
 
 // UpdateNodeRelayMeta persists the advertised Dual-Stack QUIC/TCP relay_public_addr for a Relay Node.
 func (r *HubRepo) UpdateNodeRelayMeta(ctx context.Context, nodeID, relayPublicAddr string) error {
@@ -104,7 +117,7 @@ func (r *HubRepo) ListRelayAttachments(ctx context.Context, relayNodeID, exitNod
 	}
 	q := `
 		SELECT a.id, a.relay_node_id, r.name, r.relay_public_addr, r.ipv4_public, r.fqdn,
-		       a.exit_node_id, e.name, a.created_at
+		       a.exit_node_id, e.name, e.exit_max_conns, e.tags_json, e.ipv6_multi_ready, a.created_at
 		FROM relay_attachments a
 		JOIN nodes r ON r.id = a.relay_node_id
 		JOIN nodes e ON e.id = a.exit_node_id
@@ -123,9 +136,14 @@ func (r *HubRepo) ListRelayAttachments(ctx context.Context, relayNodeID, exitNod
 	var out []model.RelayAttachment
 	for rows.Next() {
 		var a model.RelayAttachment
-		var rPubAddr, rIPv4, rFQDN, created string
-		if err := rows.Scan(&a.ID, &a.RelayNodeID, &a.RelayNodeName, &rPubAddr, &rIPv4, &rFQDN, &a.ExitNodeID, &a.ExitNodeName, &created); err != nil {
+		var rPubAddr, rIPv4, rFQDN, tagsJSON, created string
+		var v6Multi int
+		if err := rows.Scan(&a.ID, &a.RelayNodeID, &a.RelayNodeName, &rPubAddr, &rIPv4, &rFQDN, &a.ExitNodeID, &a.ExitNodeName, &a.MaxConns, &tagsJSON, &v6Multi, &created); err != nil {
 			return nil, err
+		}
+		a.IPv6MultiReady = v6Multi != 0
+		if tagsJSON != "" {
+			_ = json.Unmarshal([]byte(tagsJSON), &a.Tags)
 		}
 		a.RelayPublicAddr = resolveRelayPublicAddr(rPubAddr, rIPv4, rFQDN)
 		a.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
@@ -134,10 +152,10 @@ func (r *HubRepo) ListRelayAttachments(ctx context.Context, relayNodeID, exitNod
 	return out, rows.Err()
 }
 
-// ListAuthorizedExitsForRelay builds the peer allowlist pushed from Hub to a Relay Node.
+// ListAuthorizedExitsForRelay builds the peer allowlist & routing metadata pushed from Hub to a Relay Node.
 func (r *HubRepo) ListAuthorizedExitsForRelay(ctx context.Context, relayNodeID string) ([]model.RelayPeerSyncItem, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT e.id, e.public_key_b64, e.name
+		SELECT e.id, e.public_key_b64, e.name, e.tags_json, e.ipv6_multi_ready, e.ipv4_public, e.exit_max_conns
 		FROM relay_attachments a
 		JOIN nodes e ON e.id = a.exit_node_id
 		WHERE a.relay_node_id = ? AND e.revoked = 0
@@ -151,8 +169,14 @@ func (r *HubRepo) ListAuthorizedExitsForRelay(ctx context.Context, relayNodeID s
 	var out []model.RelayPeerSyncItem
 	for rows.Next() {
 		var item model.RelayPeerSyncItem
-		if err := rows.Scan(&item.ExitNodeID, &item.PublicKeyB64, &item.Name); err != nil {
+		var tagsJSON string
+		var v6Ready int
+		if err := rows.Scan(&item.ExitNodeID, &item.PublicKeyB64, &item.Name, &tagsJSON, &v6Ready, &item.IPv4Public, &item.MaxConns); err != nil {
 			return nil, err
+		}
+		item.IPv6MultiReady = v6Ready != 0
+		if tagsJSON != "" {
+			_ = json.Unmarshal([]byte(tagsJSON), &item.Tags)
 		}
 		out = append(out, item)
 	}

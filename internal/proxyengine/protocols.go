@@ -213,6 +213,8 @@ func (e *Engine) serveSOCKS5(ctx context.Context, slot *portSlot, cfg *portConfi
 		rep := byte(0x05) // connection refused
 		if errors.Is(err, ErrSSRFBlocked) || errors.Is(err, ErrPort25Blocked) {
 			rep = 0x02 // connection not allowed by ruleset
+		} else if errors.Is(err, ErrExitOverloaded) {
+			rep = 0x01 // general SOCKS server failure (overloaded)
 		}
 		_, _ = c.Write([]byte{0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
@@ -300,6 +302,8 @@ func (e *Engine) serveHTTP(ctx context.Context, slot *portSlot, cfg *portConfig,
 			status := "502 Bad Gateway"
 			if errors.Is(err, ErrSSRFBlocked) || errors.Is(err, ErrPort25Blocked) {
 				status = "403 Forbidden"
+			} else if errors.Is(err, ErrExitOverloaded) {
+				status = "503 Service Unavailable"
 			}
 			_, _ = io.WriteString(c, "HTTP/1.1 "+status+"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
 			return
@@ -341,6 +345,8 @@ func (e *Engine) serveHTTP(ctx context.Context, slot *portSlot, cfg *portConfig,
 		status := "502 Bad Gateway"
 		if errors.Is(err, ErrSSRFBlocked) || errors.Is(err, ErrPort25Blocked) {
 			status = "403 Forbidden"
+		} else if errors.Is(err, ErrExitOverloaded) {
+			status = "503 Service Unavailable"
 		}
 		_, _ = io.WriteString(c, "HTTP/1.1 "+status+"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
 		return

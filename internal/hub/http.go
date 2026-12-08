@@ -363,10 +363,11 @@ func (s *Service) Handler() http.Handler {
 			return
 		}
 		var body struct {
-			Name       string   `json:"name"`
-			Tags       []string `json:"tags"`
-			PortStart  int      `json:"port_start"`
-			MaxProxies int      `json:"max_proxies"`
+			Name         string   `json:"name"`
+			Tags         []string `json:"tags"`
+			PortStart    int      `json:"port_start"`
+			MaxProxies   int      `json:"max_proxies"`
+			ExitMaxConns *int     `json:"exit_max_conns"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -384,6 +385,13 @@ func (s *Service) Handler() http.Handler {
 		if err != nil {
 			writeErr(w, code, err.Error())
 			return
+		}
+		if body.ExitMaxConns != nil {
+			updated, code, err = s.UpdateExitMaxConns(r.Context(), node.ID, *body.ExitMaxConns)
+			if err != nil {
+				writeErr(w, code, err.Error())
+				return
+			}
 		}
 		writeJSON(w, http.StatusOK, s.EnrichNodes([]model.HubNode{*updated})[0])
 	}))
@@ -1051,6 +1059,29 @@ func (s *Service) Handler() http.Handler {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		// Auto-attach any newly referenced Exit Nodes when editing a Relay port's pool or primary Exit
+		if node.NodeKind == model.NodeKindRelay {
+			wantExits := map[string]bool{}
+			if req.RelayExitNodeID != nil && strings.TrimSpace(*req.RelayExitNodeID) != "" {
+				wantExits[strings.TrimSpace(*req.RelayExitNodeID)] = true
+			}
+			if req.RelayExitPool != nil {
+				for _, eid := range *req.RelayExitPool {
+					if eid = strings.TrimSpace(eid); eid != "" {
+						wantExits[eid] = true
+					}
+				}
+			}
+			for eid := range wantExits {
+				existingAtts, _ := s.repo.ListRelayAttachments(r.Context(), node.ID, eid)
+				if len(existingAtts) == 0 {
+					if _, aerr := s.AttachExitToRelay(r.Context(), node.ID, eid); aerr != nil {
+						writeErr(w, http.StatusBadRequest, aerr.Error())
+						return
+					}
+				}
+			}
 		}
 		var mut model.MutationResponse
 		code, err := s.CallNodeJSON(r.Context(), node.ID, http.MethodPatch, fmt.Sprintf("/agent/v1/proxies/%d", port), req, &mut)

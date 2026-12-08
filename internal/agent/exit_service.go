@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,11 +66,23 @@ type ExitTrayStatus struct {
 	RelayLastError  string                  `json:"relay_last_error,omitempty"`
 	SlotCount       int                     `json:"slot_count"`
 	ActiveConns     int64                   `json:"active_conns"`
+	MaxConns        int                     `json:"max_conns"`
 	BytesIn         int64                   `json:"bytes_in"`
 	BytesOut        int64                   `json:"bytes_out"`
 	Capabilities    netmgr.ExitCapabilities `json:"capabilities"`
 	DataDir         string                  `json:"data_dir"`
 	Version         string                  `json:"version"`
+}
+
+type autoExitSlot struct {
+	slotID       string
+	relayNodeID  string
+	relayPort    int
+	egressIP     string
+	egressFamily string
+	ipv4Fallback bool
+	sharedBase   bool
+	lastUsedAt   time.Time
 }
 
 // ExitService runs on a Windows or Linux PC behind a NAT router with zero port forwarding.
@@ -98,10 +111,14 @@ type ExitService struct {
 	slotsMu sync.RWMutex
 	slots   map[string]model.ExitSlot
 
+	autoSlotsMu sync.Mutex
+	autoSlots   map[string]*autoExitSlot
+
 	ipv4Mu     sync.RWMutex
 	ipv4Public string
 
 	activeConns atomic.Int64
+	maxConns    atomic.Int64
 	bytesIn     atomic.Int64
 	bytesOut    atomic.Int64
 
@@ -193,8 +210,14 @@ func NewExitService(ctx context.Context, cfg ExitConfig) (*ExitService, error) {
 		bootID:        tunnel.ReadBootID(),
 		startedAt:     time.Now(),
 		slots:         make(map[string]model.ExitSlot),
+		autoSlots:     make(map[string]*autoExitSlot),
 		ctx:           runCtx,
 		cancel:        runCancel,
+	}
+	if rawMax, _ := repo.GetMeta(ctx, "exit_max_conns"); rawMax != "" {
+		if v, err := strconv.Atoi(strings.TrimSpace(rawMax)); err == nil && v > 0 {
+			s.maxConns.Store(int64(v))
+		}
 	}
 	if canManage {
 		s.reconciler = netmgr.NewReconciler(drv, repo, cfg.Logger)
@@ -302,6 +325,7 @@ func (s *ExitService) Close() error {
 			}
 		}
 		s.slotsMu.RUnlock()
+		s.cleanupAllAutoSlots()
 	}
 	if s.driver != nil {
 		_ = s.driver.Close()
@@ -383,13 +407,56 @@ func (s *ExitService) reconcileSlotsOnBoot(ctx context.Context) error {
 	return nil
 }
 
+// SetMaxConns updates and persists this Exit Node's local concurrent connection cap (0 = unlimited).
+func (s *ExitService) SetMaxConns(ctx context.Context, max int) error {
+	if max < 0 {
+		max = 0
+	}
+	if err := s.repo.SetMeta(ctx, "exit_max_conns", strconv.Itoa(max)); err != nil {
+		return err
+	}
+	s.maxConns.Store(int64(max))
+	return nil
+}
+
+// MaxConns returns this Exit Node's configured concurrent connection cap (0 = unlimited).
+func (s *ExitService) MaxConns() int {
+	return int(s.maxConns.Load())
+}
+
 // handleRelayDial handles an incoming DIAL stream from a Relay Node on this NAT Exit Node.
 func (s *ExitService) handleRelayDial(ctx context.Context, req relaytunnel.DialRequest) (net.Conn, byte, string) {
+	// Layer-2 local concurrency cap across all Relays sharing this Exit Node
+	for {
+		cur := s.activeConns.Load()
+		lim := s.maxConns.Load()
+		if lim > 0 && cur >= lim {
+			return nil, relaytunnel.StatusErrOverloaded, fmt.Sprintf("exit node reached max_conns (%d/%d)", cur, lim)
+		}
+		if s.activeConns.CompareAndSwap(cur, cur+1) {
+			break
+		}
+	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			s.activeConns.Add(-1)
+		}
+	}()
+
 	s.slotsMu.RLock()
 	slot, ok := s.slots[req.SlotID]
 	s.slotsMu.RUnlock()
 	if !ok {
-		return nil, relaytunnel.StatusErrSlotNotFound, fmt.Sprintf("exit slot %q not found", req.SlotID)
+		if strings.HasPrefix(req.SlotID, "auto:") {
+			var err error
+			slot, err = s.resolveAutoSlot(ctx, req.SlotID)
+			if err != nil {
+				return nil, relaytunnel.StatusErrDialFailed, err.Error()
+			}
+		} else {
+			return nil, relaytunnel.StatusErrSlotNotFound, fmt.Sprintf("exit slot %q not found", req.SlotID)
+		}
 	}
 
 	conn, err := s.dialer.DialTarget(ctx, req.Host, int(req.Port), slot.EgressFamily, slot.EgressIP, slot.IPv4Fallback)
@@ -403,11 +470,205 @@ func (s *ExitService) handleRelayDial(ctx context.Context, req relaytunnel.DialR
 		return nil, relaytunnel.StatusErrDialFailed, err.Error()
 	}
 
-	s.activeConns.Add(1)
+	handedOff = true
 	return &exitCountingConn{
 		Conn: conn,
 		svc:  s,
 	}, relaytunnel.StatusOK, ""
+}
+
+// resolveAutoSlot lazily allocates or reuses a Dynamic Auto-Slot ("auto:<relay_node_id>:<relay_port>:<egress_mode>")
+// when a Relay fails over or load-balances onto this Exit Node without a pre-allocated static slot.
+func (s *ExitService) resolveAutoSlot(ctx context.Context, rawSlotID string) (model.ExitSlot, error) {
+	parts := strings.Split(rawSlotID, ":")
+	if len(parts) < 4 || parts[0] != "auto" {
+		return model.ExitSlot{}, fmt.Errorf("invalid auto slot format %q", rawSlotID)
+	}
+	relayNodeID := parts[1]
+	relayPort, _ := strconv.Atoi(parts[2])
+	mode := parts[3]
+
+	now := time.Now().UTC()
+	info := s.driver.Info()
+	caps := s.getCaps()
+
+	s.autoSlotsMu.Lock()
+	defer s.autoSlotsMu.Unlock()
+
+	if existing, ok := s.autoSlots[rawSlotID]; ok {
+		valid := true
+		if existing.egressFamily == model.FamilyIPv6 && !existing.sharedBase && existing.egressIP != "" && s.canManageIPv6 {
+			if ip, err := netip.ParseAddr(existing.egressIP); err != nil || !info.IPv6Subnet.IsValid() || !info.IPv6Subnet.Contains(ip.Unmap()) {
+				valid = false
+				if err == nil && ip.Unmap() != info.IPv6Base {
+					_ = s.driver.DelIP(ip.Unmap())
+				}
+				_ = s.repo.DeleteManagedAddr(ctx, existing.egressIP)
+				delete(s.autoSlots, rawSlotID)
+			}
+		}
+		if valid {
+			existing.lastUsedAt = now
+			return model.ExitSlot{
+				SlotID:       existing.slotID,
+				RelayNodeID:  existing.relayNodeID,
+				RelayPort:    existing.relayPort,
+				EgressIP:     existing.egressIP,
+				EgressFamily: existing.egressFamily,
+				IPv4Fallback: existing.ipv4Fallback,
+				SharedBase:   existing.sharedBase,
+			}, nil
+		}
+	}
+
+	s.ipv4Mu.RLock()
+	ipv4Egress := s.ipv4Public
+	s.ipv4Mu.RUnlock()
+	if ipv4Egress == "" {
+		ipv4Egress = info.IPv4LAN
+	}
+
+	as := &autoExitSlot{
+		slotID:      rawSlotID,
+		relayNodeID: relayNodeID,
+		relayPort:   relayPort,
+		lastUsedAt:  now,
+	}
+
+	allocateUniqueV6 := func() (string, error) {
+		exclude := make(map[netip.Addr]struct{}, len(s.autoSlots)+8)
+		if info.IPv6Base.IsValid() {
+			exclude[info.IPv6Base] = struct{}{}
+		}
+		s.slotsMu.RLock()
+		for _, sl := range s.slots {
+			if ip, err := netip.ParseAddr(sl.EgressIP); err == nil {
+				exclude[ip.Unmap()] = struct{}{}
+			}
+		}
+		s.slotsMu.RUnlock()
+		for _, existing := range s.autoSlots {
+			if ip, err := netip.ParseAddr(existing.egressIP); err == nil {
+				exclude[ip.Unmap()] = struct{}{}
+			}
+		}
+		ip, err := netmgr.GenerateRandom(info.IPv6Subnet, exclude)
+		if err != nil {
+			return "", err
+		}
+		if err := s.repo.UpsertManagedAddr(ctx, model.ManagedAddr{IP: ip.String(), Port: relayPort, State: model.AddrStatePending}); err != nil {
+			return "", err
+		}
+		if err := s.driver.AddIP(ip); err != nil {
+			_ = s.repo.DeleteManagedAddr(ctx, ip.String())
+			return "", err
+		}
+		_ = s.repo.UpsertManagedAddr(ctx, model.ManagedAddr{IP: ip.String(), Port: relayPort, State: model.AddrStateActive})
+		return ip.String(), nil
+	}
+
+	switch mode {
+	case "4":
+		as.egressFamily = model.FamilyIPv4
+		as.ipv4Fallback = false
+		as.egressIP = ipv4Egress
+	case "46":
+		as.egressFamily = model.FamilyIPv4
+		as.ipv4Fallback = true
+		as.egressIP = ipv4Egress
+	case "6":
+		if caps.IPv6MultiReady && s.canManageIPv6 && info.IPv6Subnet.IsValid() {
+			ipStr, err := allocateUniqueV6()
+			if err != nil {
+				return model.ExitSlot{}, fmt.Errorf("auto-slot IPv6 alloc failed: %w", err)
+			}
+			as.egressFamily = model.FamilyIPv6
+			as.ipv4Fallback = false
+			as.egressIP = ipStr
+		} else if caps.IPv6BaseReady && info.IPv6Base.IsValid() {
+			as.egressFamily = model.FamilyIPv6
+			as.ipv4Fallback = false
+			as.sharedBase = true
+			as.egressIP = info.IPv6Base.String()
+		} else {
+			return model.ExitSlot{}, errors.New("exit node does not support strict IPv6 auto-slot")
+		}
+	default: // "64" — IPv6 preferred, seamless IPv4 fallback on IPv4-only backup Exits
+		if caps.IPv6MultiReady && s.canManageIPv6 && info.IPv6Subnet.IsValid() {
+			if ipStr, err := allocateUniqueV6(); err == nil {
+				as.egressFamily = model.FamilyIPv6
+				as.ipv4Fallback = true
+				as.egressIP = ipStr
+			} else {
+				as.egressFamily = model.FamilyIPv4
+				as.ipv4Fallback = false
+				as.egressIP = ipv4Egress
+			}
+		} else if caps.IPv6BaseReady && info.IPv6Base.IsValid() {
+			as.egressFamily = model.FamilyIPv6
+			as.ipv4Fallback = true
+			as.sharedBase = true
+			as.egressIP = info.IPv6Base.String()
+		} else {
+			as.egressFamily = model.FamilyIPv4
+			as.ipv4Fallback = false
+			as.egressIP = ipv4Egress
+		}
+	}
+
+	s.autoSlots[rawSlotID] = as
+	return model.ExitSlot{
+		SlotID:       as.slotID,
+		RelayNodeID:  as.relayNodeID,
+		RelayPort:    as.relayPort,
+		EgressIP:     as.egressIP,
+		EgressFamily: as.egressFamily,
+		IPv4Fallback: as.ipv4Fallback,
+		SharedBase:   as.sharedBase,
+	}, nil
+}
+
+func (s *ExitService) cleanupIdleAutoSlots(ctx context.Context, maxIdle time.Duration) {
+	now := time.Now().UTC()
+	base := s.driver.Info().IPv6Base
+	s.autoSlotsMu.Lock()
+	var expiredIPs []string
+	for id, as := range s.autoSlots {
+		if now.Sub(as.lastUsedAt) >= maxIdle {
+			if as.egressFamily == model.FamilyIPv6 && !as.sharedBase && as.egressIP != "" {
+				expiredIPs = append(expiredIPs, as.egressIP)
+			}
+			delete(s.autoSlots, id)
+		}
+	}
+	s.autoSlotsMu.Unlock()
+
+	if s.canManageIPv6 && s.driver != nil {
+		for _, ipStr := range expiredIPs {
+			if ip, err := netip.ParseAddr(ipStr); err == nil && ip.Unmap() != base {
+				_ = s.driver.DelIP(ip.Unmap())
+			}
+			_ = s.repo.DeleteManagedAddr(ctx, ipStr)
+		}
+	}
+}
+
+func (s *ExitService) cleanupAllAutoSlots() {
+	base := s.driver.Info().IPv6Base
+	s.autoSlotsMu.Lock()
+	var ips []string
+	for id, as := range s.autoSlots {
+		if as.egressFamily == model.FamilyIPv6 && !as.sharedBase && as.egressIP != "" {
+			ips = append(ips, as.egressIP)
+		}
+		delete(s.autoSlots, id)
+	}
+	s.autoSlotsMu.Unlock()
+	for _, ipStr := range ips {
+		if ip, err := netip.ParseAddr(ipStr); err == nil && ip.Unmap() != base {
+			_ = s.driver.DelIP(ip.Unmap())
+		}
+	}
 }
 
 type exitCountingConn struct {
@@ -840,6 +1101,29 @@ func (s *ExitService) rebindStaleIPv6(ctx context.Context, reason string) (int, 
 		s.logger.Info("rebound NAT exit IPv6 slots after prefix change", "reason", reason, "count", len(updated), "subnet", info.IPv6Subnet.String())
 		go s.pushSlotSyncToHub(s.ctx, syncItems)
 	}
+
+	// Drop stale IPv6 Dynamic Auto-Slots so the next connection lazily allocates in the new prefix.
+	s.autoSlotsMu.Lock()
+	var staleAutoIPs []string
+	for id, as := range s.autoSlots {
+		if as.egressFamily != model.FamilyIPv6 || as.egressIP == "" {
+			continue
+		}
+		if ip, perr := netip.ParseAddr(as.egressIP); perr != nil || !info.IPv6Subnet.Contains(ip.Unmap()) {
+			if !as.sharedBase {
+				staleAutoIPs = append(staleAutoIPs, as.egressIP)
+			}
+			delete(s.autoSlots, id)
+		}
+	}
+	s.autoSlotsMu.Unlock()
+	for _, ipStr := range staleAutoIPs {
+		if ip, perr := netip.ParseAddr(ipStr); perr == nil && ip.Unmap() != info.IPv6Base {
+			_ = s.driver.DelIP(ip.Unmap())
+		}
+		_ = s.repo.DeleteManagedAddr(ctx, ipStr)
+	}
+
 	return len(updated), nil
 }
 
@@ -885,6 +1169,7 @@ func (s *ExitService) schedulerLoop(ctx context.Context) {
 			if s.canManageIPv6 {
 				_, _ = s.rebindStaleIPv6(ctx, "isp-prefix-changed")
 			}
+			s.cleanupIdleAutoSlots(ctx, 60*time.Minute)
 		}
 	}
 }
@@ -979,6 +1264,7 @@ func (s *ExitService) Status(ctx context.Context) model.NodeStatus {
 		RelayConnected:  rc.Connected,
 		RelayTransport:  rc.Transport,
 		AttachedRelayID: rc.RelayNodeID,
+		ExitMaxConns:    int(s.maxConns.Load()),
 	}
 }
 
@@ -1005,6 +1291,7 @@ func (s *ExitService) TrayStatus(ctx context.Context) ExitTrayStatus {
 		RelayLastError: rc.LastError,
 		SlotCount:      slotCount,
 		ActiveConns:    s.activeConns.Load(),
+		MaxConns:       int(s.maxConns.Load()),
 		BytesIn:        s.bytesIn.Load(),
 		BytesOut:       s.bytesOut.Load(),
 		Capabilities:   s.getCaps(),
@@ -1222,6 +1509,18 @@ func (s *ExitService) HubRPCHandler() http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rebound": n})
+	})
+	mux.HandleFunc("PUT /agent/v1/exit/limits", func(w http.ResponseWriter, r *http.Request) {
+		var cfg model.ExitLimitsConfig
+		if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := s.SetMaxConns(r.Context(), cfg.MaxConns); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, model.ExitLimitsConfig{MaxConns: s.MaxConns()})
 	})
 	// Standard Hub sync endpoints (Exit Node does not own proxy listeners directly; Relay owns them)
 	mux.HandleFunc("GET /agent/v1/sync/outbox", func(w http.ResponseWriter, r *http.Request) {
