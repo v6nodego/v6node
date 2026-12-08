@@ -13,19 +13,21 @@ import (
 	"v6node/internal/vpnbackend/providers/expressvpn"
 	fileprovider "v6node/internal/vpnbackend/providers/file"
 	"v6node/internal/vpnbackend/providers/hma"
+	"v6node/internal/vpnbackend/providers/microwarp"
 	"v6node/internal/vpnbackend/providers/nordvpn"
 	"v6node/internal/vpnbackend/providers/surfshark"
+	"v6node/internal/vpnbackend/providers/warp"
 	"v6node/internal/vpnbackend/providers/zoogvpn"
 )
 
-// CreateVPNAccountRequest creates a VPN account (file, nordvpn, hma, expressvpn, zoogvpn, surfshark) at Hub.
+// CreateVPNAccountRequest creates a VPN account (file, nordvpn, hma, expressvpn, zoogvpn, surfshark, warp, microwarp) at Hub.
 type CreateVPNAccountRequest struct {
 	Name          string `json:"name"`
-	Provider      string `json:"provider"` // file | nordvpn | hma | expressvpn | zoogvpn | surfshark
+	Provider      string `json:"provider"` // file | nordvpn | hma | expressvpn | zoogvpn | surfshark | warp | microwarp
 	Label         string `json:"label"`
 	MaxConcurrent int    `json:"max_concurrent"`
 
-	// File / ExpressVPN / ZoogVPN fields
+	// File / ExpressVPN / ZoogVPN / MicroWARP fields
 	ConfigContent string `json:"config_content,omitempty"`
 	Username      string `json:"username,omitempty"`
 	Password      string `json:"password,omitempty"`
@@ -41,6 +43,17 @@ type CreateVPNAccountRequest struct {
 	// Surfshark provider fields (44-char WireGuard private key OR full pasted .conf + optional IPv4 CIDR address)
 	SurfsharkCredential string `json:"surfshark_credential,omitempty"`
 	SurfsharkAddress    string `json:"surfshark_address,omitempty"`
+
+	// Cloudflare WARP native provider fields (leave WARPPrivateKey empty for 1-click Free auto-registration)
+	WARPLicenseKey string `json:"warp_license_key,omitempty"`
+	WARPEndpoint   string `json:"warp_endpoint,omitempty"`
+	WARPPrivateKey string `json:"warp_private_key,omitempty"`
+	WARPReserved   string `json:"warp_reserved,omitempty"`
+	WARPAddressV4  string `json:"warp_address_v4,omitempty"`
+
+	// MicroWARP local SOCKS5 sidecar fields (ccbkkb/MicroWARP: Kernel WG ~800KB RAM or MASQUE HTTP/3)
+	MicroWARPSocksAddr string `json:"microwarp_socks_addr,omitempty"`
+	MicroWARPProtocol  string `json:"microwarp_protocol,omitempty"` // wg | masque
 }
 
 // CreateVPNAccount validates provider inputs, derives the minimal secret (discarding 1-time tokens),
@@ -161,8 +174,49 @@ func (s *Service) CreateVPNAccount(ctx context.Context, req CreateVPNAccountRequ
 		meta["key_hint"] = hint
 		defaultConc = 10
 
+	case model.VPNProviderWARP:
+		var (
+			sec *warp.WARPSecret
+			err error
+		)
+		if strings.TrimSpace(req.WARPPrivateKey) != "" {
+			sec, err = warp.ParseManual(req.WARPPrivateKey, req.WARPReserved, req.WARPAddressV4, req.WARPEndpoint)
+		} else {
+			sec, err = warp.RegisterDevice(ctx, s.httpClient, s.cfg.WARPAPIBase, req.WARPLicenseKey, req.WARPEndpoint)
+		}
+		if err != nil {
+			return nil, err
+		}
+		b, err := json.Marshal(sec)
+		if err != nil {
+			return nil, err
+		}
+		derivedJSON = string(b)
+		meta["protocol"] = "wireguard"
+		meta["account_type"] = sec.AccountType
+		meta["client_id"] = sec.ClientID
+		if sec.CustomEndpoint != "" {
+			meta["endpoint"] = sec.CustomEndpoint
+		}
+		defaultConc = 5
+
+	case model.VPNProviderMicroWARP:
+		sec, err := microwarp.Validate(req.MicroWARPSocksAddr, req.Username, req.Password, req.MicroWARPProtocol, req.Country, req.City)
+		if err != nil {
+			return nil, err
+		}
+		b, err := json.Marshal(sec)
+		if err != nil {
+			return nil, err
+		}
+		derivedJSON = string(b)
+		meta["protocol"] = sec.Protocol
+		meta["socks_addr"] = sec.SocksAddr
+		meta["mode"] = "direct-upstream"
+		defaultConc = 50
+
 	default:
-		return nil, fmt.Errorf("provider VPN chưa được hỗ trợ: %q (hỗ trợ: file, nordvpn, hma, expressvpn, zoogvpn, surfshark)", provider)
+		return nil, fmt.Errorf("provider VPN chưa được hỗ trợ: %q (hỗ trợ: file, nordvpn, hma, expressvpn, zoogvpn, surfshark, warp, microwarp)", provider)
 	}
 
 	maxConc := req.MaxConcurrent
@@ -236,6 +290,18 @@ func (s *Service) ListVPNAccountLocations(ctx context.Context, accountID string)
 		return s.zoogCatalog.ModelLocations(), nil
 	case model.VPNProviderSurfshark:
 		return s.surfsharkCatalog.ModelLocations(ctx)
+	case model.VPNProviderWARP:
+		sec, err := warp.DecodeWARPSecret(plainSec)
+		if err != nil {
+			return nil, err
+		}
+		return []model.VPNLocation{sec.Location(acc.ID, acc.Name)}, nil
+	case model.VPNProviderMicroWARP:
+		sec, err := microwarp.DecodeMicroWARPSecret(plainSec)
+		if err != nil {
+			return nil, err
+		}
+		return []model.VPNLocation{sec.Location(acc.ID, acc.Name)}, nil
 	default:
 		return []model.VPNLocation{}, nil
 	}
@@ -275,6 +341,33 @@ func (s *Service) RefreshVPNAccountCredentials(ctx context.Context, accountID st
 		}
 		meta["refreshed_at"] = time.Now().UTC().Format("2006-01-02 15:04 UTC")
 
+		updated, affectedNodes, err := s.repo.UpdateVPNAccountSecretAndMeta(ctx, acc.ID, string(b), meta)
+		if err != nil {
+			return nil, err
+		}
+		s.syncAffectedVPNNodesAsync(affectedNodes)
+		return updated, nil
+
+	case model.VPNProviderWARP:
+		oldSec, err := warp.DecodeWARPSecret(plainSec)
+		if err != nil {
+			return nil, err
+		}
+		freshSec, err := warp.RegisterDevice(ctx, s.httpClient, s.cfg.WARPAPIBase, oldSec.LicenseKey, oldSec.CustomEndpoint)
+		if err != nil {
+			return nil, err
+		}
+		b, err := json.Marshal(freshSec)
+		if err != nil {
+			return nil, err
+		}
+		meta := make(map[string]string, len(acc.Meta)+3)
+		for k, v := range acc.Meta {
+			meta[k] = v
+		}
+		meta["account_type"] = freshSec.AccountType
+		meta["client_id"] = freshSec.ClientID
+		meta["refreshed_at"] = time.Now().UTC().Format("2006-01-02 15:04 UTC")
 		updated, affectedNodes, err := s.repo.UpdateVPNAccountSecretAndMeta(ctx, acc.ID, string(b), meta)
 		if err != nil {
 			return nil, err

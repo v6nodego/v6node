@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Plus, Trash2, KeyRound, Server, Upload, ShieldCheck, RefreshCw } from 'lucide-react';
+import { Plus, Trash2, KeyRound, Server, Upload, ShieldCheck, RefreshCw, Copy, Check } from 'lucide-react';
 import { apiFetch } from '../api';
 import { HubNode, VPNAccount, VPNAccountLease } from '../types';
 import { Toast } from './Toast';
@@ -14,7 +14,7 @@ export const VPNAccountsView: React.FC = () => {
   const toastTimerRef = useRef<number | null>(null);
 
   // Add account modal
-  type ProviderChoice = 'hma' | 'nordvpn' | 'expressvpn' | 'zoogvpn' | 'surfshark' | 'file';
+  type ProviderChoice = 'hma' | 'nordvpn' | 'expressvpn' | 'zoogvpn' | 'surfshark' | 'warp' | 'microwarp' | 'file';
   const [showAdd, setShowAdd] = useState(false);
   const [provider, setProvider] = useState<ProviderChoice>('hma');
   const [name, setName] = useState('');
@@ -24,6 +24,15 @@ export const VPNAccountsView: React.FC = () => {
   const [nordCred, setNordCred] = useState('');
   const [surfsharkCred, setSurfsharkCred] = useState('');
   const [surfsharkAddr, setSurfsharkAddr] = useState('');
+  const [warpMode, setWarpMode] = useState<'auto' | 'manual'>('auto');
+  const [warpLicenseKey, setWarpLicenseKey] = useState('');
+  const [warpEndpoint, setWarpEndpoint] = useState('');
+  const [warpPrivateKey, setWarpPrivateKey] = useState('');
+  const [warpReserved, setWarpReserved] = useState('');
+  const [warpAddressV4, setWarpAddressV4] = useState('');
+  const [mwSocksAddr, setMwSocksAddr] = useState('127.0.0.1:1080');
+  const [mwProtocol, setMwProtocol] = useState<'wg' | 'masque'>('wg');
+  const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
   const [configContent, setConfigContent] = useState('');
   const [ovpnUser, setOvpnUser] = useState('');
   const [ovpnPass, setOvpnPass] = useState('');
@@ -86,7 +95,9 @@ export const VPNAccountsView: React.FC = () => {
     e.preventDefault();
     setBusy(true);
     try {
-      const needsUserPass = provider === 'file' || provider === 'expressvpn' || provider === 'zoogvpn';
+      const needsUserPass =
+        provider === 'file' || provider === 'expressvpn' || provider === 'zoogvpn' || provider === 'microwarp';
+      const acceptsGeoTag = provider === 'file' || provider === 'microwarp';
       await apiFetch('/api/v1/vpn/accounts', {
         method: 'POST',
         body: {
@@ -98,11 +109,18 @@ export const VPNAccountsView: React.FC = () => {
           nord_credential: provider === 'nordvpn' ? nordCred.trim() : undefined,
           surfshark_credential: provider === 'surfshark' ? surfsharkCred.trim() : undefined,
           surfshark_address: provider === 'surfshark' && surfsharkAddr.trim() ? surfsharkAddr.trim() : undefined,
+          warp_license_key: provider === 'warp' && warpMode === 'auto' && warpLicenseKey.trim() ? warpLicenseKey.trim() : undefined,
+          warp_endpoint: provider === 'warp' && warpEndpoint.trim() ? warpEndpoint.trim() : undefined,
+          warp_private_key: provider === 'warp' && warpMode === 'manual' ? warpPrivateKey.trim() : undefined,
+          warp_reserved: provider === 'warp' && warpMode === 'manual' && warpReserved.trim() ? warpReserved.trim() : undefined,
+          warp_address_v4: provider === 'warp' && warpMode === 'manual' && warpAddressV4.trim() ? warpAddressV4.trim() : undefined,
+          microwarp_socks_addr: provider === 'microwarp' ? mwSocksAddr.trim() : undefined,
+          microwarp_protocol: provider === 'microwarp' ? mwProtocol : undefined,
           config_content: provider === 'file' ? configContent : undefined,
-          username: needsUserPass ? ovpnUser.trim() : undefined,
-          password: needsUserPass ? ovpnPass : undefined,
-          country: provider === 'file' ? country.trim().toUpperCase() : undefined,
-          city: provider === 'file' ? city.trim() : undefined,
+          username: needsUserPass && ovpnUser.trim() ? ovpnUser.trim() : undefined,
+          password: needsUserPass && ovpnPass ? ovpnPass : undefined,
+          country: acceptsGeoTag && country.trim() ? country.trim().toUpperCase() : undefined,
+          city: acceptsGeoTag && city.trim() ? city.trim() : undefined,
         },
       });
       setShowAdd(false);
@@ -112,6 +130,14 @@ export const VPNAccountsView: React.FC = () => {
       setNordCred('');
       setSurfsharkCred('');
       setSurfsharkAddr('');
+      setWarpMode('auto');
+      setWarpLicenseKey('');
+      setWarpEndpoint('');
+      setWarpPrivateKey('');
+      setWarpReserved('');
+      setWarpAddressV4('');
+      setMwSocksAddr('127.0.0.1:1080');
+      setMwProtocol('wg');
       setConfigContent('');
       setOvpnUser('');
       setOvpnPass('');
@@ -123,6 +149,16 @@ export const VPNAccountsView: React.FC = () => {
       notify('err', err instanceof Error ? err.message : 'Thêm tài khoản VPN thất bại');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const copySnippet = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedCmd(key);
+      window.setTimeout(() => setCopiedCmd((cur) => (cur === key ? null : cur)), 1800);
+    } catch {
+      notify('err', 'Không thể copy lệnh vào clipboard');
     }
   };
 
@@ -156,7 +192,8 @@ export const VPNAccountsView: React.FC = () => {
   const openAssignLease = (acc: VPNAccount) => {
     setLeaseAccount(acc);
     const avail = Math.max(1, acc.max_concurrent - acc.allocated_seats);
-    setSeatBudget(Math.min(avail, acc.provider === 'file' ? 1 : 2));
+    const defaultBudget = acc.provider === 'file' ? 1 : acc.provider === 'microwarp' ? 10 : 2;
+    setSeatBudget(Math.min(avail, defaultBudget));
     setLeaseNodeId(vpnNodes[0]?.id || '');
   };
 
@@ -202,7 +239,7 @@ export const VPNAccountsView: React.FC = () => {
         <div>
           <h2 className="text-2xl font-bold text-white">Tài khoản VPN & Phân bổ Lease</h2>
           <p className="text-sm text-slate-400">
-            Quản lý tài khoản HMA, NordVPN, ExpressVPN, ZoogVPN, Surfshark hoặc file WireGuard/OpenVPN (.conf/.ovpn) và cấp seat budget độc lập cho từng VPN Node.
+            Quản lý tài khoản HMA, NordVPN, ExpressVPN, ZoogVPN, Surfshark, Cloudflare WARP, MicroWARP Sidecar hoặc file WireGuard/OpenVPN (.conf/.ovpn) và cấp seat budget độc lập cho từng VPN Node.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -261,7 +298,7 @@ export const VPNAccountsView: React.FC = () => {
               {accounts.length === 0 ? (
                 <tr>
                   <td colSpan={5} className="px-4 py-8 text-center text-slate-400">
-                    Chưa có tài khoản VPN nào. Nhấn <strong>Thêm Tài khoản VPN</strong> để nhập HMA, NordVPN, ExpressVPN, ZoogVPN, Surfshark hoặc file <code>.conf/.ovpn</code>.
+                    Chưa có tài khoản VPN nào. Nhấn <strong>Thêm Tài khoản VPN</strong> để nhập HMA, NordVPN, ExpressVPN, ZoogVPN, Surfshark, Cloudflare WARP, MicroWARP hoặc file <code>.conf/.ovpn</code>.
                   </td>
                 </tr>
               ) : (
@@ -286,10 +323,20 @@ export const VPNAccountsView: React.FC = () => {
                               ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
                               : a.provider === 'surfshark'
                               ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'
+                              : a.provider === 'warp'
+                              ? 'bg-orange-500/15 text-orange-300 border border-orange-500/30'
+                              : a.provider === 'microwarp'
+                              ? 'bg-teal-500/15 text-teal-300 border border-teal-500/30'
                               : 'bg-violet-500/15 text-violet-300 border border-violet-500/30'
                           }`}
                         >
-                          {a.provider === 'file' ? `FILE (${a.meta?.kind || 'vpn'})` : a.provider}
+                          {a.provider === 'file'
+                            ? `FILE (${a.meta?.kind || 'vpn'})`
+                            : a.provider === 'warp'
+                            ? 'WARP'
+                            : a.provider === 'microwarp'
+                            ? 'MicroWARP'
+                            : a.provider}
                         </span>
                       </td>
                       <td className="px-4 py-3">
@@ -309,16 +356,24 @@ export const VPNAccountsView: React.FC = () => {
                           ? `${a.meta?.username || 'openvpn'} · UDP 1194`
                           : a.provider === 'surfshark'
                           ? `${a.meta?.key_hint || 'wireguard'} · ${a.meta?.address || '10.14.0.2/16'}`
+                          : a.provider === 'warp'
+                          ? `${a.meta?.account_type || 'free'}${a.meta?.client_id ? ' · id ' + a.meta.client_id : ''}${a.meta?.endpoint ? ' · ' + a.meta.endpoint : ''}`
+                          : a.provider === 'microwarp'
+                          ? `${(a.meta?.protocol || 'wg').toUpperCase()} · ${a.meta?.socks_addr || '127.0.0.1:1080'} · 0 sing-box`
                           : a.meta?.country
                           ? `${a.meta.country}${a.meta.city ? ' · ' + a.meta.city : ''}`
                           : a.meta?.protocol || '—'}
                       </td>
                       <td className="px-4 py-3 text-right space-x-2">
-                        {a.provider === 'hma' && (
+                        {(a.provider === 'hma' || a.provider === 'warp') && (
                           <button
                             onClick={() => void handleRefreshAccount(a)}
                             disabled={busy}
-                            title="Làm mới HMA OpenVPN credentials từ se-platform & đồng bộ xuống VPN Node"
+                            title={
+                              a.provider === 'warp'
+                                ? 'Đăng ký lại danh tính Cloudflare WARP mới (PrivateKey + Reserved) & đồng bộ xuống VPN Node'
+                                : 'Làm mới HMA OpenVPN credentials từ se-platform & đồng bộ xuống VPN Node'
+                            }
                             className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 disabled:opacity-40 px-2.5 py-1.5 text-amber-300 cursor-pointer"
                           >
                             <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} /> Làm mới Creds
@@ -412,7 +467,7 @@ export const VPNAccountsView: React.FC = () => {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 overflow-y-auto">
           <div className="w-full max-w-xl rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl space-y-4">
             <h3 className="text-lg font-bold text-white">Thêm Tài khoản VPN mới</h3>
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
               {(
                 [
                   { id: 'hma', label: 'HMA VPN (License)', seats: 5, active: 'border-amber-500 bg-amber-500/15 text-amber-200' },
@@ -420,6 +475,8 @@ export const VPNAccountsView: React.FC = () => {
                   { id: 'expressvpn', label: 'ExpressVPN (OVPN)', seats: 8, active: 'border-rose-500 bg-rose-500/15 text-rose-200' },
                   { id: 'zoogvpn', label: 'ZoogVPN (OVPN)', seats: 5, active: 'border-emerald-500 bg-emerald-500/15 text-emerald-200' },
                   { id: 'surfshark', label: 'Surfshark (WG)', seats: 10, active: 'border-cyan-500 bg-cyan-500/15 text-cyan-200' },
+                  { id: 'warp', label: 'Cloudflare WARP', seats: 5, active: 'border-orange-500 bg-orange-500/15 text-orange-200' },
+                  { id: 'microwarp', label: 'MicroWARP Sidecar', seats: 50, active: 'border-teal-500 bg-teal-500/15 text-teal-200' },
                   { id: 'file', label: 'File (.conf / .ovpn)', seats: 1, active: 'border-violet-500 bg-violet-500/15 text-violet-200' },
                 ] as const
               ).map((tab) => (
@@ -457,6 +514,10 @@ export const VPNAccountsView: React.FC = () => {
                         ? 'vd: zoog-01'
                         : provider === 'surfshark'
                         ? 'vd: surfshark-01'
+                        : provider === 'warp'
+                        ? 'vd: cf-warp-01'
+                        : provider === 'microwarp'
+                        ? 'vd: microwarp-local'
                         : 'vd: mullvad-us-01'
                     }
                     value={name}
@@ -469,7 +530,7 @@ export const VPNAccountsView: React.FC = () => {
                   <input
                     type="number"
                     min={1}
-                    max={100}
+                    max={1000}
                     value={maxConcurrent}
                     onChange={(e) => setMaxConcurrent(Number(e.target.value))}
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
@@ -612,6 +673,209 @@ export const VPNAccountsView: React.FC = () => {
                   <p className="text-[11px] text-slate-400">
                     Hub tự lấy danh sách 100+ cluster WireGuard trực tiếp từ Surfshark public API (cache 12h), không cần đăng nhập mật khẩu tài khoản.
                   </p>
+                </div>
+              ) : provider === 'warp' ? (
+                <div className="space-y-2.5">
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setWarpMode('auto')}
+                      className={`rounded-lg border px-3 py-1.5 text-xs font-semibold cursor-pointer ${
+                        warpMode === 'auto'
+                          ? 'border-orange-500 bg-orange-500/15 text-orange-200'
+                          : 'border-slate-700 bg-slate-950 text-slate-400'
+                      }`}
+                    >
+                      Tự động đăng ký 1-click (Free / WARP+)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setWarpMode('manual')}
+                      className={`rounded-lg border px-3 py-1.5 text-xs font-semibold cursor-pointer ${
+                        warpMode === 'manual'
+                          ? 'border-orange-500 bg-orange-500/15 text-orange-200'
+                          : 'border-slate-700 bg-slate-950 text-slate-400'
+                      }`}
+                    >
+                      Nhập thủ công (PrivateKey + Reserved)
+                    </button>
+                  </div>
+
+                  {warpMode === 'auto' ? (
+                    <div className="space-y-2.5">
+                      <div>
+                        <label className="block text-xs text-slate-300 mb-1">WARP+ License Key (tùy chọn — để trống dùng WARP Free)</label>
+                        <input
+                          type="password"
+                          placeholder="vd: xxxxxxxx-xxxxxxxx-xxxxxxxx (tùy chọn)"
+                          value={warpLicenseKey}
+                          onChange={(e) => setWarpLicenseKey(e.target.value)}
+                          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">Custom Endpoint IP:PORT (tùy chọn — trống = pool Anycast Cloudflare)</label>
+                        <input
+                          type="text"
+                          placeholder="vd: 162.159.192.1:2408"
+                          value={warpEndpoint}
+                          onChange={(e) => setWarpEndpoint(e.target.value)}
+                          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-mono text-white"
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      <div>
+                        <label className="block text-xs text-slate-300 mb-1">WARP WireGuard Private Key (44 ký tự base64) *</label>
+                        <input
+                          type="password"
+                          required
+                          placeholder="Dán PrivateKey từ wgcf / warp-cli..."
+                          value={warpPrivateKey}
+                          onChange={(e) => setWarpPrivateKey(e.target.value)}
+                          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white"
+                        />
+                      </div>
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs text-slate-400 mb-1">Reserved / client_id (tùy chọn)</label>
+                          <input
+                            type="text"
+                            placeholder="base64 (vd: AQID) hoặc 1,2,3"
+                            value={warpReserved}
+                            onChange={(e) => setWarpReserved(e.target.value)}
+                            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-mono text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-slate-400 mb-1">Address IPv4 (mặc định 172.16.0.2/32)</label>
+                          <input
+                            type="text"
+                            placeholder="172.16.0.2/32"
+                            value={warpAddressV4}
+                            onChange={(e) => setWarpAddressV4(e.target.value)}
+                            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-mono text-white"
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">Custom Endpoint IP:PORT (tùy chọn)</label>
+                        <input
+                          type="text"
+                          placeholder="vd: 162.159.192.1:2408"
+                          value={warpEndpoint}
+                          onChange={(e) => setWarpEndpoint(e.target.value)}
+                          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-mono text-white"
+                        />
+                      </div>
+                    </div>
+                  )}
+                  <p className="text-[11px] text-slate-400">
+                    Chạy thuần userspace qua <code>sing-box 1.14.2</code> (<strong>không cần Docker / CAP_NET_ADMIN</strong>), hỗ trợ tự ngắt VPN khi rảnh (15p) + Wake-on-Demand và làm mới danh tính 1-click.
+                  </p>
+                </div>
+              ) : provider === 'microwarp' ? (
+                <div className="space-y-2.5">
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs text-slate-300 mb-1">Địa chỉ SOCKS5 cục bộ (loopback) *</label>
+                      <input
+                        type="text"
+                        required
+                        placeholder="127.0.0.1:1080"
+                        value={mwSocksAddr}
+                        onChange={(e) => setMwSocksAddr(e.target.value)}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-teal-300"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-300 mb-1">Chế độ MicroWARP</label>
+                      <select
+                        value={mwProtocol}
+                        onChange={(e) => setMwProtocol(e.target.value as 'wg' | 'masque')}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                      >
+                        <option value="wg">Kernel WireGuard (~800KB RAM, cực nhẹ)</option>
+                        <option value="masque">MASQUE HTTP/3 (usque — vượt chặn UDP)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">SOCKS5 Username (nếu bật auth)</label>
+                      <input
+                        type="text"
+                        placeholder="(trống nếu không bật auth)"
+                        value={ovpnUser}
+                        onChange={(e) => setOvpnUser(e.target.value)}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">SOCKS5 Password (nếu bật auth)</label>
+                      <input
+                        type="password"
+                        placeholder="(trống nếu không bật auth)"
+                        value={ovpnPass}
+                        onChange={(e) => setOvpnPass(e.target.value)}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">Nhãn Quốc gia (tùy chọn, vd: CF, SG)</label>
+                      <input
+                        type="text"
+                        maxLength={2}
+                        placeholder="CF"
+                        value={country}
+                        onChange={(e) => setCountry(e.target.value)}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white uppercase"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">Ghi chú vị trí (tùy chọn)</label>
+                      <input
+                        type="text"
+                        placeholder="MicroWARP Sidecar"
+                        value={city}
+                        onChange={(e) => setCity(e.target.value)}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                      />
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-teal-500/30 bg-teal-500/10 p-3 space-y-2 text-[11px] text-teal-100">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold">
+                        Lệnh chạy ccbkkb/MicroWARP trên VPN Node ({mwProtocol === 'masque' ? 'MASQUE HTTP/3' : 'Kernel WireGuard ~800KB RAM'}):
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void copySnippet(
+                            'microwarp',
+                            mwProtocol === 'masque'
+                              ? 'docker run -d --name microwarp --restart unless-stopped -p 127.0.0.1:1080:1080 -e TUNNEL_PROTOCOL=masque -v microwarp-data:/var/lib/microwarp ghcr.io/ccbkkb/microwarp:latest'
+                              : 'docker run -d --name microwarp --restart unless-stopped --cap-add NET_ADMIN --sysctl net.ipv4.conf.all.src_valid_mark=1 -p 127.0.0.1:1080:1080 -v microwarp-data:/var/lib/microwarp ghcr.io/ccbkkb/microwarp:latest'
+                          )
+                        }
+                        className="inline-flex items-center gap-1 rounded border border-teal-400/40 bg-teal-950/60 px-2 py-0.5 text-[10px] text-teal-200 hover:bg-teal-900/70 cursor-pointer"
+                      >
+                        {copiedCmd === 'microwarp' ? <Check className="h-3 w-3 text-emerald-300" /> : <Copy className="h-3 w-3" />}
+                        {copiedCmd === 'microwarp' ? 'Đã copy' : 'Copy'}
+                      </button>
+                    </div>
+                    <pre className="rounded bg-slate-950/90 border border-slate-800 p-2 text-[10px] font-mono text-teal-300 overflow-x-auto whitespace-pre-wrap">
+                      {mwProtocol === 'masque'
+                        ? 'docker run -d --name microwarp --restart unless-stopped -p 127.0.0.1:1080:1080 -e TUNNEL_PROTOCOL=masque -v microwarp-data:/var/lib/microwarp ghcr.io/ccbkkb/microwarp:latest'
+                        : 'docker run -d --name microwarp --restart unless-stopped --cap-add NET_ADMIN --sysctl net.ipv4.conf.all.src_valid_mark=1 -p 127.0.0.1:1080:1080 -v microwarp-data:/var/lib/microwarp ghcr.io/ccbkkb/microwarp:latest'}
+                    </pre>
+                    <p className="text-teal-200/80">
+                      v6node-vpn nối thẳng <code>ChainDialer → 127.0.0.1</code> với <strong>0 tiến trình sing-box</strong> (~0MB RAM thêm mỗi port), giữ nguyên bảo vệ chống rò DNS (<code>ATYP=0x03</code>), chặn SSRF & port 25, auth & thống kê từng port.
+                    </p>
+                  </div>
                 </div>
               ) : (
                 <>

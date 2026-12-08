@@ -606,10 +606,10 @@ journalctl -u v6node-vpn -f`}</pre>
                   </button>
                 </div>
                 {newKind === 'vpn' && (
-                  <div className="rounded-lg border border-violet-500/30 bg-violet-500/10 p-3 text-xs text-violet-200 space-y-1">
+                  <div className="rounded-lg border border-violet-500/30 bg-violet-500/10 p-3 text-xs text-violet-200 space-y-1.5">
                     <div className="font-semibold">Chạy được ngay trên VPS đang có sẵn v6node (IPv6) hoặc VPS chỉ có IPv4:</div>
                     <p className="text-violet-200/80">
-                      Script tự tải <code>sing-box 1.14.2</code>, tạo service tách biệt <code>v6node-vpn.service</code> (dải port <code>{newPortStart}+</code>) mà không ảnh hưởng các proxy IPv6 hiện có. Nâng cấp sau này chỉ cần chạy <code>sudo v6node update</code>.
+                      Script tự tải <code>sing-box 1.14.2</code>, tạo service tách biệt <code>v6node-vpn.service</code> (dải port <code>{newPortStart}+</code>) mà không ảnh hưởng các proxy IPv6 hiện có. Hỗ trợ HMA, NordVPN, ExpressVPN, ZoogVPN, Surfshark, <strong>Cloudflare WARP</strong>, <strong>MicroWARP Sidecar</strong> & file <code>.conf/.ovpn</code>. Nâng cấp sau này chỉ cần chạy <code>sudo v6node update</code>.
                     </p>
                   </div>
                 )}

@@ -36,8 +36,10 @@ import (
 	"v6node/internal/vpnbackend/providers/expressvpn"
 	fileprovider "v6node/internal/vpnbackend/providers/file"
 	"v6node/internal/vpnbackend/providers/hma"
+	"v6node/internal/vpnbackend/providers/microwarp"
 	"v6node/internal/vpnbackend/providers/nordvpn"
 	"v6node/internal/vpnbackend/providers/surfshark"
+	"v6node/internal/vpnbackend/providers/warp"
 	"v6node/internal/vpnbackend/providers/zoogvpn"
 )
 
@@ -104,6 +106,25 @@ type runningVPNSlot struct {
 	green     bool
 	proc      vpnbackend.TunnelProcess
 	upstream  *proxyengine.UpstreamTarget
+}
+
+// directUpstreamProcess is a zero-overhead TunnelProcess handle used by local sidecars
+// like ccbkkb/MicroWARP where ChainDialer connects directly to 127.0.0.1:port with 0 sing-box processes.
+type directUpstreamProcess struct {
+	done chan error
+	once sync.Once
+}
+
+func newDirectUpstreamProcess() *directUpstreamProcess {
+	return &directUpstreamProcess{done: make(chan error, 1)}
+}
+
+func (p *directUpstreamProcess) PID() int           { return 0 }
+func (p *directUpstreamProcess) Wait() <-chan error { return p.done }
+func (p *directUpstreamProcess) Logs() []string     { return nil }
+func (p *directUpstreamProcess) Stop() error {
+	p.once.Do(func() { close(p.done) })
+	return nil
 }
 
 type vpnPortRuntime struct {
@@ -769,6 +790,18 @@ func (s *VPNService) ListLocationsForLease(ctx context.Context, leaseID string) 
 				return nil, err
 			}
 			out = append(out, locs...)
+		case model.VPNProviderWARP:
+			sec, err := warp.DecodeWARPSecret(l.DerivedSecretJSON)
+			if err != nil {
+				continue
+			}
+			out = append(out, sec.Location(l.AccountID, fallback(l.AccountName, l.AccountID)))
+		case model.VPNProviderMicroWARP:
+			sec, err := microwarp.DecodeMicroWARPSecret(l.DerivedSecretJSON)
+			if err != nil {
+				continue
+			}
+			out = append(out, sec.Location(l.AccountID, fallback(l.AccountName, l.AccountID)))
 		}
 	}
 	return out, nil
@@ -831,10 +864,17 @@ func (s *VPNService) CreateVPNProxies(ctx context.Context, req model.CreateVPNPr
 		return nil, fmt.Errorf("vượt quá seat_budget của lease (%d/%d slot đang dùng, yêu cầu thêm %d)", usedSeats, lease.SeatBudget, count)
 	}
 
-	// Resolve location default for file provider
+	// Resolve location default for single-pool providers (file, warp, microwarp)
 	locKey := strings.TrimSpace(req.LocationKey)
-	if lease.Provider == model.VPNProviderFile && locKey == "" {
-		locKey = fmt.Sprintf("file:%s", lease.AccountID)
+	if locKey == "" {
+		switch lease.Provider {
+		case model.VPNProviderFile:
+			locKey = fmt.Sprintf("file:%s", lease.AccountID)
+		case model.VPNProviderWARP:
+			locKey = fmt.Sprintf("warp:%s", lease.AccountID)
+		case model.VPNProviderMicroWARP:
+			locKey = fmt.Sprintf("microwarp:%s", lease.AccountID)
+		}
 	}
 	if locKey == "" {
 		return nil, errors.New("location_key là bắt buộc")
@@ -1056,8 +1096,8 @@ func (s *VPNService) EditProxy(ctx context.Context, port int, req model.EditProx
 	if req.VPNLocation != nil {
 		newLoc := strings.TrimSpace(*req.VPNLocation)
 		if newLoc != "" && newLoc != p.VPNLocation {
-			if p.VPNProvider == model.VPNProviderFile {
-				return nil, errors.New("tài khoản VPN dạng file (.conf/.ovpn) chỉ có 1 vị trí cố định")
+			if p.VPNProvider == model.VPNProviderFile || p.VPNProvider == model.VPNProviderWARP || p.VPNProvider == model.VPNProviderMicroWARP {
+				return nil, fmt.Errorf("provider %s chỉ có 1 vị trí cố định", p.VPNProvider)
 			}
 			locs, lerr := s.ListLocationsForLease(ctx, p.VPNLeaseID)
 			if lerr != nil {
@@ -1586,50 +1626,68 @@ func (s *VPNService) sleepRetryBackoff(ctx context.Context, port, failures int, 
 func (s *VPNService) startAndVerifySlot(ctx context.Context, p model.Proxy, lease model.VPNAccountLease, serverIP string, green bool) (*runningVPNSlot, vpnbackend.ProbeResult, bool, error) {
 	s.setRuntimeState(p.Port, model.VPNStateConnecting, "", "", 0, "", nil)
 
-	host, lport, err := vpnbackend.LoopbackForSlot(p.Port, green)
-	if err != nil {
-		return nil, vpnbackend.ProbeResult{}, false, err
-	}
-	authUser, err := auth.RandomAlnum(16)
-	if err != nil {
-		return nil, vpnbackend.ProbeResult{}, false, err
-	}
-	authPass, err := auth.RandomAlnum(16)
-	if err != nil {
-		return nil, vpnbackend.ProbeResult{}, false, err
-	}
+	var (
+		proc     vpnbackend.TunnelProcess
+		upstream *proxyengine.UpstreamTarget
+	)
+	if lease.Provider == model.VPNProviderMicroWARP {
+		// MicroWARP direct sidecar mode: chain directly to local SOCKS5 (Kernel WG / MASQUE) with 0 sing-box processes!
+		sec, err := microwarp.DecodeMicroWARPSecret(lease.DerivedSecretJSON)
+		if err != nil {
+			return nil, vpnbackend.ProbeResult{}, false, err
+		}
+		proc = newDirectUpstreamProcess()
+		upstream = &proxyengine.UpstreamTarget{
+			Addr:     sec.SocksAddr,
+			Username: sec.Username,
+			Password: sec.Password,
+		}
+	} else {
+		host, lport, err := vpnbackend.LoopbackForSlot(p.Port, green)
+		if err != nil {
+			return nil, vpnbackend.ProbeResult{}, false, err
+		}
+		authUser, err := auth.RandomAlnum(16)
+		if err != nil {
+			return nil, vpnbackend.ProbeResult{}, false, err
+		}
+		authPass, err := auth.RandomAlnum(16)
+		if err != nil {
+			return nil, vpnbackend.ProbeResult{}, false, err
+		}
 
-	ep, err := s.buildEndpointForLease(ctx, lease, p.VPNLocation, serverIP)
-	if err != nil {
-		return nil, vpnbackend.ProbeResult{}, false, err
-	}
-	var extraDenied []string
-	s.ipv4Mu.RLock()
-	if s.ipv4Public != "" {
-		extraDenied = append(extraDenied, s.ipv4Public)
-	}
-	s.ipv4Mu.RUnlock()
-	cfgJSON, err := vpnbackend.RenderSingBoxConfig(vpnbackend.RenderInput{
-		ListenHost:       host,
-		ListenPort:       lport,
-		AuthUser:         authUser,
-		AuthPass:         authPass,
-		Endpoint:         ep,
-		ExtraDeniedCIDRs: extraDenied,
-	})
-	if err != nil {
-		return nil, vpnbackend.ProbeResult{}, false, err
-	}
+		ep, err := s.buildEndpointForLease(ctx, lease, p.VPNLocation, serverIP)
+		if err != nil {
+			return nil, vpnbackend.ProbeResult{}, false, err
+		}
+		var extraDenied []string
+		s.ipv4Mu.RLock()
+		if s.ipv4Public != "" {
+			extraDenied = append(extraDenied, s.ipv4Public)
+		}
+		s.ipv4Mu.RUnlock()
+		cfgJSON, err := vpnbackend.RenderSingBoxConfig(vpnbackend.RenderInput{
+			ListenHost:       host,
+			ListenPort:       lport,
+			AuthUser:         authUser,
+			AuthPass:         authPass,
+			Endpoint:         ep,
+			ExtraDeniedCIDRs: extraDenied,
+		})
+		if err != nil {
+			return nil, vpnbackend.ProbeResult{}, false, err
+		}
 
-	proc, err := s.runner.Start(ctx, cfgJSON)
-	if err != nil {
-		return nil, vpnbackend.ProbeResult{}, false, err
-	}
+		proc, err = s.runner.Start(ctx, cfgJSON)
+		if err != nil {
+			return nil, vpnbackend.ProbeResult{}, false, err
+		}
 
-	upstream := &proxyengine.UpstreamTarget{
-		Addr:     fmt.Sprintf("%s:%d", host, lport),
-		Username: authUser,
-		Password: authPass,
+		upstream = &proxyengine.UpstreamTarget{
+			Addr:     fmt.Sprintf("%s:%d", host, lport),
+			Username: authUser,
+			Password: authPass,
+		}
 	}
 
 	s.setRuntimeState(p.Port, model.VPNStateVerifying, "", "", 0, "", nil)
@@ -1750,8 +1808,8 @@ func (s *VPNService) rotateOnePort(ctx context.Context, port int, force bool, re
 	}
 	targetLoc, newServerIP, err := s.pickNextLocationAndServer(rotCtx, *lease, *p, excl, reason)
 	if err != nil {
-		// Single-server fallback (e.g. .conf file with 1 endpoint): reconnect same server
-		if p.VPNServerIP != "" && lease.Provider == model.VPNProviderFile {
+		// Single-endpoint fallback (file / microwarp / custom single WARP endpoint): reconnect cleanly
+		if p.VPNServerIP != "" && (lease.Provider == model.VPNProviderFile || lease.Provider == model.VPNProviderMicroWARP || lease.Provider == model.VPNProviderWARP) {
 			targetLoc = p.VPNLocation
 			newServerIP = p.VPNServerIP
 		} else {
@@ -1989,8 +2047,8 @@ func (s *VPNService) pickNextLocationAndServer(ctx context.Context, lease model.
 	if scope == "" {
 		scope = model.VPNRotateSameLocation
 	}
-	// Explicit geo-change or file provider always uses the port's target VPNLocation directly
-	if reason == "geo-change" || lease.Provider == model.VPNProviderFile || scope == model.VPNRotateSameLocation {
+	// Explicit geo-change or single-pool providers always use the port's target VPNLocation directly
+	if reason == "geo-change" || lease.Provider == model.VPNProviderFile || lease.Provider == model.VPNProviderWARP || lease.Provider == model.VPNProviderMicroWARP || scope == model.VPNRotateSameLocation {
 		srv, err := s.pickServerForLease(ctx, lease, p.VPNLocation, exclude)
 		return p.VPNLocation, srv, err
 	}
@@ -2216,6 +2274,23 @@ func (s *VPNService) pickServerForLease(ctx context.Context, lease model.VPNAcco
 		}
 		return pickPartitionedIP(ips, lease, locKey, blocked, exclude)
 
+	case model.VPNProviderWARP:
+		sec, err := warp.DecodeWARPSecret(lease.DerivedSecretJSON)
+		if err != nil {
+			return "", err
+		}
+		if len(sec.Endpoints) == 0 {
+			return "", errors.New("warp: không có endpoint Cloudflare khả dụng")
+		}
+		return pickPartitionedIP(sec.Endpoints, lease, locKey, blocked, exclude)
+
+	case model.VPNProviderMicroWARP:
+		sec, err := microwarp.DecodeMicroWARPSecret(lease.DerivedSecretJSON)
+		if err != nil {
+			return "", err
+		}
+		return sec.SocksAddr, nil
+
 	default:
 		return "", fmt.Errorf("provider VPN không hỗ trợ: %s", lease.Provider)
 	}
@@ -2297,6 +2372,12 @@ func (s *VPNService) buildEndpointForLease(ctx context.Context, lease model.VPNA
 			return nil, err
 		}
 		return s.surfsharkCatalog.BuildEndpoint(ctx, sec, locKey, serverIP)
+	case model.VPNProviderWARP:
+		sec, err := warp.DecodeWARPSecret(lease.DerivedSecretJSON)
+		if err != nil {
+			return nil, err
+		}
+		return sec.BuildEndpoint(serverIP)
 	default:
 		return nil, fmt.Errorf("provider không hỗ trợ: %s", lease.Provider)
 	}
@@ -2699,6 +2780,10 @@ func (s *VPNService) runVPNIdleSleepPass(ctx context.Context) {
 	now := time.Now()
 	for _, p := range proxies {
 		if !p.Enabled || p.Backend != model.BackendVPN {
+			continue
+		}
+		// MicroWARP direct sidecar spawns 0 sing-box processes (~0 MB overhead per port), so skip auto-sleep
+		if p.VPNProvider == model.VPNProviderMicroWARP {
 			continue
 		}
 		idleMin := p.IdleDisconnectMin
@@ -3583,6 +3668,9 @@ func detectLocalIPv4() string {
 
 func locationCountryCode(locKey string) string {
 	// nordvpn:US-NEW-YORK -> US | hma:US-NY-NYC -> US | expressvpn:US-NEW-YORK -> US | zoogvpn:US-EAST -> US | surfshark:jp-tok -> JP
+	if strings.HasPrefix(locKey, "warp:") || strings.HasPrefix(locKey, "microwarp:") {
+		return "CF"
+	}
 	for _, pfx := range []string{"nordvpn:", "hma:", "expressvpn:", "zoogvpn:", "surfshark:"} {
 		if strings.HasPrefix(locKey, pfx) {
 			rest := strings.TrimPrefix(locKey, pfx)

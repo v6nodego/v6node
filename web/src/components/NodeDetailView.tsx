@@ -319,7 +319,8 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
     setEditPoolFilter('');
     setEditLocs([]);
 
-    if ((isVPN || p.backend === 'vpn') && p.vpn_provider !== 'file' && p.vpn_lease_id) {
+    const isMultiGeoProvider = (prov?: string) => prov !== 'file' && prov !== 'warp' && prov !== 'microwarp';
+    if ((isVPN || p.backend === 'vpn') && isMultiGeoProvider(p.vpn_provider) && p.vpn_lease_id) {
       const lease = vpnLeases.find((l) => l.id === p.vpn_lease_id);
       if (lease) {
         setEditLocLoading(true);
@@ -1239,8 +1240,13 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                               title="Cài đặt tự xoay IP, chiến lược xoay, tự ngắt nhàn rỗi & đổi Geo"
                               className="rounded border border-slate-700/80 bg-slate-950/80 hover:border-violet-500/60 px-1.5 py-0.5 text-[10px] text-violet-300 font-sans cursor-pointer"
                             >
-                              {effectiveRotLabel(p.auto_rotate_min)} · {rotateScopeLabel(p)}
-                              {effectiveIdleLabel(p.idle_disconnect_min) ? ` · ${effectiveIdleLabel(p.idle_disconnect_min)}` : ''}
+                              {effectiveRotLabel(p.auto_rotate_min)}
+                              {p.vpn_provider !== 'file' && p.vpn_provider !== 'warp' && p.vpn_provider !== 'microwarp'
+                                ? ` · ${rotateScopeLabel(p)}`
+                                : ''}
+                              {p.vpn_provider !== 'microwarp' && effectiveIdleLabel(p.idle_disconnect_min)
+                                ? ` · ${effectiveIdleLabel(p.idle_disconnect_min)}`
+                                : ''}
                             </button>
                           </div>
                           {p.last_error && (
@@ -1306,7 +1312,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                       >
                         <SlidersHorizontal className="h-3.5 w-3.5" />
                       </button>
-                      {(isVPN || p.backend === 'vpn') && (
+                      {(isVPN || p.backend === 'vpn') && p.vpn_provider !== 'microwarp' && (
                         <button
                           onClick={() => void handleToggleSleep(p)}
                           disabled={!node.online || busy}
@@ -1521,7 +1527,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
             {vpnLeases.length === 0 ? (
               <div className="space-y-4">
                 <p className="text-sm text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg p-3">
-                  VPN Node này chưa được cấp Lease nào. Hãy vào mục <strong>Tài khoản VPN</strong> ở menu trái để thêm tài khoản HMA / NordVPN / ExpressVPN / ZoogVPN / Surfshark / file <code>.conf/.ovpn</code> và bấm <strong>Cấp Lease</strong> cho node này.
+                  VPN Node này chưa được cấp Lease nào. Hãy vào mục <strong>Tài khoản VPN</strong> ở menu trái để thêm tài khoản HMA / NordVPN / ExpressVPN / ZoogVPN / Surfshark / Cloudflare WARP / MicroWARP / file <code>.conf/.ovpn</code> và bấm <strong>Cấp Lease</strong> cho node này.
                 </p>
                 <div className="flex justify-end">
                   <button
@@ -1765,7 +1771,13 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                 </div>
               </div>
 
-              {(isVPN || editPort.backend === 'vpn') && (
+              {(isVPN || editPort.backend === 'vpn') && editPort.vpn_provider === 'microwarp' && (
+                <div className="rounded-xl border border-teal-500/30 bg-teal-500/10 p-3.5 text-xs text-teal-200">
+                  Port này đang nối thẳng tới <strong>MicroWARP Sidecar cục bộ</strong> với <strong>0 tiến trình sing-box</strong> (~0MB RAM trên mỗi port), nên luôn sẵn sàng và không cần chế độ tự ngắt nhàn rỗi (Idle Sleep).
+                </div>
+              )}
+
+              {(isVPN || editPort.backend === 'vpn') && editPort.vpn_provider !== 'microwarp' && (
                 /* Idle auto-disconnect VPN tunnel (Wake-on-Demand) */
                 <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-2.5">
                   <div className="flex items-center justify-between">
@@ -1824,7 +1836,10 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                 </div>
               )}
 
-              {(isVPN || editPort.backend === 'vpn') && editPort.vpn_provider !== 'file' && (
+              {(isVPN || editPort.backend === 'vpn') &&
+                editPort.vpn_provider !== 'file' &&
+                editPort.vpn_provider !== 'warp' &&
+                editPort.vpn_provider !== 'microwarp' && (
                 <>
                   {/* Switch Geo immediately */}
                   <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-2">

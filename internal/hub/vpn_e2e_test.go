@@ -166,30 +166,34 @@ func serveFakeSingBoxSOCKS5(c net.Conn, wantUser, wantPass, exitIP string) {
 	if _, err := io.ReadFull(c, methods); err != nil {
 		return
 	}
-	_, _ = c.Write([]byte{0x05, 0x02})
+	if wantUser == "" && wantPass == "" {
+		_, _ = c.Write([]byte{0x05, 0x00})
+	} else {
+		_, _ = c.Write([]byte{0x05, 0x02})
 
-	// RFC 1929 auth
-	var authHdr [2]byte
-	if _, err := io.ReadFull(c, authHdr[:]); err != nil || authHdr[0] != 0x01 {
-		return
+		// RFC 1929 auth
+		var authHdr [2]byte
+		if _, err := io.ReadFull(c, authHdr[:]); err != nil || authHdr[0] != 0x01 {
+			return
+		}
+		uBytes := make([]byte, authHdr[1])
+		if _, err := io.ReadFull(c, uBytes); err != nil {
+			return
+		}
+		var pLen [1]byte
+		if _, err := io.ReadFull(c, pLen[:]); err != nil {
+			return
+		}
+		pBytes := make([]byte, pLen[0])
+		if _, err := io.ReadFull(c, pBytes); err != nil {
+			return
+		}
+		if string(uBytes) != wantUser || string(pBytes) != wantPass {
+			_, _ = c.Write([]byte{0x01, 0x01})
+			return
+		}
+		_, _ = c.Write([]byte{0x01, 0x00})
 	}
-	uBytes := make([]byte, authHdr[1])
-	if _, err := io.ReadFull(c, uBytes); err != nil {
-		return
-	}
-	var pLen [1]byte
-	if _, err := io.ReadFull(c, pLen[:]); err != nil {
-		return
-	}
-	pBytes := make([]byte, pLen[0])
-	if _, err := io.ReadFull(c, pBytes); err != nil {
-		return
-	}
-	if string(uBytes) != wantUser || string(pBytes) != wantPass {
-		_, _ = c.Write([]byte{0x01, 0x01})
-		return
-	}
-	_, _ = c.Write([]byte{0x01, 0x00})
 
 	// SOCKS5 CONNECT request
 	var req [4]byte
@@ -1479,5 +1483,294 @@ func TestHubVPNPortGeoSwitchAndRotateStrategiesE2E(t *testing.T) {
 	_ = proxyConn.Close()
 	if !strings.Contains(string(wakeResp), "203.0.113.31") {
 		t.Fatalf("Wake-on-Demand did not serve expected exit IP 203.0.113.31, got: %s", string(wakeResp))
+	}
+}
+
+func TestHubWARPAndMicroWARPE2E(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 1. Mock Cloudflare WARP registration API (returns distinct client_id on initial reg vs refresh)
+	var warpRegCalls atomic.Int32
+	warpMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/reg" {
+			n := warpRegCalls.Add(1)
+			clientID := base64.StdEncoding.EncodeToString([]byte{1, 2, byte(n)})
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":    fmt.Sprintf("dev-%d", n),
+				"token": fmt.Sprintf("tok-%d", n),
+				"account": map[string]any{
+					"id":           fmt.Sprintf("acc-%d", n),
+					"account_type": "free",
+				},
+				"config": map[string]any{
+					"client_id": clientID,
+					"interface": map[string]any{
+						"addresses": map[string]any{
+							"v4": "172.16.0.2",
+							"v6": "2606:4700:110:8a36:df92:102a:9602:fa18",
+						},
+					},
+					"peers": []map[string]any{
+						{
+							"public_key": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+							"endpoint":   map[string]any{"v4": "162.159.192.1:2408"},
+						},
+					},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer warpMock.Close()
+
+	// 2. Start a real in-process loopback SOCKS5 server simulating ccbkkb/MicroWARP sidecar (no-auth, exit IP 104.28.200.77)
+	mwLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock microwarp: %v", err)
+	}
+	defer mwLn.Close()
+	go func() {
+		for {
+			c, err := mwLn.Accept()
+			if err != nil {
+				return
+			}
+			go serveFakeSingBoxSOCKS5(c, "", "", "104.28.200.77")
+		}
+	}()
+
+	// 3. Boot Hub + VPN Agent
+	hubDir := t.TempDir()
+	hubSvc, err := hub.NewService(hub.Config{
+		DataDir:       hubDir,
+		MasterKeyPath: filepath.Join(hubDir, "master.key"),
+		AdminUser:     "admin",
+		AdminPass:     "AdminWARP123!",
+		WARPAPIBase:   warpMock.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewService hub: %v", err)
+	}
+	defer hubSvc.Close()
+
+	ts := httptest.NewServer(hubSvc.Handler())
+	defer ts.Close()
+	cli := ts.Client()
+
+	resp, raw := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/auth/login", "", nil, "", map[string]string{
+		"username": "admin", "password": "AdminWARP123!",
+	})
+	var sessCookie *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == "v6node_session" {
+			sessCookie = c
+		}
+	}
+	var loginBody struct{ CSRFToken string `json:"csrf_token"` }
+	_ = json.Unmarshal(raw, &loginBody)
+	csrf := loginBody.CSRFToken
+
+	_, rawTok := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/enroll-token", "", sessCookie, csrf, map[string]any{
+		"name": "vps-warp-01", "node_kind": "vpn", "port_start": 61900, "max_proxies": 10,
+	})
+	var tokResp struct{ Token string `json:"token"` }
+	_ = json.Unmarshal(rawTok, &tokResp)
+
+	runner := &fakeSingBoxRunner{
+		serverToExitIP: map[string]string{
+			"162.159.192.1": "104.28.100.11",
+		},
+	}
+	prober := vpnbackend.NewProber(proxyengine.NewSSRFGuard(true))
+	prober.Connectivity = "http://connectivity.example.com/generate_204"
+	prober.FallbackEchos = []string{"http://ipify.example.com/json"}
+
+	vpnDir := t.TempDir()
+	vpnAgent, err := agent.NewVPNService(ctx, agent.VPNConfig{
+		DataDir:          vpnDir,
+		ListenHost:       "127.0.0.1",
+		PortStart:        61900,
+		MaxProxies:       10,
+		GraceDrainSec:    1,
+		ProcessRunner:    runner,
+		Prober:           prober,
+		StartQueue:       vpnbackend.NewStartQueue(4, 0, 0),
+		HealthInterval:   5 * time.Second,
+		StartupTimeout:   5 * time.Second,
+		MemAvailFn:       func() int64 { return 512 },
+		SkipVersionCheck: true,
+	})
+	if err != nil {
+		t.Fatalf("NewVPNService: %v", err)
+	}
+	defer vpnAgent.Close()
+	if err := vpnAgent.Start(ctx); err != nil {
+		t.Fatalf("start vpn: %v", err)
+	}
+	enr, err := vpnAgent.Enroll(ctx, ts.URL, tokResp.Token)
+	if err != nil {
+		t.Fatalf("enroll vpn: %v", err)
+	}
+	for dl := time.Now().Add(4 * time.Second); time.Now().Before(dl) && !hubSvc.Broker().IsOnline(enr.NodeID); {
+		time.Sleep(40 * time.Millisecond)
+	}
+
+	// 4. Create 1-click Cloudflare WARP account (Free) with custom endpoint 162.159.192.1:2408
+	respWarp, rawWarp := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/vpn/accounts", "", sessCookie, csrf, map[string]any{
+		"name":           "cf-warp-1",
+		"provider":       "warp",
+		"max_concurrent": 5,
+		"warp_endpoint":  "162.159.192.1:2408",
+	})
+	if respWarp.StatusCode != http.StatusCreated {
+		t.Fatalf("create warp account failed: %d %s", respWarp.StatusCode, string(rawWarp))
+	}
+	var warpAcc model.VPNAccount
+	_ = json.Unmarshal(rawWarp, &warpAcc)
+	if warpAcc.Meta["client_id"] == "" || warpAcc.Meta["account_type"] != "free" {
+		t.Fatalf("unexpected warp meta: %+v", warpAcc.Meta)
+	}
+
+	// Assign WARP lease & create port 61900
+	respWL, rawWL := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/vpn/accounts/"+warpAcc.ID+"/leases", "", sessCookie, csrf, map[string]any{
+		"node_id": enr.NodeID, "seat_budget": 2,
+	})
+	if respWL.StatusCode != http.StatusCreated {
+		t.Fatalf("lease warp failed: %d %s", respWL.StatusCode, string(rawWL))
+	}
+	var warpLease model.VPNAccountLease
+	_ = json.Unmarshal(rawWL, &warpLease)
+
+	respWCr, rawWCr := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+enr.NodeID+"/vpn/proxies", "", sessCookie, csrf, model.CreateVPNProxyRequest{
+		Port:     61900,
+		Protocol: model.ProtoMixed,
+		Username: "warpuser",
+		Password: "warppass",
+		LeaseID:  warpLease.ID,
+	})
+	if respWCr.StatusCode != http.StatusCreated {
+		t.Fatalf("create warp proxy failed: %d %s", respWCr.StatusCode, string(rawWCr))
+	}
+
+	// Wait for WARP port 61900 online
+	var warpProxy model.HubMirrorProxy
+	for dl := time.Now().Add(5 * time.Second); time.Now().Before(dl); {
+		_, prRaw := doJSON(t, cli, http.MethodGet, ts.URL+"/api/v1/nodes/"+enr.NodeID+"/proxies", "", sessCookie, "", nil)
+		var list []model.HubMirrorProxy
+		_ = json.Unmarshal(prRaw, &list)
+		for _, p := range list {
+			if p.Port == 61900 && p.VPNState == model.VPNStateOnline && p.ExitIP == "104.28.100.11" {
+				warpProxy = p
+			}
+		}
+		if warpProxy.Port == 61900 {
+			break
+		}
+		time.Sleep(60 * time.Millisecond)
+	}
+	if warpProxy.Port != 61900 || warpProxy.VPNProvider != model.VPNProviderWARP {
+		t.Fatalf("WARP proxy did not reach online with exit IP 104.28.100.11: %+v", warpProxy)
+	}
+
+	// Verify 1-click WARP identity refresh updates client_id!
+	oldClientID := warpAcc.Meta["client_id"]
+	respRef, rawRef := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/vpn/accounts/"+warpAcc.ID+"/refresh", "", sessCookie, csrf, nil)
+	if respRef.StatusCode != http.StatusOK {
+		t.Fatalf("refresh warp credentials failed: %d %s", respRef.StatusCode, string(rawRef))
+	}
+	var refreshedAcc model.VPNAccount
+	_ = json.Unmarshal(rawRef, &refreshedAcc)
+	if refreshedAcc.Meta["client_id"] == "" || refreshedAcc.Meta["client_id"] == oldClientID {
+		t.Fatalf("expected refreshed WARP client_id to change (old=%s, new=%s)", oldClientID, refreshedAcc.Meta["client_id"])
+	}
+
+	// 5. MicroWARP Sidecar validation: reject non-loopback address (SSRF guard)
+	respBadMW, _ := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/vpn/accounts", "", sessCookie, csrf, map[string]any{
+		"name":                 "bad-mw",
+		"provider":             "microwarp",
+		"microwarp_socks_addr": "8.8.8.8:1080",
+	})
+	if respBadMW.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting non-loopback microwarp_socks_addr, got %d", respBadMW.StatusCode)
+	}
+
+	// Create valid MicroWARP Sidecar account pointing to our local loopback mock SOCKS5
+	respMW, rawMW := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/vpn/accounts", "", sessCookie, csrf, map[string]any{
+		"name":                 "mw-local-1",
+		"provider":             "microwarp",
+		"max_concurrent":       50,
+		"microwarp_socks_addr": mwLn.Addr().String(),
+		"microwarp_protocol":   "masque",
+	})
+	if respMW.StatusCode != http.StatusCreated {
+		t.Fatalf("create microwarp account failed: %d %s", respMW.StatusCode, string(rawMW))
+	}
+	var mwAcc model.VPNAccount
+	_ = json.Unmarshal(rawMW, &mwAcc)
+
+	respMWL, rawMWL := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/vpn/accounts/"+mwAcc.ID+"/leases", "", sessCookie, csrf, map[string]any{
+		"node_id": enr.NodeID, "seat_budget": 10,
+	})
+	if respMWL.StatusCode != http.StatusCreated {
+		t.Fatalf("lease microwarp failed: %d %s", respMWL.StatusCode, string(rawMWL))
+	}
+	var mwLease model.VPNAccountLease
+	_ = json.Unmarshal(rawMWL, &mwLease)
+
+	// Record sing-box process starts BEFORE creating MicroWARP port 61901!
+	_, _, startedBeforeMW := runner.Stats()
+
+	respMWCr, rawMWCr := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+enr.NodeID+"/vpn/proxies", "", sessCookie, csrf, model.CreateVPNProxyRequest{
+		Port:     61901,
+		Protocol: model.ProtoMixed,
+		Username: "mwuser",
+		Password: "mwpass",
+		LeaseID:  mwLease.ID,
+	})
+	if respMWCr.StatusCode != http.StatusCreated {
+		t.Fatalf("create microwarp proxy failed: %d %s", respMWCr.StatusCode, string(rawMWCr))
+	}
+
+	// Wait for MicroWARP port 61901 online with exit IP 104.28.200.77
+	var mwProxy model.HubMirrorProxy
+	for dl := time.Now().Add(5 * time.Second); time.Now().Before(dl); {
+		_, prRaw := doJSON(t, cli, http.MethodGet, ts.URL+"/api/v1/nodes/"+enr.NodeID+"/proxies", "", sessCookie, "", nil)
+		var list []model.HubMirrorProxy
+		_ = json.Unmarshal(prRaw, &list)
+		for _, p := range list {
+			if p.Port == 61901 && p.VPNState == model.VPNStateOnline && p.ExitIP == "104.28.200.77" {
+				mwProxy = p
+			}
+		}
+		if mwProxy.Port == 61901 {
+			break
+		}
+		time.Sleep(60 * time.Millisecond)
+	}
+	if mwProxy.Port != 61901 || mwProxy.VPNProvider != model.VPNProviderMicroWARP {
+		t.Fatalf("MicroWARP proxy did not reach online with exit IP 104.28.200.77: %+v", mwProxy)
+	}
+
+	// CRITICAL INVARIANT: MicroWARP MUST spawn 0 sing-box processes!
+	_, _, startedAfterMW := runner.Stats()
+	if startedAfterMW != startedBeforeMW {
+		t.Fatalf("expected 0 sing-box processes spawned for microwarp, got +%d", startedAfterMW-startedBeforeMW)
+	}
+
+	// Verify real HTTP proxy client traffic tunnels through port 61901 -> ChainDialer -> local MicroWARP SOCKS5 (ATYP=0x03)!
+	mwConn, err := net.DialTimeout("tcp4", "127.0.0.1:61901", 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial microwarp proxy port 61901: %v", err)
+	}
+	mwAuth := base64.StdEncoding.EncodeToString([]byte("mwuser:mwpass"))
+	_, _ = fmt.Fprintf(mwConn, "GET http://microwarp-check.example.com/ok HTTP/1.1\r\nHost: microwarp-check.example.com\r\nProxy-Authorization: Basic %s\r\nConnection: close\r\n\r\n", mwAuth)
+	_ = mwConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	mwResp, _ := io.ReadAll(mwConn)
+	_ = mwConn.Close()
+	if !strings.Contains(string(mwResp), "104.28.200.77") || !strings.Contains(string(mwResp), `"host":"microwarp-check.example.com"`) {
+		t.Fatalf("expected tunneled MicroWARP response with exit IP 104.28.200.77 and ATYP=0x03 host, got: %s", string(mwResp))
 	}
 }
