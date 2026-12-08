@@ -11,16 +11,20 @@ import (
 	"time"
 )
 
-// UpstreamTarget specifies a local sing-box SOCKS5 inbound that a VPN-backed port chains through.
+// UpstreamTarget specifies an upstream VPN transport that a VPN-backed port chains through.
+// When DialContext is set, ChainDialer dials host:port directly through an in-process VPN tunnel
+// (e.g. Pure-Go WireGuard + netstack with 0 sing-box child processes).
+// Otherwise Addr (+ optional Username/Password) points to a loopback SOCKS5 server (sing-box / MicroWARP sidecar).
 type UpstreamTarget struct {
-	Addr     string // e.g. "127.66.0.1:19080"
-	Username string // random per-process auth (M2)
-	Password string
+	Addr        string // e.g. "127.66.0.1:19080"
+	Username    string // random per-process auth (M2)
+	Password    string
+	DialContext func(ctx context.Context, host string, port int) (net.Conn, error)
 }
 
-// ChainDialer dials an upstream loopback SOCKS5 server (sing-box) WITHOUT ever resolving
-// domain names on the VPS host (ATYP=0x03 — prevents DNS leaks, C1). It still enforces
-// port-25 blocking and SSRF checks on literal IP destinations before chaining.
+// ChainDialer dials an upstream VPN transport WITHOUT ever resolving domain names on the VPS host
+// (ATYP=0x03 for SOCKS5 upstreams, or in-tunnel DNS for DialContext upstreams — prevents DNS leaks, C1).
+// It still enforces port-25 blocking and SSRF checks on literal IP destinations before chaining.
 type ChainDialer struct {
 	SSRF           *SSRFGuard
 	ConnectTimeout time.Duration
@@ -39,10 +43,10 @@ func NewChainDialer(ssrf *SSRFGuard) *ChainDialer {
 	}
 }
 
-// DialThrough connects to upstream.Addr and performs SOCKS5 CONNECT forwarding host:port.
-// Hostnames are sent verbatim with ATYP=0x03 so DNS resolves strictly inside the VPN tunnel.
+// DialThrough connects through upstream (either via in-process DialContext or loopback SOCKS5 CONNECT).
+// Hostnames are passed verbatim so DNS resolves strictly inside the VPN tunnel.
 func (d *ChainDialer) DialThrough(ctx context.Context, upstream *UpstreamTarget, host string, port int) (net.Conn, error) {
-	if upstream == nil || upstream.Addr == "" {
+	if upstream == nil || (upstream.DialContext == nil && upstream.Addr == "") {
 		return nil, errors.New("vpn upstream is not ready")
 	}
 	if port < 1 || port > 65535 {
@@ -52,8 +56,8 @@ func (d *ChainDialer) DialThrough(ctx context.Context, upstream *UpstreamTarget,
 		return nil, errors.New("empty destination host")
 	}
 
-	// Pre-check port 25 and literal IP SSRF before forwarding to sing-box (C1).
-	// Notice: hostnames are NOT resolved here — sing-box resolves them inside the tunnel and enforces C4 ip_is_private!
+	// Pre-check port 25 and literal IP SSRF before forwarding into the VPN tunnel (C1).
+	// Notice: hostnames are NOT resolved here — the tunnel resolves them inside the VPN and enforces C4 ip_is_private!
 	if d.SSRF != nil {
 		d.SSRF.mu.RLock()
 		block25 := d.SSRF.blockPort25
@@ -66,6 +70,10 @@ func (d *ChainDialer) DialThrough(ctx context.Context, upstream *UpstreamTarget,
 				return nil, err
 			}
 		}
+	}
+
+	if upstream.DialContext != nil {
+		return upstream.DialContext(ctx, host, port)
 	}
 
 	dialer := &net.Dialer{

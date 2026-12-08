@@ -357,7 +357,7 @@ export const VPNAccountsView: React.FC = () => {
                           : a.provider === 'surfshark'
                           ? `${a.meta?.key_hint || 'wireguard'} · ${a.meta?.address || '10.14.0.2/16'}`
                           : a.provider === 'warp'
-                          ? `${a.meta?.account_type || 'free'}${a.meta?.client_id ? ' · id ' + a.meta.client_id : ''}${a.meta?.endpoint ? ' · ' + a.meta.endpoint : ''}`
+                          ? `${a.meta?.account_type || 'free'}${a.meta?.client_id ? ' · id ' + a.meta.client_id : ''}${a.meta?.endpoint ? ' · ' + a.meta.endpoint : ''} · in-process (0 sing-box)`
                           : a.provider === 'microwarp'
                           ? `${(a.meta?.protocol || 'wg').toUpperCase()} · ${a.meta?.socks_addr || '127.0.0.1:1080'} · 0 sing-box`
                           : a.meta?.country
@@ -772,7 +772,7 @@ export const VPNAccountsView: React.FC = () => {
                     </div>
                   )}
                   <p className="text-[11px] text-slate-400">
-                    Chạy thuần userspace qua <code>sing-box 1.14.2</code> (<strong>không cần Docker / CAP_NET_ADMIN</strong>), hỗ trợ tự ngắt VPN khi rảnh (15p) + Wake-on-Demand và làm mới danh tính 1-click.
+                    Chạy <strong>Pure-Go WireGuard in-process</strong> trực tiếp trong <code>v6node-vpn</code> (<strong>0 tiến trình sing-box</strong>, ~1–3MB RAM/port, <strong>không cần Docker / CAP_NET_ADMIN</strong>), phân giải DNS &amp; lọc SSRF hoàn toàn trong tunnel, hỗ trợ tự ngắt khi rảnh (15p) + Wake-on-Demand và làm mới danh tính 1-click.
                   </p>
                 </div>
               ) : provider === 'microwarp' ? (

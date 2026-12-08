@@ -28,6 +28,7 @@ import (
 	"v6node/internal/vpnbackend/providers/hma"
 	"v6node/internal/vpnbackend/providers/nordvpn"
 	"v6node/internal/vpnbackend/providers/surfshark"
+	"v6node/internal/vpnbackend/providers/warp"
 	"v6node/internal/vpnbackend/providers/zoogvpn"
 )
 
@@ -1580,9 +1581,41 @@ func TestHubWARPAndMicroWARPE2E(t *testing.T) {
 	_ = json.Unmarshal(rawTok, &tokResp)
 
 	runner := &fakeSingBoxRunner{
-		serverToExitIP: map[string]string{
-			"162.159.192.1": "104.28.100.11",
-		},
+		serverToExitIP: map[string]string{},
+	}
+	var warpNativeStarts atomic.Int32
+	warpNativeStarter := func(_ context.Context, cfg warp.NativeTunnelConfig) (vpnbackend.TunnelProcess, *proxyengine.UpstreamTarget, error) {
+		if cfg.Secret == nil || len(cfg.Secret.Reserved) != 3 {
+			return nil, nil, fmt.Errorf("invalid warp secret passed to native starter")
+		}
+		if cfg.SSRF == nil {
+			return nil, nil, fmt.Errorf("missing SSRFGuard on native warp starter")
+		}
+		warpNativeStarts.Add(1)
+		doneCh := make(chan error, 1)
+		var stopOnce sync.Once
+		proc := &fakeDirectProc{done: doneCh, stopOnce: &stopOnce}
+		up := &proxyengine.UpstreamTarget{
+			DialContext: func(_ context.Context, host string, _ int) (net.Conn, error) {
+				c1, c2 := net.Pipe()
+				go func() {
+					defer c2.Close()
+					req, rerr := http.ReadRequest(bufio.NewReader(c2))
+					if rerr != nil {
+						return
+					}
+					_ = req.Body.Close()
+					if strings.Contains(req.URL.Path, "generate_204") {
+						_, _ = io.WriteString(c2, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+						return
+					}
+					body := fmt.Sprintf(`{"ip":"104.28.100.11","country_iso":"CF","host":%q}`, host)
+					_, _ = fmt.Fprintf(c2, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+				}()
+				return c1, nil
+			},
+		}
+		return proc, up, nil
 	}
 	prober := vpnbackend.NewProber(proxyengine.NewSSRFGuard(true))
 	prober.Connectivity = "http://connectivity.example.com/generate_204"
@@ -1590,18 +1623,19 @@ func TestHubWARPAndMicroWARPE2E(t *testing.T) {
 
 	vpnDir := t.TempDir()
 	vpnAgent, err := agent.NewVPNService(ctx, agent.VPNConfig{
-		DataDir:          vpnDir,
-		ListenHost:       "127.0.0.1",
-		PortStart:        61900,
-		MaxProxies:       10,
-		GraceDrainSec:    1,
-		ProcessRunner:    runner,
-		Prober:           prober,
-		StartQueue:       vpnbackend.NewStartQueue(4, 0, 0),
-		HealthInterval:   5 * time.Second,
-		StartupTimeout:   5 * time.Second,
-		MemAvailFn:       func() int64 { return 512 },
-		SkipVersionCheck: true,
+		DataDir:           vpnDir,
+		ListenHost:        "127.0.0.1",
+		PortStart:         61900,
+		MaxProxies:        10,
+		GraceDrainSec:     1,
+		ProcessRunner:     runner,
+		WARPNativeStarter: warpNativeStarter,
+		Prober:            prober,
+		StartQueue:        vpnbackend.NewStartQueue(4, 0, 0),
+		HealthInterval:    5 * time.Second,
+		StartupTimeout:    5 * time.Second,
+		MemAvailFn:        func() int64 { return 512 },
+		SkipVersionCheck:  true,
 	})
 	if err != nil {
 		t.Fatalf("NewVPNService: %v", err)
@@ -1650,6 +1684,7 @@ func TestHubWARPAndMicroWARPE2E(t *testing.T) {
 		Username: "warpuser",
 		Password: "warppass",
 		LeaseID:  warpLease.ID,
+		ServerIP: "162.159.192.1:2408", // also exercises validateServerIPForLease for warp!
 	})
 	if respWCr.StatusCode != http.StatusCreated {
 		t.Fatalf("create warp proxy failed: %d %s", respWCr.StatusCode, string(rawWCr))
@@ -1673,6 +1708,28 @@ func TestHubWARPAndMicroWARPE2E(t *testing.T) {
 	}
 	if warpProxy.Port != 61900 || warpProxy.VPNProvider != model.VPNProviderWARP {
 		t.Fatalf("WARP proxy did not reach online with exit IP 104.28.100.11: %+v", warpProxy)
+	}
+
+	// CRITICAL INVARIANT: Native Cloudflare WARP MUST run in-process with 0 sing-box child processes!
+	if _, _, startedAfterWarp := runner.Stats(); startedAfterWarp != 0 {
+		t.Fatalf("expected 0 sing-box processes spawned for native warp, got %d", startedAfterWarp)
+	}
+	if warpNativeStarts.Load() == 0 {
+		t.Fatalf("expected in-process WARP native starter to be invoked")
+	}
+
+	// Verify real HTTP proxy client traffic tunnels through port 61900 -> ChainDialer -> in-process WARP DialContext!
+	wConn, err := net.DialTimeout("tcp4", "127.0.0.1:61900", 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial native warp proxy port 61900: %v", err)
+	}
+	wAuth := base64.StdEncoding.EncodeToString([]byte("warpuser:warppass"))
+	_, _ = fmt.Fprintf(wConn, "GET http://warp-native.example.com/ok HTTP/1.1\r\nHost: warp-native.example.com\r\nProxy-Authorization: Basic %s\r\nConnection: close\r\n\r\n", wAuth)
+	_ = wConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	wResp, _ := io.ReadAll(wConn)
+	_ = wConn.Close()
+	if !strings.Contains(string(wResp), "104.28.100.11") || !strings.Contains(string(wResp), `"host":"warp-native.example.com"`) {
+		t.Fatalf("expected tunneled native WARP response with exit IP 104.28.100.11, got: %s", string(wResp))
 	}
 
 	// Verify 1-click WARP identity refresh updates client_id!
@@ -1773,4 +1830,17 @@ func TestHubWARPAndMicroWARPE2E(t *testing.T) {
 	if !strings.Contains(string(mwResp), "104.28.200.77") || !strings.Contains(string(mwResp), `"host":"microwarp-check.example.com"`) {
 		t.Fatalf("expected tunneled MicroWARP response with exit IP 104.28.200.77 and ATYP=0x03 host, got: %s", string(mwResp))
 	}
+}
+
+type fakeDirectProc struct {
+	done     chan error
+	stopOnce *sync.Once
+}
+
+func (p *fakeDirectProc) PID() int           { return 0 }
+func (p *fakeDirectProc) Wait() <-chan error { return p.done }
+func (p *fakeDirectProc) Logs() []string     { return nil }
+func (p *fakeDirectProc) Stop() error {
+	p.stopOnce.Do(func() { close(p.done) })
+	return nil
 }

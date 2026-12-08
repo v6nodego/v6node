@@ -81,6 +81,7 @@ type VPNConfig struct {
 
 	// Optional dependency overrides (mainly for tests & mock dev mode).
 	ProcessRunner     vpnbackend.ProcessRunner
+	WARPNativeStarter func(ctx context.Context, cfg warp.NativeTunnelConfig) (vpnbackend.TunnelProcess, *proxyengine.UpstreamTarget, error)
 	Prober            *vpnbackend.Prober
 	NordCatalog       *nordvpn.Catalog
 	HMACatalog        *hma.Catalog
@@ -1629,12 +1630,14 @@ func (s *VPNService) startAndVerifySlot(ctx context.Context, p model.Proxy, leas
 	var (
 		proc     vpnbackend.TunnelProcess
 		upstream *proxyengine.UpstreamTarget
+		err      error
 	)
-	if lease.Provider == model.VPNProviderMicroWARP {
+	switch lease.Provider {
+	case model.VPNProviderMicroWARP:
 		// MicroWARP direct sidecar mode: chain directly to local SOCKS5 (Kernel WG / MASQUE) with 0 sing-box processes!
-		sec, err := microwarp.DecodeMicroWARPSecret(lease.DerivedSecretJSON)
-		if err != nil {
-			return nil, vpnbackend.ProbeResult{}, false, err
+		sec, derr := microwarp.DecodeMicroWARPSecret(lease.DerivedSecretJSON)
+		if derr != nil {
+			return nil, vpnbackend.ProbeResult{}, false, derr
 		}
 		proc = newDirectUpstreamProcess()
 		upstream = &proxyengine.UpstreamTarget{
@@ -1642,23 +1645,11 @@ func (s *VPNService) startAndVerifySlot(ctx context.Context, p model.Proxy, leas
 			Username: sec.Username,
 			Password: sec.Password,
 		}
-	} else {
-		host, lport, err := vpnbackend.LoopbackForSlot(p.Port, green)
-		if err != nil {
-			return nil, vpnbackend.ProbeResult{}, false, err
-		}
-		authUser, err := auth.RandomAlnum(16)
-		if err != nil {
-			return nil, vpnbackend.ProbeResult{}, false, err
-		}
-		authPass, err := auth.RandomAlnum(16)
-		if err != nil {
-			return nil, vpnbackend.ProbeResult{}, false, err
-		}
-
-		ep, err := s.buildEndpointForLease(ctx, lease, p.VPNLocation, serverIP)
-		if err != nil {
-			return nil, vpnbackend.ProbeResult{}, false, err
+	case model.VPNProviderWARP:
+		// Native Cloudflare WARP Pure-Go in-process WireGuard + netstack engine (0 sing-box child processes, ~1-3MB RAM/port!)
+		sec, derr := warp.DecodeWARPSecret(lease.DerivedSecretJSON)
+		if derr != nil {
+			return nil, vpnbackend.ProbeResult{}, false, derr
 		}
 		var extraDenied []string
 		s.ipv4Mu.RLock()
@@ -1666,7 +1657,52 @@ func (s *VPNService) startAndVerifySlot(ctx context.Context, p model.Proxy, leas
 			extraDenied = append(extraDenied, s.ipv4Public)
 		}
 		s.ipv4Mu.RUnlock()
-		cfgJSON, err := vpnbackend.RenderSingBoxConfig(vpnbackend.RenderInput{
+		ntCfg := warp.NativeTunnelConfig{
+			Secret:      sec,
+			ServerAddr:  serverIP,
+			SSRF:        s.ssrf,
+			ExtraDenied: extraDenied,
+		}
+		if s.cfg.WARPNativeStarter != nil {
+			proc, upstream, err = s.cfg.WARPNativeStarter(ctx, ntCfg)
+			if err != nil {
+				return nil, vpnbackend.ProbeResult{}, false, err
+			}
+		} else {
+			nt, nerr := warp.StartNativeTunnel(ntCfg)
+			if nerr != nil {
+				return nil, vpnbackend.ProbeResult{}, false, nerr
+			}
+			proc = nt
+			upstream = &proxyengine.UpstreamTarget{
+				DialContext: nt.DialContext,
+			}
+		}
+	default:
+		host, lport, lerr := vpnbackend.LoopbackForSlot(p.Port, green)
+		if lerr != nil {
+			return nil, vpnbackend.ProbeResult{}, false, lerr
+		}
+		authUser, rerr := auth.RandomAlnum(16)
+		if rerr != nil {
+			return nil, vpnbackend.ProbeResult{}, false, rerr
+		}
+		authPass, rerr := auth.RandomAlnum(16)
+		if rerr != nil {
+			return nil, vpnbackend.ProbeResult{}, false, rerr
+		}
+
+		ep, eerr := s.buildEndpointForLease(ctx, lease, p.VPNLocation, serverIP)
+		if eerr != nil {
+			return nil, vpnbackend.ProbeResult{}, false, eerr
+		}
+		var extraDenied []string
+		s.ipv4Mu.RLock()
+		if s.ipv4Public != "" {
+			extraDenied = append(extraDenied, s.ipv4Public)
+		}
+		s.ipv4Mu.RUnlock()
+		cfgJSON, rerr := vpnbackend.RenderSingBoxConfig(vpnbackend.RenderInput{
 			ListenHost:       host,
 			ListenPort:       lport,
 			AuthUser:         authUser,
@@ -1674,8 +1710,8 @@ func (s *VPNService) startAndVerifySlot(ctx context.Context, p model.Proxy, leas
 			Endpoint:         ep,
 			ExtraDeniedCIDRs: extraDenied,
 		})
-		if err != nil {
-			return nil, vpnbackend.ProbeResult{}, false, err
+		if rerr != nil {
+			return nil, vpnbackend.ProbeResult{}, false, rerr
 		}
 
 		proc, err = s.runner.Start(ctx, cfgJSON)
@@ -1705,6 +1741,9 @@ func (s *VPNService) startAndVerifySlot(ctx context.Context, p model.Proxy, leas
 			isAuth := vpnbackend.IsAuthFailureLog(logs)
 			if exitErr == nil {
 				exitErr = vpnbackend.ErrProcessExitedEarly
+			}
+			if lease.Provider == model.VPNProviderWARP || lease.Provider == model.VPNProviderMicroWARP {
+				return nil, lastProbe, isAuth, fmt.Errorf("vpn tunnel thoát sớm: %w", exitErr)
 			}
 			return nil, lastProbe, isAuth, fmt.Errorf("sing-box thoát sớm: %w", exitErr)
 		default:
@@ -1818,11 +1857,16 @@ func (s *VPNService) rotateOnePort(ctx context.Context, port int, force bool, re
 		}
 	}
 
-	// C3 + M4: Decide Blue/Green vs Stop-Then-Start based on spare seat budget & MemAvailable >= 96 MiB
+	// C3 + M4: Decide Blue/Green vs Stop-Then-Start based on spare seat budget & available RAM.
+	// In-process WARP & direct MicroWARP spawn 0 sing-box child processes, so they need minimal headroom (16 MiB).
 	activeForAcc := s.countActiveProcessesForAccount(lease.AccountID)
 	spareSeats := lease.SeatBudget - activeForAcc
 	memAvail := s.memAvailFn()
-	memOK := memAvail < 0 || memAvail >= s.cfg.MinBlueGreenMemMB
+	minMem := s.cfg.MinBlueGreenMemMB
+	if (lease.Provider == model.VPNProviderWARP || lease.Provider == model.VPNProviderMicroWARP) && minMem > 16 {
+		minMem = 16
+	}
+	memOK := memAvail < 0 || memAvail >= minMem
 	useBlueGreen := oldSlot != nil && spareSeats >= 1 && memOK
 
 	release, err := s.startQueue.Acquire(rotCtx)
@@ -2601,7 +2645,7 @@ func (s *VPNService) validateServerIPForLease(ctx context.Context, lease model.V
 				return fmt.Errorf("server_ip %q bị chặn bởi chính sách SSRF: %w", candidate, serr)
 			}
 		}
-	} else if lease.Provider != model.VPNProviderFile {
+	} else if lease.Provider != model.VPNProviderFile && lease.Provider != model.VPNProviderWARP && lease.Provider != model.VPNProviderMicroWARP {
 		return fmt.Errorf("server_ip %q phải là địa chỉ IP hợp lệ", candidate)
 	}
 
@@ -2681,6 +2725,38 @@ func (s *VPNService) validateServerIPForLease(ctx context.Context, lease model.V
 			}
 		}
 		return fmt.Errorf("server_ip %q không thuộc pool HMA cho vị trí %s", candidate, locKey)
+	case model.VPNProviderWARP:
+		sec, err := warp.DecodeWARPSecret(lease.DerivedSecretJSON)
+		if err != nil {
+			return err
+		}
+		candHost := candidate
+		if h, _, serr := net.SplitHostPort(candidate); serr == nil {
+			candHost = h
+		}
+		if ip, perr := netip.ParseAddr(candHost); perr == nil && s.ssrf != nil {
+			if serr := s.ssrf.CheckAddr(ip.Unmap(), 2408); serr != nil {
+				return fmt.Errorf("server_ip %q bị chặn bởi chính sách SSRF: %w", candidate, serr)
+			}
+		}
+		for _, ep := range sec.Endpoints {
+			if ep == candidate {
+				return nil
+			}
+			if h, _, serr := net.SplitHostPort(ep); serr == nil && h == candidate {
+				return nil
+			}
+		}
+		return fmt.Errorf("server_ip %q không thuộc danh sách endpoint Cloudflare WARP", candidate)
+	case model.VPNProviderMicroWARP:
+		sec, err := microwarp.DecodeMicroWARPSecret(lease.DerivedSecretJSON)
+		if err != nil {
+			return err
+		}
+		if candidate == sec.SocksAddr {
+			return nil
+		}
+		return fmt.Errorf("server_ip %q không khớp địa chỉ MicroWARP sidecar (%s)", candidate, sec.SocksAddr)
 	default:
 		return fmt.Errorf("provider VPN không hỗ trợ: %s", lease.Provider)
 	}
