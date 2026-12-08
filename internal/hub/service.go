@@ -29,12 +29,15 @@ import (
 	"v6node/internal/model"
 	"v6node/internal/netmgr"
 	"v6node/internal/tunnel"
+	"v6node/internal/vpnbackend/providers/expressvpn"
 	"v6node/internal/vpnbackend/providers/hma"
 	"v6node/internal/vpnbackend/providers/nordvpn"
+	"v6node/internal/vpnbackend/providers/surfshark"
+	"v6node/internal/vpnbackend/providers/zoogvpn"
 )
 
 // HubVersion is stamped at build time via -ldflags "-X v6node/internal/hub.HubVersion=v1.x.y".
-var HubVersion = "1.0.0"
+var HubVersion = "1.2.0"
 
 // Config configures the Central Hub server.
 type Config struct {
@@ -54,6 +57,9 @@ type Config struct {
 	NordSvcURL       string
 	HMACatalog       *hma.Catalog
 	HMAEndpoints     hma.Endpoints
+	ExpressCatalog   *expressvpn.Catalog
+	ZoogCatalog      *zoogvpn.Catalog
+	SurfsharkCatalog *surfshark.Catalog
 	Logger           *slog.Logger
 }
 
@@ -69,9 +75,12 @@ type Service struct {
 	repo    *db.HubRepo
 	cipher      *auth.CipherBox
 	dnsCli      cloudflare.DNSClient
-	broker      *tunnel.HubBroker
-	nordCatalog *nordvpn.Catalog
-	hmaCatalog  *hma.Catalog
+	broker           *tunnel.HubBroker
+	nordCatalog      *nordvpn.Catalog
+	hmaCatalog       *hma.Catalog
+	expressCatalog   *expressvpn.Catalog
+	zoogCatalog      *zoogvpn.Catalog
+	surfsharkCatalog *surfshark.Catalog
 
 	// In-memory runtime stats cache (M6: never churn SQLite for connection/byte counters)
 	statsMu sync.RWMutex
@@ -158,15 +167,30 @@ func NewService(cfg Config) (*Service, error) {
 	if hmaCat == nil {
 		hmaCat = hma.NewCatalog(filepath.Join(cfg.DataDir, "hma-catalog.json"), hma.NewClient(nil, cfg.HMAEndpoints))
 	}
+	expressCat := cfg.ExpressCatalog
+	if expressCat == nil {
+		expressCat = expressvpn.NewCatalog()
+	}
+	zoogCat := cfg.ZoogCatalog
+	if zoogCat == nil {
+		zoogCat = zoogvpn.NewCatalog()
+	}
+	surfCat := cfg.SurfsharkCatalog
+	if surfCat == nil {
+		surfCat = surfshark.NewCatalog(filepath.Join(cfg.DataDir, "surfshark-clusters.json"), nil)
+	}
 
 	s := &Service{
-		cfg:           cfg,
-		logger:        cfg.Logger,
-		repo:          repo,
-		cipher:        cipher,
-		dnsCli:        cfg.DNSClient,
-		nordCatalog:   nordCat,
-		hmaCatalog:    hmaCat,
+		cfg:              cfg,
+		logger:           cfg.Logger,
+		repo:             repo,
+		cipher:           cipher,
+		dnsCli:           cfg.DNSClient,
+		nordCatalog:      nordCat,
+		hmaCatalog:       hmaCat,
+		expressCatalog:   expressCat,
+		zoogCatalog:      zoogCat,
+		surfsharkCatalog: surfCat,
 		stats:         make(map[string]*nodeStatsBucket),
 		revConds:      make(map[string]*sync.Cond),
 		revLatest:     make(map[string]int64),

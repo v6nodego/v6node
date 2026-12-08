@@ -1,7 +1,7 @@
 # Kế hoạch Triển khai Tích hợp `proxy-farm` vào `v6node` — VPN Geo-IPv4 Backend (v1)
 
 > **Bản sao lưu trong repo**: [docs/plans/002-vpn-backend-integration-v1.md](file:///d:/Developer/projects/v6node/docs/plans/002-vpn-backend-integration-v1.md)  
-> **Trạng thái**: Bản chốt kiến trúc v1 (đã qua vòng phản biện mã nguồn độc lập bởi **Claude Opus 5.5 (High)** — khắc phục toàn bộ `C1–C4`, `H1–H6`, `M1–M9` và chốt tách service `v6node-vpn.service`).
+> **Trạng thái**: **Đã triển khai đầy đủ (`v1.1.0` → `v1.2.0`)** — hoàn thành toàn bộ v1 (`file`, `nordvpn`, `v6node-vpn.service`, `ChainDialer`, C1–C4 / H1–H6 / M1–M9) và v1.1 (`hma` `se-platform` + làm mới credentials thủ công, `expressvpn`, `zoogvpn`, `surfshark`, khôi phục VPN node `--restore-from-hub`, nhóm VPS theo `host_id` trên Dashboard). Tất cả 6 provider đều được kiểm chứng bằng `sing-box 1.14.2 check -c stdin` thật.
 
 ---
 

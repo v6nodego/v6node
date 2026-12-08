@@ -401,8 +401,14 @@ func (s *Service) Handler() http.Handler {
 		if apiURL == "" {
 			apiURL = "https://api.domain.com"
 		}
-		cmd := fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo HUB_URL=%s RESTORE_FROM_HUB=%s RESTORE_TOKEN=%s bash",
-			apiURL, node.ID, tok)
+		var cmd string
+		if node.NodeKind == model.NodeKindVPN {
+			cmd = fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo VPN_ONLY=1 HUB_URL=%s RESTORE_FROM_HUB=%s RESTORE_TOKEN=%s bash",
+				apiURL, node.ID, tok)
+		} else {
+			cmd = fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo HUB_URL=%s RESTORE_FROM_HUB=%s RESTORE_TOKEN=%s bash",
+				apiURL, node.ID, tok)
+		}
 		writeJSON(w, http.StatusCreated, map[string]any{
 			"node_id":       node.ID,
 			"restore_token": tok,
@@ -581,6 +587,15 @@ func (s *Service) Handler() http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+	}))
+
+	mux.HandleFunc("POST /api/v1/vpn/accounts/{id}/refresh", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		acc, err := s.RefreshVPNAccountCredentials(r.Context(), r.PathValue("id"))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, acc)
 	}))
 
 	mux.HandleFunc("GET /api/v1/vpn/accounts/{id}/locations", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {

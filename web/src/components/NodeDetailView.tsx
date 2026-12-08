@@ -1190,7 +1190,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
             {vpnLeases.length === 0 ? (
               <div className="space-y-4">
                 <p className="text-sm text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg p-3">
-                  VPN Node này chưa được cấp Lease nào. Hãy vào mục <strong>Tài khoản VPN</strong> ở menu trái để thêm tài khoản NordVPN / file <code>.conf/.ovpn</code> và bấm <strong>Cấp Lease</strong> cho node này.
+                  VPN Node này chưa được cấp Lease nào. Hãy vào mục <strong>Tài khoản VPN</strong> ở menu trái để thêm tài khoản HMA / NordVPN / ExpressVPN / ZoogVPN / Surfshark / file <code>.conf/.ovpn</code> và bấm <strong>Cấp Lease</strong> cho node này.
                 </p>
                 <div className="flex justify-end">
                   <button
@@ -1380,7 +1380,9 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
           <div className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4">
             <h3 className="text-lg font-bold text-white">Khôi phục Node sang VPS mới (--restore-from-hub)</h3>
             <p className="text-xs text-slate-400">
-              Restore Token dùng 1 lần (hết hạn 1 giờ). Nếu VPS mới có prefix /64 khác, v6node giữ nguyên toàn bộ port + user:pass và tự sinh lại IPv6 trong prefix mới.
+              {isVPN
+                ? 'Restore Token dùng 1 lần (hết hạn 1 giờ). Khi chạy trên VPS mới (VPN_ONLY=1), v6node-vpn sẽ giữ nguyên toàn bộ port + user:pass VPN, tự nhận lại lease từ Hub và bật lại các tunnel.'
+                : 'Restore Token dùng 1 lần (hết hạn 1 giờ). Nếu VPS mới có prefix /64 khác, v6node giữ nguyên toàn bộ port + user:pass và tự sinh lại IPv6 trong prefix mới.'}
             </p>
             <pre className="rounded-lg bg-slate-950 border border-slate-800 p-3 text-xs text-amber-300 whitespace-pre-wrap">
               {restoreInfo.command}

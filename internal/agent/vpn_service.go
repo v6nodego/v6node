@@ -33,9 +33,12 @@ import (
 	"v6node/internal/proxyengine"
 	"v6node/internal/tunnel"
 	"v6node/internal/vpnbackend"
+	"v6node/internal/vpnbackend/providers/expressvpn"
 	fileprovider "v6node/internal/vpnbackend/providers/file"
 	"v6node/internal/vpnbackend/providers/hma"
 	"v6node/internal/vpnbackend/providers/nordvpn"
+	"v6node/internal/vpnbackend/providers/surfshark"
+	"v6node/internal/vpnbackend/providers/zoogvpn"
 )
 
 // DefaultVPNSocketPath returns the default local control socket path for v6node-vpn.service.
@@ -78,6 +81,9 @@ type VPNConfig struct {
 	Prober            *vpnbackend.Prober
 	NordCatalog       *nordvpn.Catalog
 	HMACatalog        *hma.Catalog
+	ExpressCatalog    *expressvpn.Catalog
+	ZoogCatalog       *zoogvpn.Catalog
+	SurfsharkCatalog  *surfshark.Catalog
 	StartQueue        *vpnbackend.StartQueue
 	HealthInterval    time.Duration
 	StartupTimeout    time.Duration
@@ -122,9 +128,12 @@ type VPNService struct {
 	engine         *proxyengine.Engine
 	runner         vpnbackend.ProcessRunner
 	prober         *vpnbackend.Prober
-	nordCatalog    *nordvpn.Catalog
-	hmaCatalog     *hma.Catalog
-	startQueue     *vpnbackend.StartQueue
+	nordCatalog      *nordvpn.Catalog
+	hmaCatalog       *hma.Catalog
+	expressCatalog   *expressvpn.Catalog
+	zoogCatalog      *zoogvpn.Catalog
+	surfsharkCatalog *surfshark.Catalog
+	startQueue       *vpnbackend.StartQueue
 	singBoxVersion string
 	memAvailFn     func() int64
 
@@ -272,6 +281,18 @@ func NewVPNService(ctx context.Context, cfg VPNConfig) (*VPNService, error) {
 	if hmaCat == nil {
 		hmaCat = hma.NewCatalog(filepath.Join(cfg.DataDir, "hma-catalog.json"), nil)
 	}
+	expressCat := cfg.ExpressCatalog
+	if expressCat == nil {
+		expressCat = expressvpn.NewCatalog()
+	}
+	zoogCat := cfg.ZoogCatalog
+	if zoogCat == nil {
+		zoogCat = zoogvpn.NewCatalog()
+	}
+	surfCat := cfg.SurfsharkCatalog
+	if surfCat == nil {
+		surfCat = surfshark.NewCatalog(filepath.Join(cfg.DataDir, "surfshark-clusters.json"), nil)
+	}
 	sq := cfg.StartQueue
 	if sq == nil {
 		sq = vpnbackend.NewStartQueue(3, 2*time.Second, 5*time.Second)
@@ -300,9 +321,12 @@ func NewVPNService(ctx context.Context, cfg VPNConfig) (*VPNService, error) {
 		engine:         eng,
 		runner:         runner,
 		prober:         prober,
-		nordCatalog:    catalog,
-		hmaCatalog:     hmaCat,
-		startQueue:     sq,
+		nordCatalog:      catalog,
+		hmaCatalog:       hmaCat,
+		expressCatalog:   expressCat,
+		zoogCatalog:      zoogCat,
+		surfsharkCatalog: surfCat,
+		startQueue:       sq,
 		singBoxVersion: sbVer,
 		memAvailFn:     memFn,
 		pubKey:         pub,
@@ -685,6 +709,16 @@ func (s *VPNService) ListLocationsForLease(ctx context.Context, leaseID string) 
 				continue
 			}
 			locs, err := s.hmaCatalog.ModelLocations(ctx, sec.TenantID)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, locs...)
+		case model.VPNProviderExpressVPN:
+			out = append(out, s.expressCatalog.ModelLocations()...)
+		case model.VPNProviderZoogVPN:
+			out = append(out, s.zoogCatalog.ModelLocations()...)
+		case model.VPNProviderSurfshark:
+			locs, err := s.surfsharkCatalog.ModelLocations(ctx)
 			if err != nil {
 				return nil, err
 			}
@@ -1232,7 +1266,7 @@ func (s *VPNService) portSupervisorLoop(ctx context.Context, port int) {
 			}
 			// Mark server cooldown and rotate to another server on next attempt
 			_ = s.repo.MarkVPNServerHealth(ctx, lease.AccountID, srvIP, "cooldown", startErr.Error(), 10*time.Minute)
-			if lease.Provider == model.VPNProviderNordVPN || lease.Provider == model.VPNProviderHMA {
+			if lease.Provider != model.VPNProviderFile {
 				if alt, err := s.pickServerForLease(ctx, *lease, p.VPNLocation, s.activeServersForAccount(lease.AccountID, port)); err == nil {
 					p.VPNServerIP = alt
 					_, _ = s.repo.UpsertProxy(ctx, *p)
@@ -1389,7 +1423,7 @@ func (s *VPNService) startAndVerifySlot(ctx context.Context, p model.Proxy, leas
 		return nil, vpnbackend.ProbeResult{}, false, err
 	}
 
-	ep, err := s.buildEndpointForLease(ctx, lease, serverIP)
+	ep, err := s.buildEndpointForLease(ctx, lease, p.VPNLocation, serverIP)
 	if err != nil {
 		return nil, vpnbackend.ProbeResult{}, false, err
 	}
@@ -1807,12 +1841,63 @@ func (s *VPNService) pickServerForLease(ctx context.Context, lease model.VPNAcco
 		topN := min(3, len(pool))
 		return pool[rand.IntN(topN)], nil
 
+	case model.VPNProviderExpressVPN:
+		ips, err := s.expressCatalog.ResolveServerIPs(ctx, locKey)
+		if err != nil {
+			return "", err
+		}
+		return pickPartitionedIP(ips, lease, locKey, blocked, exclude)
+
+	case model.VPNProviderZoogVPN:
+		ips, err := s.zoogCatalog.ResolveServerIPs(ctx, locKey)
+		if err != nil {
+			return "", err
+		}
+		return pickPartitionedIP(ips, lease, locKey, blocked, exclude)
+
+	case model.VPNProviderSurfshark:
+		ips, err := s.surfsharkCatalog.ResolveServerIPs(ctx, locKey)
+		if err != nil {
+			return "", err
+		}
+		return pickPartitionedIP(ips, lease, locKey, blocked, exclude)
+
 	default:
 		return "", fmt.Errorf("provider VPN không hỗ trợ: %s", lease.Provider)
 	}
 }
 
-func (s *VPNService) buildEndpointForLease(ctx context.Context, lease model.VPNAccountLease, serverIP string) (map[string]any, error) {
+func pickPartitionedIP(ips []string, lease model.VPNAccountLease, locKey string, blocked, exclude map[string]bool) (string, error) {
+	var inPart, fallbackPool []string
+	for _, ip := range ips {
+		if blocked[ip] || exclude[ip] {
+			continue
+		}
+		if vpnbackend.ServerPartitionMatch(ip, lease.PartitionIndex, lease.PartitionTotal) {
+			inPart = append(inPart, ip)
+		} else {
+			fallbackPool = append(fallbackPool, ip)
+		}
+	}
+	pool := inPart
+	if len(pool) == 0 && lease.PartitionTotal <= 1 {
+		pool = fallbackPool
+	}
+	if len(pool) == 0 && len(fallbackPool) > 0 {
+		pool = fallbackPool
+	}
+	if len(pool) == 0 {
+		for _, ip := range ips {
+			if !blocked[ip] {
+				return ip, nil
+			}
+		}
+		return "", fmt.Errorf("%s: hết server IPv4 khả dụng cho %s", lease.Provider, locKey)
+	}
+	return pool[rand.IntN(len(pool))], nil
+}
+
+func (s *VPNService) buildEndpointForLease(ctx context.Context, lease model.VPNAccountLease, locKey, serverIP string) (map[string]any, error) {
 	switch lease.Provider {
 	case model.VPNProviderFile:
 		sec, err := fileprovider.DecodeFileSecret(lease.DerivedSecretJSON)
@@ -1840,6 +1925,24 @@ func (s *VPNService) buildEndpointForLease(ctx context.Context, lease model.VPNA
 			}
 		}
 		return sec.BuildEndpoint(serverIP)
+	case model.VPNProviderExpressVPN:
+		sec, err := expressvpn.DecodeExpressSecret(lease.DerivedSecretJSON)
+		if err != nil {
+			return nil, err
+		}
+		return sec.BuildEndpoint(serverIP)
+	case model.VPNProviderZoogVPN:
+		sec, err := zoogvpn.DecodeZoogSecret(lease.DerivedSecretJSON)
+		if err != nil {
+			return nil, err
+		}
+		return sec.BuildEndpoint(serverIP)
+	case model.VPNProviderSurfshark:
+		sec, err := surfshark.DecodeSurfsharkSecret(lease.DerivedSecretJSON)
+		if err != nil {
+			return nil, err
+		}
+		return s.surfsharkCatalog.BuildEndpoint(ctx, sec, locKey, serverIP)
 	default:
 		return nil, fmt.Errorf("provider không hỗ trợ: %s", lease.Provider)
 	}
@@ -2103,6 +2206,88 @@ func (s *VPNService) Enroll(ctx context.Context, hubURL, token string) (*model.E
 		_ = s.repo.SetMeta(ctx, "max_proxies", strconv.Itoa(out.MaxProxies))
 	}
 	_ = s.StartTunnelIfEnrolled(context.Background())
+	return &out, nil
+}
+
+// RestoreFromHub rebinds a rebuilt VPN VPS to an existing node_id using a single-use Restore Token (F6).
+// Restored VPN ports are bound with kill-switch active (upstream=nil) and automatically brought up
+// once Hub syncs the node's VPN leases over the newly established yamux tunnel.
+func (s *VPNService) RestoreFromHub(ctx context.Context, hubURL, nodeID, restoreToken string) (*model.RestoreNodeResponse, error) {
+	hubURL = strings.TrimRight(strings.TrimSpace(hubURL), "/")
+	if hubURL == "" || nodeID == "" || restoreToken == "" {
+		return nil, errors.New("hub_url, node_id, and restore_token are required")
+	}
+
+	pub, priv, err := auth.RegenerateEd25519Key(filepath.Join(s.cfg.DataDir, "identity.key"))
+	if err != nil {
+		return nil, fmt.Errorf("regenerate ed25519 key: %w", err)
+	}
+	s.pubKey = pub
+	s.privKey = priv
+
+	s.ipv4Mu.RLock()
+	ipv4Pub := s.ipv4Public
+	s.ipv4Mu.RUnlock()
+
+	reqBody := model.RestoreNodeRequest{
+		NodeID:       nodeID,
+		RestoreToken: restoreToken,
+		PublicKeyB64: s.PublicKeyB64(),
+		MachineID:    s.machineID,
+		BootID:       s.bootID,
+		IPv4Public:   ipv4Pub,
+	}
+	b, _ := json.Marshal(reqBody)
+	cli := tunnel.NewTCP4HTTPClient(30*time.Second, s.cfg.InsecureSkipVerify)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, hubURL+"/api/v1/agent/restore", bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := cli.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("vpn restore request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("hub restore failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var out model.RestoreNodeResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, err
+	}
+
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	_ = s.repo.SetMeta(ctx, "node_id", out.NodeID)
+	_ = s.repo.SetMeta(ctx, "name", out.Name)
+	_ = s.repo.SetMeta(ctx, "hub_url", hubURL)
+	if out.PortStart >= 1024 && out.MaxProxies >= 1 {
+		_ = s.repo.SetMeta(ctx, "port_start", strconv.Itoa(out.PortStart))
+		_ = s.repo.SetMeta(ctx, "max_proxies", strconv.Itoa(out.MaxProxies))
+	}
+
+	restored := make([]model.Proxy, 0, len(out.Proxies))
+	sort.Slice(out.Proxies, func(i, j int) bool { return out.Proxies[i].Port < out.Proxies[j].Port })
+	for _, p := range out.Proxies {
+		if p.Backend == "" {
+			p.Backend = model.BackendVPN
+		}
+		if p.Enabled {
+			if err := s.engine.UpsertProxyWithUpstream(p, nil); err != nil {
+				s.logger.Warn("vpn restore bind port failed", "port", p.Port, "err", err)
+			}
+			s.setRuntimeState(p.Port, model.VPNStateStopped, "", "", 0, "đang chờ Hub đồng bộ lease VPN...", nil)
+		}
+		restored = append(restored, p)
+	}
+	if _, err := s.repo.UpsertProxiesBatch(ctx, restored); err != nil {
+		return nil, err
+	}
+	_ = s.StartTunnelIfEnrolled(context.Background())
+	out.Proxies = restored
 	return &out, nil
 }
 
@@ -2526,6 +2711,28 @@ func (s *VPNService) buildMux() *http.ServeMux {
 		writeJSON(w, http.StatusOK, res)
 	})
 
+	mux.HandleFunc("POST /agent/v1/restore", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-V6Node-Source") == "hub" {
+			writeErr(w, http.StatusForbidden, "restore is local only")
+			return
+		}
+		var body struct {
+			HubURL string `json:"hub_url"`
+			NodeID string `json:"node_id"`
+			Token  string `json:"token"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		res, err := s.RestoreFromHub(r.Context(), body.HubURL, body.NodeID, body.Token)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
 	return mux
 }
 
@@ -2554,8 +2761,8 @@ func detectLocalIPv4() string {
 }
 
 func locationCountryCode(locKey string) string {
-	// nordvpn:US-NEW-YORK -> US | hma:US-NY-NYC -> US
-	for _, pfx := range []string{"nordvpn:", "hma:"} {
+	// nordvpn:US-NEW-YORK -> US | hma:US-NY-NYC -> US | expressvpn:US-NEW-YORK -> US | zoogvpn:US-EAST -> US | surfshark:jp-tok -> JP
+	for _, pfx := range []string{"nordvpn:", "hma:", "expressvpn:", "zoogvpn:", "surfshark:"} {
 		if strings.HasPrefix(locKey, pfx) {
 			rest := strings.TrimPrefix(locKey, pfx)
 			if len(rest) == 2 {

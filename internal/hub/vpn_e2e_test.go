@@ -24,8 +24,11 @@ import (
 	"v6node/internal/model"
 	"v6node/internal/proxyengine"
 	"v6node/internal/vpnbackend"
+	"v6node/internal/vpnbackend/providers/expressvpn"
 	"v6node/internal/vpnbackend/providers/hma"
 	"v6node/internal/vpnbackend/providers/nordvpn"
+	"v6node/internal/vpnbackend/providers/surfshark"
+	"v6node/internal/vpnbackend/providers/zoogvpn"
 )
 
 // fakeSingBoxRunner simulates unmodified sing-box 1.14.2 child processes in-process
@@ -910,5 +913,301 @@ func TestHubHMAVPNE2ELifecycle(t *testing.T) {
 	}
 	if pAfter.ExitIP != "203.0.113.82" {
 		t.Fatalf("HMA rotation did not swap to newly discovered IP 203.0.113.82: %+v", pAfter)
+	}
+
+	// Manual HMA credential refresh at Hub -> updates metadata + bumps lease rev + syncs node
+	respRef, rawRef := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/vpn/accounts/"+acc.ID+"/refresh", "", sessCookie, csrf, nil)
+	if respRef.StatusCode != http.StatusOK {
+		t.Fatalf("HMA manual refresh failed: %d %s", respRef.StatusCode, string(rawRef))
+	}
+	var refreshedAcc model.VPNAccount
+	_ = json.Unmarshal(rawRef, &refreshedAcc)
+	if refreshedAcc.Meta["refreshed_at"] == "" {
+		t.Fatalf("expected refreshed_at metadata on refreshed HMA account, got %+v", refreshedAcc.Meta)
+	}
+}
+
+func TestHubMultiProviderAndVPNRestoreE2E(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	const samplePriv = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	const samplePub = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+
+	ssAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"type":"generic","countryCode":"JP","country":"Japan","location":"Tokyo","connectionName":"jp-tok.prod.surfshark.com","pubKey":"` + samplePub + `"}
+		]`))
+	}))
+	defer ssAPI.Close()
+
+	hubDir := t.TempDir()
+	expCatHub := expressvpn.NewCatalog()
+	zoogCatHub := zoogvpn.NewCatalog()
+	ssCatHub := surfshark.NewCatalog(filepath.Join(hubDir, "surfshark.json"), ssAPI.Client())
+	ssCatHub.SetClustersURL(ssAPI.URL)
+
+	hubSvc, err := hub.NewService(hub.Config{
+		DataDir:          hubDir,
+		MasterKeyPath:    filepath.Join(hubDir, "master.key"),
+		AdminUser:        "admin",
+		AdminPass:        "testpass123",
+		ExpressCatalog:   expCatHub,
+		ZoogCatalog:      zoogCatHub,
+		SurfsharkCatalog: ssCatHub,
+	})
+	if err != nil {
+		t.Fatalf("hub NewService: %v", err)
+	}
+	defer hubSvc.Close()
+
+	ts := httptest.NewServer(hubSvc.Handler())
+	defer ts.Close()
+	cli := ts.Client()
+
+	respLogin, rawLogin := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/auth/login", "", nil, "", map[string]string{
+		"username": "admin", "password": "testpass123",
+	})
+	if respLogin.StatusCode != http.StatusOK {
+		t.Fatalf("login failed: %d %s", respLogin.StatusCode, string(rawLogin))
+	}
+	var loginBody struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	_ = json.Unmarshal(rawLogin, &loginBody)
+	csrf := loginBody.CSRFToken
+	var sessCookie *http.Cookie
+	for _, c := range respLogin.Cookies() {
+		if c.Name == "v6node_session" {
+			sessCookie = c
+		}
+	}
+
+	makeVPNAgent := func(dataDir string) (*agent.VPNService, *fakeSingBoxRunner) {
+		runner := &fakeSingBoxRunner{
+			serverToExitIP: map[string]string{
+				"198.51.100.21": "203.0.113.21",
+				"198.51.100.22": "203.0.113.22",
+				"198.51.100.23": "203.0.113.23",
+			},
+		}
+		expCat := expressvpn.NewCatalog()
+		expCat.SetLookupFunc(func(ctx context.Context, host string) ([]string, error) {
+			return []string{"198.51.100.21"}, nil
+		})
+		zoogCat := zoogvpn.NewCatalog()
+		zoogCat.SetLookupFunc(func(ctx context.Context, host string) ([]string, error) {
+			return []string{"198.51.100.22"}, nil
+		})
+		ssCat := surfshark.NewCatalog(filepath.Join(dataDir, "surfshark.json"), ssAPI.Client())
+		ssCat.SetClustersURL(ssAPI.URL)
+		ssCat.SetLookupFunc(func(ctx context.Context, host string) ([]string, error) {
+			return []string{"198.51.100.23"}, nil
+		})
+
+		prober := vpnbackend.NewProber(proxyengine.NewSSRFGuard(true))
+		prober.Connectivity = "http://connectivity.example.com/generate_204"
+		prober.FallbackEchos = []string{"http://ipify.example.com/json"}
+
+		svc, err := agent.NewVPNService(ctx, agent.VPNConfig{
+			DataDir:          dataDir,
+			ListenHost:       "127.0.0.1",
+			PortStart:        61700,
+			MaxProxies:       10,
+			ProcessRunner:    runner,
+			Prober:           prober,
+			ExpressCatalog:   expCat,
+			ZoogCatalog:      zoogCat,
+			SurfsharkCatalog: ssCat,
+			StartQueue:       vpnbackend.NewStartQueue(4, 1*time.Millisecond, 2*time.Millisecond),
+			HealthInterval:   500 * time.Millisecond,
+			StartupTimeout:   5 * time.Second,
+			SkipVersionCheck: true,
+		})
+		if err != nil {
+			t.Fatalf("NewVPNService: %v", err)
+		}
+		return svc, runner
+	}
+
+	vpnDir1 := t.TempDir()
+	vpnSvc1, _ := makeVPNAgent(vpnDir1)
+	closed1 := false
+	defer func() {
+		if !closed1 {
+			vpnSvc1.Close()
+		}
+	}()
+	if err := vpnSvc1.Start(ctx); err != nil {
+		t.Fatalf("vpnSvc1 Start: %v", err)
+	}
+
+	respTok, rawTok := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/enroll-token", "", sessCookie, csrf, map[string]any{
+		"name": "multi-vpn-01", "node_kind": "vpn", "port_start": 61700, "max_proxies": 10,
+	})
+	if respTok.StatusCode != http.StatusCreated {
+		t.Fatalf("enroll-token failed: %d %s", respTok.StatusCode, string(rawTok))
+	}
+	var tok struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(rawTok, &tok)
+	enr, err := vpnSvc1.Enroll(ctx, ts.URL, tok.Token)
+	if err != nil {
+		t.Fatalf("enroll failed: %v", err)
+	}
+	for dl := time.Now().Add(4 * time.Second); time.Now().Before(dl); {
+		if vpnSvc1.Status(ctx).HubConnected {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+
+	// Create ExpressVPN, ZoogVPN, and Surfshark accounts + leases + 1 proxy each
+	cases := []struct {
+		port    int
+		wantIP  string
+		accReq  hub.CreateVPNAccountRequest
+	}{
+		{
+			port:   61700,
+			wantIP: "203.0.113.21",
+			accReq: hub.CreateVPNAccountRequest{
+				Name: "exp-1", Provider: model.VPNProviderExpressVPN,
+				Username: "abcdefgh1234567890abcdef", Password: "exp-manual-password",
+			},
+		},
+		{
+			port:   61701,
+			wantIP: "203.0.113.22",
+			accReq: hub.CreateVPNAccountRequest{
+				Name: "zoog-1", Provider: model.VPNProviderZoogVPN,
+				Username: "zoog@example.com", Password: "zoog-password",
+			},
+		},
+		{
+			port:   61702,
+			wantIP: "203.0.113.23",
+			accReq: hub.CreateVPNAccountRequest{
+				Name: "ss-1", Provider: model.VPNProviderSurfshark,
+				SurfsharkCredential: samplePriv, SurfsharkAddress: "10.64.1.2/16",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		respA, rawA := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/vpn/accounts", "", sessCookie, csrf, tc.accReq)
+		if respA.StatusCode != http.StatusCreated {
+			t.Fatalf("create %s account failed: %d %s", tc.accReq.Provider, respA.StatusCode, string(rawA))
+		}
+		var acc model.VPNAccount
+		_ = json.Unmarshal(rawA, &acc)
+
+		respL, rawL := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/vpn/accounts/"+acc.ID+"/leases", "", sessCookie, csrf, map[string]any{
+			"node_id": enr.NodeID, "seat_budget": 2,
+		})
+		if respL.StatusCode != http.StatusCreated {
+			t.Fatalf("lease %s failed: %d %s", tc.accReq.Provider, respL.StatusCode, string(rawL))
+		}
+		var lease model.VPNAccountLease
+		_ = json.Unmarshal(rawL, &lease)
+
+		_, rawLocs := doJSON(t, cli, http.MethodGet, ts.URL+"/api/v1/vpn/accounts/"+acc.ID+"/locations", "", sessCookie, "", nil)
+		var locs []model.VPNLocation
+		_ = json.Unmarshal(rawLocs, &locs)
+		if len(locs) == 0 {
+			t.Fatalf("expected locations for %s", tc.accReq.Provider)
+		}
+
+		respCr, rawCr := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+enr.NodeID+"/vpn/proxies", "", sessCookie, csrf, model.CreateVPNProxyRequest{
+			Port:        tc.port,
+			Protocol:    model.ProtoMixed,
+			Username:    "u" + strconv.Itoa(tc.port),
+			Password:    "pass" + strconv.Itoa(tc.port),
+			LeaseID:     lease.ID,
+			LocationKey: locs[0].Key,
+		})
+		if respCr.StatusCode != http.StatusCreated {
+			t.Fatalf("create %s proxy failed: %d %s", tc.accReq.Provider, respCr.StatusCode, string(rawCr))
+		}
+	}
+
+	// Wait until all 3 providers reach online with expected exit IPs
+	beforeOnline := false
+	for dl := time.Now().Add(6 * time.Second); time.Now().Before(dl); {
+		_, prRaw := doJSON(t, cli, http.MethodGet, ts.URL+"/api/v1/nodes/"+enr.NodeID+"/proxies", "", sessCookie, "", nil)
+		var list []model.HubMirrorProxy
+		_ = json.Unmarshal(prRaw, &list)
+		okCnt := 0
+		for _, p := range list {
+			if p.VPNState == model.VPNStateOnline && strings.HasPrefix(p.ExitIP, "203.0.113.2") {
+				okCnt++
+			}
+		}
+		if okCnt == 3 {
+			beforeOnline = true
+			break
+		}
+		time.Sleep(60 * time.Millisecond)
+	}
+	if !beforeOnline {
+		t.Fatalf("expected all 3 providers (expressvpn/zoogvpn/surfshark) to reach online before restore: %+v", vpnSvc1.CollectVPNStats(true))
+	}
+	_, prRaw := doJSON(t, cli, http.MethodGet, ts.URL+"/api/v1/nodes/"+enr.NodeID+"/proxies", "", sessCookie, "", nil)
+	var beforeRestore []model.HubMirrorProxy
+	_ = json.Unmarshal(prRaw, &beforeRestore)
+	if len(beforeRestore) != 3 {
+		t.Fatalf("expected 3 online proxies before restore, got %d", len(beforeRestore))
+	}
+
+	// Simulate VPS loss: stop vpnSvc1, issue a single-use Restore Token, and restore onto a brand-new vpnSvc2!
+	vpnSvc1.Close()
+	closed1 = true
+
+	respRT, rawRT := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+enr.NodeID+"/restore-token", "", sessCookie, csrf, nil)
+	if respRT.StatusCode != http.StatusCreated {
+		t.Fatalf("restore-token failed: %d %s", respRT.StatusCode, string(rawRT))
+	}
+	var rtResp struct {
+		RestoreToken string `json:"restore_token"`
+		Command      string `json:"command"`
+	}
+	_ = json.Unmarshal(rawRT, &rtResp)
+	if !strings.Contains(rtResp.Command, "VPN_ONLY=1") {
+		t.Fatalf("expected VPN_ONLY=1 in VPN restore command, got: %s", rtResp.Command)
+	}
+
+	vpnSvc2, _ := makeVPNAgent(t.TempDir())
+	defer vpnSvc2.Close()
+	if err := vpnSvc2.Start(ctx); err != nil {
+		t.Fatalf("vpnSvc2 Start: %v", err)
+	}
+	restored, err := vpnSvc2.RestoreFromHub(ctx, ts.URL, enr.NodeID, rtResp.RestoreToken)
+	if err != nil {
+		t.Fatalf("vpnSvc2 RestoreFromHub failed: %v", err)
+	}
+	if len(restored.Proxies) != 3 {
+		t.Fatalf("expected 3 restored VPN proxies, got %d", len(restored.Proxies))
+	}
+
+	// Wait until Hub pushes leases to vpnSvc2 and all 3 restored tunnels come back online!
+	allOnline := false
+	for dl := time.Now().Add(8 * time.Second); time.Now().Before(dl); {
+		stats := vpnSvc2.CollectVPNStats(true)
+		okCnt := 0
+		for _, st := range stats {
+			if st.VPNState == model.VPNStateOnline && strings.HasPrefix(st.ExitIP, "203.0.113.2") {
+				okCnt++
+			}
+		}
+		if okCnt == 3 {
+			allOnline = true
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if !allOnline {
+		t.Fatalf("restored VPN node did not bring all 3 proxies back online: %+v", vpnSvc2.CollectVPNStats(true))
 	}
 }

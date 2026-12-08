@@ -7,21 +7,25 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"v6node/internal/model"
+	"v6node/internal/vpnbackend/providers/expressvpn"
 	fileprovider "v6node/internal/vpnbackend/providers/file"
 	"v6node/internal/vpnbackend/providers/hma"
 	"v6node/internal/vpnbackend/providers/nordvpn"
+	"v6node/internal/vpnbackend/providers/surfshark"
+	"v6node/internal/vpnbackend/providers/zoogvpn"
 )
 
-// CreateVPNAccountRequest creates a `file` (.conf/.ovpn), `nordvpn` (token/key), or `hma` (license key) VPN account at Hub.
+// CreateVPNAccountRequest creates a VPN account (file, nordvpn, hma, expressvpn, zoogvpn, surfshark) at Hub.
 type CreateVPNAccountRequest struct {
 	Name          string `json:"name"`
-	Provider      string `json:"provider"` // file | nordvpn | hma
+	Provider      string `json:"provider"` // file | nordvpn | hma | expressvpn | zoogvpn | surfshark
 	Label         string `json:"label"`
 	MaxConcurrent int    `json:"max_concurrent"`
 
-	// File provider fields (.conf or .ovpn)
+	// File / ExpressVPN / ZoogVPN fields
 	ConfigContent string `json:"config_content,omitempty"`
 	Username      string `json:"username,omitempty"`
 	Password      string `json:"password,omitempty"`
@@ -33,6 +37,10 @@ type CreateVPNAccountRequest struct {
 
 	// HMA provider field (Avast/HMA subscription license / wallet key)
 	HMALicenseKey string `json:"hma_license_key,omitempty"`
+
+	// Surfshark provider fields (44-char WireGuard private key OR full pasted .conf + optional IPv4 CIDR address)
+	SurfsharkCredential string `json:"surfshark_credential,omitempty"`
+	SurfsharkAddress    string `json:"surfshark_address,omitempty"`
 }
 
 // CreateVPNAccount validates provider inputs, derives the minimal secret (discarding 1-time tokens),
@@ -110,8 +118,51 @@ func (s *Service) CreateVPNAccount(ctx context.Context, req CreateVPNAccountRequ
 		}
 		defaultConc = 5
 
+	case model.VPNProviderExpressVPN:
+		sec, hint, err := expressvpn.ValidateCredentials(req.Username, req.Password)
+		if err != nil {
+			return nil, err
+		}
+		b, err := json.Marshal(sec)
+		if err != nil {
+			return nil, err
+		}
+		derivedJSON = string(b)
+		meta["protocol"] = "openvpn"
+		meta["user_hint"] = hint
+		defaultConc = 8
+
+	case model.VPNProviderZoogVPN:
+		sec, err := zoogvpn.ValidateCredentials(req.Username, req.Password)
+		if err != nil {
+			return nil, err
+		}
+		b, err := json.Marshal(sec)
+		if err != nil {
+			return nil, err
+		}
+		derivedJSON = string(b)
+		meta["protocol"] = "openvpn"
+		meta["username"] = sec.Username
+		defaultConc = 5
+
+	case model.VPNProviderSurfshark:
+		sec, hint, err := surfshark.ParseCredential(req.SurfsharkCredential, req.SurfsharkAddress)
+		if err != nil {
+			return nil, err
+		}
+		b, err := json.Marshal(sec)
+		if err != nil {
+			return nil, err
+		}
+		derivedJSON = string(b)
+		meta["protocol"] = "wireguard"
+		meta["address"] = sec.Address
+		meta["key_hint"] = hint
+		defaultConc = 10
+
 	default:
-		return nil, fmt.Errorf("provider VPN chưa được hỗ trợ: %q (hỗ trợ: file, nordvpn, hma)", provider)
+		return nil, fmt.Errorf("provider VPN chưa được hỗ trợ: %q (hỗ trợ: file, nordvpn, hma, expressvpn, zoogvpn, surfshark)", provider)
 	}
 
 	maxConc := req.MaxConcurrent
@@ -157,8 +208,60 @@ func (s *Service) ListVPNAccountLocations(ctx context.Context, accountID string)
 			return nil, err
 		}
 		return s.hmaCatalog.ModelLocations(ctx, sec.TenantID)
+	case model.VPNProviderExpressVPN:
+		return s.expressCatalog.ModelLocations(), nil
+	case model.VPNProviderZoogVPN:
+		return s.zoogCatalog.ModelLocations(), nil
+	case model.VPNProviderSurfshark:
+		return s.surfsharkCatalog.ModelLocations(ctx)
 	default:
 		return []model.VPNLocation{}, nil
+	}
+}
+
+// RefreshVPNAccountCredentials refreshes rotating provider credentials (e.g. HMA 7-day passage OpenVPN creds)
+// and pushes the refreshed lease secrets to all affected online VPN nodes immediately.
+func (s *Service) RefreshVPNAccountCredentials(ctx context.Context, accountID string) (*model.VPNAccount, error) {
+	acc, plainSec, err := s.repo.GetVPNAccount(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	if acc == nil {
+		return nil, errors.New("không tìm thấy tài khoản VPN")
+	}
+
+	switch acc.Provider {
+	case model.VPNProviderHMA:
+		sec, err := hma.DecodeHMASecret(plainSec)
+		if err != nil {
+			return nil, err
+		}
+		refreshed, err := hma.RefreshCredentials(ctx, s.hmaCatalog.Client(), s.hmaCatalog.MinterFor(acc.ID, *sec), sec)
+		if err != nil {
+			return nil, err
+		}
+		b, err := json.Marshal(refreshed)
+		if err != nil {
+			return nil, err
+		}
+		meta := make(map[string]string, len(acc.Meta)+2)
+		for k, v := range acc.Meta {
+			meta[k] = v
+		}
+		if expStr := hma.FormatLicenseExpiry(refreshed.LicenseExpiresUnix); expStr != "" {
+			meta["expires_at"] = expStr
+		}
+		meta["refreshed_at"] = time.Now().UTC().Format("2006-01-02 15:04 UTC")
+
+		updated, affectedNodes, err := s.repo.UpdateVPNAccountSecretAndMeta(ctx, acc.ID, string(b), meta)
+		if err != nil {
+			return nil, err
+		}
+		s.syncAffectedVPNNodesAsync(affectedNodes)
+		return updated, nil
+
+	default:
+		return nil, fmt.Errorf("provider %q không cần làm mới credentials tự động", acc.Provider)
 	}
 }
 

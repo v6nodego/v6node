@@ -344,6 +344,8 @@ func cmdVPNAgent(args []string) error {
 		maxProxies      int
 		hubURL          string
 		enrollToken     string
+		restoreNodeID   string
+		restoreToken    string
 		insecureTLS     bool
 		zeroCopy        bool
 		blockPort25     bool
@@ -366,6 +368,8 @@ func cmdVPNAgent(args []string) error {
 	fs.IntVar(&maxProxies, "max-proxies", 30, "Số lượng VPN proxy tối đa trên node")
 	fs.StringVar(&hubURL, "hub-url", "", "URL API của Central Hub")
 	fs.StringVar(&enrollToken, "enroll-token", "", "Enroll token 1 lần để tự động ghi danh lúc khởi động")
+	fs.StringVar(&restoreNodeID, "restore-node-id", "", "Node ID cần khôi phục khi dựng lại VPN VPS")
+	fs.StringVar(&restoreToken, "restore-token", "", "Restore token 1 lần để khôi phục VPN node từ Hub")
 	fs.BoolVar(&insecureTLS, "insecure", false, "Bỏ qua verify TLS khi kết nối Hub (chỉ dùng dev/local)")
 	fs.BoolVar(&zeroCopy, "zero-copy", false, "Bật chế độ splice(2) zero-copy")
 	fs.BoolVar(&blockPort25, "block-port-25", true, "Chặn outbound SMTP port 25")
@@ -423,7 +427,13 @@ func cmdVPNAgent(args []string) error {
 		return err
 	}
 
-	if enrollToken != "" && hubURL != "" && !svc.isEnrolled(ctx) {
+	if restoreNodeID != "" && restoreToken != "" && hubURL != "" {
+		res, err := svc.RestoreFromHub(ctx, hubURL, restoreNodeID, restoreToken)
+		if err != nil {
+			return fmt.Errorf("vpn restore-from-hub failed: %w", err)
+		}
+		logger.Info("restored vpn node from hub", "node_id", res.NodeID, "proxies", len(res.Proxies))
+	} else if enrollToken != "" && hubURL != "" && !svc.isEnrolled(ctx) {
 		res, err := svc.Enroll(ctx, hubURL, enrollToken)
 		if err != nil {
 			return fmt.Errorf("vpn enroll failed: %w", err)

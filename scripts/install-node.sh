@@ -419,7 +419,10 @@ EOF
     sleep 0.2
   done
 
-  if [[ -n "$VPN_ENROLL_TOKEN" && -n "$HUB_URL" ]]; then
+  if [[ "$INSTALL_IPV6" != true && -n "$RESTORE_FROM_HUB" && -n "$RESTORE_TOKEN" && -n "$HUB_URL" ]]; then
+    echo "♻️  Đang khôi phục VPN Node ${RESTORE_FROM_HUB} từ Hub..."
+    V6NODE_SOCKET=/run/v6node-vpn/agent.sock v6node restore --hub-url "$HUB_URL" --node-id "$RESTORE_FROM_HUB" --restore-token "$RESTORE_TOKEN"
+  elif [[ -n "$VPN_ENROLL_TOKEN" && -n "$HUB_URL" ]]; then
     if V6NODE_SOCKET=/run/v6node-vpn/agent.sock v6node status --json 2>/dev/null | grep -q '"enrolled":true'; then
       echo "ℹ️  VPN Node đã enroll trước đó — giữ nguyên danh tính."
     else

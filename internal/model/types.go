@@ -25,9 +25,12 @@ const (
 
 // Supported VPN providers.
 const (
-	VPNProviderFile    = "file"
-	VPNProviderNordVPN = "nordvpn"
-	VPNProviderHMA     = "hma"
+	VPNProviderFile       = "file"
+	VPNProviderNordVPN    = "nordvpn"
+	VPNProviderHMA        = "hma"
+	VPNProviderExpressVPN = "expressvpn"
+	VPNProviderZoogVPN    = "zoogvpn"
+	VPNProviderSurfshark  = "surfshark"
 )
 
 // VPN tunnel health state machine states.

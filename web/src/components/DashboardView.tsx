@@ -142,7 +142,7 @@ export const DashboardView: React.FC<Props> = ({ onSelectNode }) => {
               <ul className="list-disc pl-4 space-y-1 text-slate-300">
                 <li>Tự tải & xác thực SHA-256 <code>sing-box 1.14.2</code>, tạo service độc lập <code>v6node-vpn.service</code> (0 capability, dải port <code>61000+</code>).</li>
                 <li>Cập nhật binary nguyên tử (<code>mv -f</code>), <strong>không làm rớt hay thay đổi</strong> các proxy IPv6 đang chạy.</li>
-                <li>Sau khi node online, vào mục <strong className="text-white">Tài khoản VPN → Cấp Lease</strong> cho VPN Node đó để bắt đầu tạo proxy HMA / NordVPN / File.</li>
+                <li>Sau khi node online, vào mục <strong className="text-white">Tài khoản VPN → Cấp Lease</strong> cho VPN Node đó để bắt đầu tạo proxy HMA / NordVPN / ExpressVPN / ZoogVPN / Surfshark / File.</li>
               </ul>
             </div>
 
@@ -251,27 +251,58 @@ journalctl -u v6node-vpn -f`}</pre>
                   </td>
                 </tr>
               ) : (
-                nodes.map((n) => {
-                  const pct = n.max_proxies > 0 ? Math.min(100, Math.round((n.proxy_count / n.max_proxies) * 100)) : 0;
-                  return (
-                    <tr
-                      key={n.id}
-                      onClick={() => onSelectNode(n.id)}
-                      className="hover:bg-slate-800/40 cursor-pointer transition"
-                    >
-                      <td className="px-4 py-3">
-                        <div className="flex items-center gap-2">
-                          <span className="font-medium text-white">{n.name}</span>
-                          <span
-                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
-                              n.node_kind === 'vpn'
-                                ? 'bg-violet-500/15 text-violet-300 border border-violet-500/30'
-                                : 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
-                            }`}
-                          >
-                            {n.node_kind === 'vpn' ? 'VPN' : 'IPv6'}
-                          </span>
-                        </div>
+                (() => {
+                  // Group sibling IPv6 & VPN nodes sharing the same VPS host_id (machine_id) together
+                  const byHost = new Map<string, HubNode[]>();
+                  for (const n of nodes) {
+                    const hid = n.host_id || n.machine_id || '';
+                    if (hid) {
+                      const arr = byHost.get(hid) || [];
+                      arr.push(n);
+                      byHost.set(hid, arr);
+                    }
+                  }
+                  const ordered = [...nodes].sort((a, b) => {
+                    const ha = a.host_id || a.machine_id || a.id;
+                    const hb = b.host_id || b.machine_id || b.id;
+                    if (ha === hb) {
+                      const ka = a.node_kind === 'vpn' ? 1 : 0;
+                      const kb = b.node_kind === 'vpn' ? 1 : 0;
+                      return ka - kb;
+                    }
+                    return a.name.localeCompare(b.name);
+                  });
+                  return ordered.map((n) => {
+                    const pct = n.max_proxies > 0 ? Math.min(100, Math.round((n.proxy_count / n.max_proxies) * 100)) : 0;
+                    const hid = n.host_id || n.machine_id || '';
+                    const siblings = hid ? (byHost.get(hid) || []).filter((s) => s.id !== n.id) : [];
+                    return (
+                      <tr
+                        key={n.id}
+                        onClick={() => onSelectNode(n.id)}
+                        className="hover:bg-slate-800/40 cursor-pointer transition"
+                      >
+                        <td className="px-4 py-3">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-medium text-white">{n.name}</span>
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                                n.node_kind === 'vpn'
+                                  ? 'bg-violet-500/15 text-violet-300 border border-violet-500/30'
+                                  : 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
+                              }`}
+                            >
+                              {n.node_kind === 'vpn' ? 'VPN' : 'IPv6'}
+                            </span>
+                            {siblings.length > 0 && (
+                              <span
+                                title={`Chạy chung VPS (host_id: ${hid.slice(0, 12)}…) với: ${siblings.map((s) => s.name).join(', ')}`}
+                                className="rounded bg-slate-800/90 border border-slate-700 px-1.5 py-0.5 text-[10px] text-emerald-300"
+                              >
+                                Cùng VPS: {siblings.map((s) => s.name).join(', ')}
+                              </span>
+                            )}
+                          </div>
                         <div className="text-xs text-slate-500 font-mono">{n.id}</div>
                         {n.tags?.length > 0 && (
                           <div className="flex flex-wrap gap-1 mt-1">
@@ -339,7 +370,8 @@ journalctl -u v6node-vpn -f`}</pre>
                       </td>
                     </tr>
                   );
-                })
+                });
+                })()
               )}
             </tbody>
           </table>

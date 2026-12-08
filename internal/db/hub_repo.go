@@ -1533,6 +1533,63 @@ func (r *HubRepo) ListVPNAccounts(ctx context.Context) ([]model.VPNAccount, erro
 	return out, rows.Err()
 }
 
+// UpdateVPNAccountSecretAndMeta updates a VPN account's encrypted secret and metadata (e.g. HMA credential refresh)
+// and bumps lease revisions so affected VPN nodes receive the updated credentials.
+func (r *HubRepo) UpdateVPNAccountSecretAndMeta(ctx context.Context, id, derivedSecretJSON string, meta map[string]string) (*model.VPNAccount, []string, error) {
+	encSecret, err := r.cipher.Encrypt(derivedSecretJSON)
+	if err != nil {
+		return nil, nil, err
+	}
+	metaJSON := "{}"
+	if len(meta) > 0 {
+		if b, err := json.Marshal(meta); err == nil {
+			metaJSON = string(b)
+		}
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE vpn_accounts SET secret_enc = ?, meta_json = ?, updated_at = ? WHERE id = ?
+	`, encSecret, metaJSON, now, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, nil, errors.New("không tìm thấy tài khoản VPN")
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE vpn_account_leases SET rev = rev + 1, updated_at = ? WHERE account_id = ?
+	`, now, id); err != nil {
+		return nil, nil, err
+	}
+
+	var nodeIDs []string
+	rows, err := tx.QueryContext(ctx, `SELECT node_id FROM vpn_account_leases WHERE account_id = ?`, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	for rows.Next() {
+		var nid string
+		if rows.Scan(&nid) == nil {
+			nodeIDs = append(nodeIDs, nid)
+		}
+	}
+	_ = rows.Close()
+
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	acc, _, err := r.GetVPNAccount(ctx, id)
+	return acc, nodeIDs, err
+}
+
 // DeleteVPNAccount deletes a VPN account and all its node leases, returning affected node IDs.
 func (r *HubRepo) DeleteVPNAccount(ctx context.Context, id string) ([]string, error) {
 	tx, err := r.db.BeginTx(ctx, nil)

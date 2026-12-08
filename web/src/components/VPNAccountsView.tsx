@@ -14,13 +14,16 @@ export const VPNAccountsView: React.FC = () => {
   const toastTimerRef = useRef<number | null>(null);
 
   // Add account modal
+  type ProviderChoice = 'hma' | 'nordvpn' | 'expressvpn' | 'zoogvpn' | 'surfshark' | 'file';
   const [showAdd, setShowAdd] = useState(false);
-  const [provider, setProvider] = useState<'hma' | 'nordvpn' | 'file'>('hma');
+  const [provider, setProvider] = useState<ProviderChoice>('hma');
   const [name, setName] = useState('');
   const [label, setLabel] = useState('');
   const [maxConcurrent, setMaxConcurrent] = useState(5);
   const [hmaLicenseKey, setHmaLicenseKey] = useState('');
   const [nordCred, setNordCred] = useState('');
+  const [surfsharkCred, setSurfsharkCred] = useState('');
+  const [surfsharkAddr, setSurfsharkAddr] = useState('');
   const [configContent, setConfigContent] = useState('');
   const [ovpnUser, setOvpnUser] = useState('');
   const [ovpnPass, setOvpnPass] = useState('');
@@ -69,7 +72,11 @@ export const VPNAccountsView: React.FC = () => {
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') {
-        setConfigContent(reader.result);
+        if (provider === 'surfshark') {
+          setSurfsharkCred(reader.result);
+        } else {
+          setConfigContent(reader.result);
+        }
       }
     };
     reader.readAsText(f);
@@ -79,6 +86,7 @@ export const VPNAccountsView: React.FC = () => {
     e.preventDefault();
     setBusy(true);
     try {
+      const needsUserPass = provider === 'file' || provider === 'expressvpn' || provider === 'zoogvpn';
       await apiFetch('/api/v1/vpn/accounts', {
         method: 'POST',
         body: {
@@ -88,9 +96,11 @@ export const VPNAccountsView: React.FC = () => {
           max_concurrent: Number(maxConcurrent),
           hma_license_key: provider === 'hma' ? hmaLicenseKey.trim() : undefined,
           nord_credential: provider === 'nordvpn' ? nordCred.trim() : undefined,
+          surfshark_credential: provider === 'surfshark' ? surfsharkCred.trim() : undefined,
+          surfshark_address: provider === 'surfshark' && surfsharkAddr.trim() ? surfsharkAddr.trim() : undefined,
           config_content: provider === 'file' ? configContent : undefined,
-          username: provider === 'file' ? ovpnUser.trim() : undefined,
-          password: provider === 'file' ? ovpnPass : undefined,
+          username: needsUserPass ? ovpnUser.trim() : undefined,
+          password: needsUserPass ? ovpnPass : undefined,
           country: provider === 'file' ? country.trim().toUpperCase() : undefined,
           city: provider === 'file' ? city.trim() : undefined,
         },
@@ -100,6 +110,8 @@ export const VPNAccountsView: React.FC = () => {
       setLabel('');
       setHmaLicenseKey('');
       setNordCred('');
+      setSurfsharkCred('');
+      setSurfsharkAddr('');
       setConfigContent('');
       setOvpnUser('');
       setOvpnPass('');
@@ -109,6 +121,19 @@ export const VPNAccountsView: React.FC = () => {
       await loadAll();
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Thêm tài khoản VPN thất bại');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRefreshAccount = async (acc: VPNAccount) => {
+    setBusy(true);
+    try {
+      await apiFetch(`/api/v1/vpn/accounts/${acc.id}/refresh`, { method: 'POST' });
+      notify('ok', `Đã làm mới credentials cho "${acc.name}" và đồng bộ xuống các VPN Node!`);
+      await loadAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Làm mới credentials thất bại');
     } finally {
       setBusy(false);
     }
@@ -177,7 +202,7 @@ export const VPNAccountsView: React.FC = () => {
         <div>
           <h2 className="text-2xl font-bold text-white">Tài khoản VPN & Phân bổ Lease</h2>
           <p className="text-sm text-slate-400">
-            Quản lý tài khoản HMA VPN (License Key), NordVPN (NordLynx) hoặc file WireGuard/OpenVPN (.conf/.ovpn) và cấp seat budget độc lập cho từng VPN Node.
+            Quản lý tài khoản HMA, NordVPN, ExpressVPN, ZoogVPN, Surfshark hoặc file WireGuard/OpenVPN (.conf/.ovpn) và cấp seat budget độc lập cho từng VPN Node.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -236,7 +261,7 @@ export const VPNAccountsView: React.FC = () => {
               {accounts.length === 0 ? (
                 <tr>
                   <td colSpan={5} className="px-4 py-8 text-center text-slate-400">
-                    Chưa có tài khoản VPN nào. Nhấn <strong>Thêm Tài khoản VPN</strong> để nhập NordVPN hoặc file <code>.conf/.ovpn</code>.
+                    Chưa có tài khoản VPN nào. Nhấn <strong>Thêm Tài khoản VPN</strong> để nhập HMA, NordVPN, ExpressVPN, ZoogVPN, Surfshark hoặc file <code>.conf/.ovpn</code>.
                   </td>
                 </tr>
               ) : (
@@ -255,6 +280,12 @@ export const VPNAccountsView: React.FC = () => {
                               ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
                               : a.provider === 'nordvpn'
                               ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
+                              : a.provider === 'expressvpn'
+                              ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                              : a.provider === 'zoogvpn'
+                              ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                              : a.provider === 'surfshark'
+                              ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'
                               : 'bg-violet-500/15 text-violet-300 border border-violet-500/30'
                           }`}
                         >
@@ -272,11 +303,27 @@ export const VPNAccountsView: React.FC = () => {
                       <td className="px-4 py-3 text-slate-400 font-mono">
                         {a.provider === 'hma'
                           ? `${a.meta?.license_hint || 'se-platform'}${a.meta?.expires_at ? ' · HSD ' + a.meta.expires_at : ''}`
+                          : a.provider === 'expressvpn'
+                          ? `${a.meta?.user_hint || 'openvpn'} · UDP 1195`
+                          : a.provider === 'zoogvpn'
+                          ? `${a.meta?.username || 'openvpn'} · UDP 1194`
+                          : a.provider === 'surfshark'
+                          ? `${a.meta?.key_hint || 'wireguard'} · ${a.meta?.address || '10.14.0.2/16'}`
                           : a.meta?.country
                           ? `${a.meta.country}${a.meta.city ? ' · ' + a.meta.city : ''}`
                           : a.meta?.protocol || '—'}
                       </td>
                       <td className="px-4 py-3 text-right space-x-2">
+                        {a.provider === 'hma' && (
+                          <button
+                            onClick={() => void handleRefreshAccount(a)}
+                            disabled={busy}
+                            title="Làm mới HMA OpenVPN credentials từ se-platform & đồng bộ xuống VPN Node"
+                            className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 disabled:opacity-40 px-2.5 py-1.5 text-amber-300 cursor-pointer"
+                          >
+                            <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} /> Làm mới Creds
+                          </button>
+                        )}
                         <button
                           onClick={() => openAssignLease(a)}
                           disabled={vpnNodes.length === 0}
@@ -366,48 +413,30 @@ export const VPNAccountsView: React.FC = () => {
           <div className="w-full max-w-xl rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl space-y-4">
             <h3 className="text-lg font-bold text-white">Thêm Tài khoản VPN mới</h3>
             <div className="grid grid-cols-3 gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setProvider('hma');
-                  setMaxConcurrent(5);
-                }}
-                className={`rounded-lg border px-3 py-2 text-xs font-semibold cursor-pointer ${
-                  provider === 'hma'
-                    ? 'border-amber-500 bg-amber-500/15 text-amber-200'
-                    : 'border-slate-700 bg-slate-950 text-slate-400'
-                }`}
-              >
-                HMA VPN (License)
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setProvider('nordvpn');
-                  setMaxConcurrent(6);
-                }}
-                className={`rounded-lg border px-3 py-2 text-xs font-semibold cursor-pointer ${
-                  provider === 'nordvpn'
-                    ? 'border-sky-500 bg-sky-500/15 text-sky-200'
-                    : 'border-slate-700 bg-slate-950 text-slate-400'
-                }`}
-              >
-                NordVPN (NordLynx)
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setProvider('file');
-                  setMaxConcurrent(1);
-                }}
-                className={`rounded-lg border px-3 py-2 text-xs font-semibold cursor-pointer ${
-                  provider === 'file'
-                    ? 'border-violet-500 bg-violet-500/15 text-violet-200'
-                    : 'border-slate-700 bg-slate-950 text-slate-400'
-                }`}
-              >
-                File (.conf / .ovpn)
-              </button>
+              {(
+                [
+                  { id: 'hma', label: 'HMA VPN (License)', seats: 5, active: 'border-amber-500 bg-amber-500/15 text-amber-200' },
+                  { id: 'nordvpn', label: 'NordVPN (NordLynx)', seats: 6, active: 'border-sky-500 bg-sky-500/15 text-sky-200' },
+                  { id: 'expressvpn', label: 'ExpressVPN (OVPN)', seats: 8, active: 'border-rose-500 bg-rose-500/15 text-rose-200' },
+                  { id: 'zoogvpn', label: 'ZoogVPN (OVPN)', seats: 5, active: 'border-emerald-500 bg-emerald-500/15 text-emerald-200' },
+                  { id: 'surfshark', label: 'Surfshark (WG)', seats: 10, active: 'border-cyan-500 bg-cyan-500/15 text-cyan-200' },
+                  { id: 'file', label: 'File (.conf / .ovpn)', seats: 1, active: 'border-violet-500 bg-violet-500/15 text-violet-200' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => {
+                    setProvider(tab.id);
+                    setMaxConcurrent(tab.seats);
+                  }}
+                  className={`rounded-lg border px-2.5 py-2 text-xs font-semibold cursor-pointer ${
+                    provider === tab.id ? tab.active : 'border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
             </div>
 
             <form onSubmit={handleCreateAccount} className="space-y-3">
@@ -417,7 +446,19 @@ export const VPNAccountsView: React.FC = () => {
                   <input
                     type="text"
                     required
-                    placeholder={provider === 'hma' ? 'vd: hma-pro-01' : provider === 'nordvpn' ? 'vd: nord-team-01' : 'vd: mullvad-us-01'}
+                    placeholder={
+                      provider === 'hma'
+                        ? 'vd: hma-pro-01'
+                        : provider === 'nordvpn'
+                        ? 'vd: nord-team-01'
+                        : provider === 'expressvpn'
+                        ? 'vd: express-01'
+                        : provider === 'zoogvpn'
+                        ? 'vd: zoog-01'
+                        : provider === 'surfshark'
+                        ? 'vd: surfshark-01'
+                        : 'vd: mullvad-us-01'
+                    }
                     value={name}
                     onChange={(e) => setName(e.target.value)}
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
@@ -477,6 +518,99 @@ export const VPNAccountsView: React.FC = () => {
                   />
                   <p className="text-[11px] text-slate-400 mt-1">
                     Nếu dán Access Token, Hub chỉ gọi API NordVPN 1 lần duy nhất để lấy static WireGuard private key và <strong>không lưu</strong> Access Token.
+                  </p>
+                </div>
+              ) : provider === 'expressvpn' ? (
+                <div className="space-y-2.5">
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs text-slate-300 mb-1">Manual OpenVPN Username *</label>
+                      <input
+                        type="text"
+                        required
+                        placeholder="Chuỗi 24 ký tự (không có @)"
+                        value={ovpnUser}
+                        onChange={(e) => setOvpnUser(e.target.value)}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-300 mb-1">Manual OpenVPN Password *</label>
+                      <input
+                        type="password"
+                        required
+                        placeholder="Manual OpenVPN Password"
+                        value={ovpnPass}
+                        onChange={(e) => setOvpnPass(e.target.value)}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white"
+                      />
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    Lấy tại trang tài khoản ExpressVPN → <strong>Manual configuration → OpenVPN</strong> (không phải email đăng nhập). Danh sách 160+ vị trí & CA3 đã tích hợp sẵn trong v6node.
+                  </p>
+                </div>
+              ) : provider === 'zoogvpn' ? (
+                <div className="space-y-2.5">
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs text-slate-300 mb-1">ZoogVPN Username *</label>
+                      <input
+                        type="text"
+                        required
+                        placeholder="Email hoặc OpenVPN username"
+                        value={ovpnUser}
+                        onChange={(e) => setOvpnUser(e.target.value)}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-300 mb-1">ZoogVPN Password *</label>
+                      <input
+                        type="password"
+                        required
+                        placeholder="Mật khẩu tài khoản ZoogVPN"
+                        value={ovpnPass}
+                        onChange={(e) => setOvpnPass(e.target.value)}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white"
+                      />
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    Dùng tài khoản OpenVPN ZoogVPN (UDP 1194). Danh sách vị trí & Easy-RSA CA đã tích hợp sẵn.
+                  </p>
+                </div>
+              ) : provider === 'surfshark' ? (
+                <div className="space-y-2.5">
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-xs text-slate-300">Surfshark WireGuard Private Key hoặc nội dung file .conf *</label>
+                      <label className="inline-flex items-center gap-1 text-xs text-emerald-400 hover:text-emerald-300 cursor-pointer">
+                        <Upload className="h-3.5 w-3.5" /> Chọn file .conf
+                        <input type="file" accept=".conf,.txt" onChange={handleFileUpload} className="hidden" />
+                      </label>
+                    </div>
+                    <textarea
+                      required
+                      rows={4}
+                      placeholder="Dán PrivateKey (44 ký tự base64) hoặc toàn bộ file .conf tải từ Surfshark Dashboard → Manual setup → WireGuard..."
+                      value={surfsharkCred}
+                      onChange={(e) => setSurfsharkCred(e.target.value)}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 p-2.5 text-xs font-mono text-cyan-300"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Interface Address IPv4 CIDR (tùy chọn, mặc định 10.14.0.2/16)</label>
+                    <input
+                      type="text"
+                      placeholder="10.14.0.2/16 (tự đọc nếu bạn dán nguyên file .conf)"
+                      value={surfsharkAddr}
+                      onChange={(e) => setSurfsharkAddr(e.target.value)}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-mono text-white"
+                    />
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    Hub tự lấy danh sách 100+ cluster WireGuard trực tiếp từ Surfshark public API (cache 12h), không cần đăng nhập mật khẩu tài khoản.
                   </p>
                 </div>
               ) : (
