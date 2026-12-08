@@ -143,7 +143,7 @@ esac
 
 # Validate parameters interpolated into systemd units / CLI flags
 if [[ -n "$HUB_URL" ]]; then
-  if [[ ! "$HUB_URL" =~ ^https?://[A-Za-z0-9._:@\[\]-]+(/[A-Za-z0-9._~:/?#@!%+=-]*)?$ ]]; then
+  if [[ ! "$HUB_URL" =~ ^https?://[][A-Za-z0-9._:@-]+(/[A-Za-z0-9._~:/?#@!%+=-]*)?$ ]]; then
     echo "❌ HUB_URL không hợp lệ hoặc chứa ký tự bị cấm: ${HUB_URL}" >&2
     exit 1
   fi
@@ -170,7 +170,7 @@ if [[ -n "$VPN_MEMORY_MAX" && ! "$VPN_MEMORY_MAX" =~ ^[0-9]+[KMG]?$ ]]; then
   echo "❌ VPN_MEMORY_MAX không hợp lệ (vd: 1024M, 2G): ${VPN_MEMORY_MAX}" >&2
   exit 1
 fi
-if [[ -n "$RELAY_PUBLIC_ADDR" && ! "$RELAY_PUBLIC_ADDR" =~ ^[A-Za-z0-9._:\[\]-]+:[0-9]{1,5}$ ]]; then
+if [[ -n "$RELAY_PUBLIC_ADDR" && ! "$RELAY_PUBLIC_ADDR" =~ ^[][A-Za-z0-9._:-]+:[0-9]{1,5}$ ]]; then
   echo "❌ RELAY_PUBLIC_ADDR không hợp lệ (định dạng host:port, vd: 103.1.2.3:8443): ${RELAY_PUBLIC_ADDR}" >&2
   exit 1
 fi

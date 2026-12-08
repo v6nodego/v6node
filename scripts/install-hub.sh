@@ -67,7 +67,7 @@ if [[ ! "$ADMIN_USER" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
 fi
 for _url_var in PUBLIC_UI_URL PUBLIC_API_URL; do
   _uval="${!_url_var}"
-  if [[ -n "$_uval" && ! "$_uval" =~ ^https?://[A-Za-z0-9._:@\[\]-]+(/[A-Za-z0-9._~:/?#@!%+=-]*)?$ ]]; then
+  if [[ -n "$_uval" && ! "$_uval" =~ ^https?://[][A-Za-z0-9._:@-]+(/[A-Za-z0-9._~:/?#@!%+=-]*)?$ ]]; then
     echo "❌ ${_url_var} không hợp lệ: ${_uval}" >&2
     exit 1
   fi
