@@ -603,7 +603,7 @@ func (r *HubRepo) CreateEnrollTokenWithKind(ctx context.Context, nodeName, nodeK
 }
 
 // ConsumeEnrollToken validates and marks a single-use enroll token as used atomically.
-func (r *HubRepo) ConsumeEnrollToken(ctx context.Context, rawToken string) (*EnrollTokenRecord, error) {
+func (r *HubRepo) ConsumeEnrollToken(ctx context.Context, rawToken, expectedKind string) (*EnrollTokenRecord, error) {
 	hash := auth.SHA256Hex(rawToken)
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -630,6 +630,13 @@ func (r *HubRepo) ConsumeEnrollToken(ctx context.Context, rawToken string) (*Enr
 	rec.ExpiresAt, _ = time.Parse(time.RFC3339Nano, expStr)
 	if time.Now().UTC().After(rec.ExpiresAt) {
 		return nil, errors.New("enroll token expired")
+	}
+	tokKind := rec.NodeKind
+	if tokKind == "" {
+		tokKind = model.NodeKindIPv6
+	}
+	if expectedKind != "" && expectedKind != tokKind {
+		return nil, fmt.Errorf("enroll token này dành cho node loại %q, nhưng agent gửi loại %q", tokKind, expectedKind)
 	}
 	_ = json.Unmarshal([]byte(tgJ), &rec.Tags)
 	if _, err := tx.ExecContext(ctx, `UPDATE enroll_tokens SET used_at = ? WHERE token_hash = ?`, time.Now().UTC().Format(time.RFC3339Nano), hash); err != nil {
@@ -1408,6 +1415,42 @@ func (r *HubRepo) TouchQuickRotateTime(ctx context.Context, nodeID string, port 
 	return err
 }
 
+// ClaimQuickRotateCooldown atomically verifies cooldown and claims the rotation timestamp in a single TX.
+// Returns retryAfterSec > 0 if the cooldown is still active (without mutating last_rotated_at).
+func (r *HubRepo) ClaimQuickRotateCooldown(ctx context.Context, nodeID string, port int, cooldown time.Duration) (int, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	var lastRot sql.NullString
+	if err := tx.QueryRowContext(ctx, `
+		SELECT last_rotated_at FROM quick_rotate_tokens WHERE node_id = ? AND port = ?
+	`, nodeID, port).Scan(&lastRot); err != nil {
+		return 0, err
+	}
+	now := time.Now().UTC()
+	if lastRot.Valid && lastRot.String != "" {
+		if t, perr := time.Parse(time.RFC3339Nano, lastRot.String); perr == nil {
+			elapsed := now.Sub(t)
+			if elapsed < cooldown {
+				retryAfter := int((cooldown - elapsed).Seconds()) + 1
+				return retryAfter, nil
+			}
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE quick_rotate_tokens SET last_rotated_at = ? WHERE node_id = ? AND port = ?
+	`, now.Format(time.RFC3339Nano), nodeID, port); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return 0, nil
+}
+
 // --- Alerts ---
 
 func (r *HubRepo) RecordAlert(ctx context.Context, severity, category, nodeID, message string) error {
@@ -1695,7 +1738,7 @@ func (r *HubRepo) UpsertVPNLease(ctx context.Context, accountID, nodeID string, 
 	`, accountID, nodeID).Scan(&otherSeats); err != nil {
 		return nil, nil, err
 	}
-	if otherSeats+seatBudget > maxConc {
+	if seatBudget < 1 || seatBudget > maxConc || otherSeats > maxConc-seatBudget {
 		return nil, nil, fmt.Errorf("vượt quá max_concurrent của tài khoản %q (%d đã cấp cho node khác + %d > %d)", accName, otherSeats, seatBudget, maxConc)
 	}
 

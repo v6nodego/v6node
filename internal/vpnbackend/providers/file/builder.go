@@ -4,10 +4,31 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 
 	"v6node/internal/model"
+	"v6node/internal/proxyengine"
 )
+
+var fileEndpointSSRF = proxyengine.NewSSRFGuard(false)
+
+func validateEndpointHost(host string, port int) error {
+	h := strings.TrimSpace(host)
+	if h == "" {
+		return errors.New("file: endpoint host không được để trống")
+	}
+	low := strings.ToLower(h)
+	if low == "localhost" || strings.HasSuffix(low, ".localhost") || strings.HasSuffix(low, ".local") {
+		return fmt.Errorf("file: endpoint host %q bị chặn bởi chính sách SSRF", h)
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		if err := fileEndpointSSRF.CheckAddr(ip.Unmap(), port); err != nil {
+			return fmt.Errorf("file: endpoint IP %q bị chặn bởi chính sách SSRF: %w", h, err)
+		}
+	}
+	return nil
+}
 
 // FileSecret is the minimal derived payload persisted encrypted at Hub & leased to a VPN Node.
 type FileSecret struct {
@@ -37,12 +58,23 @@ func ParseConfigAuto(rawContent, username, password, country, city string) (*Fil
 		if err != nil {
 			return nil, err
 		}
+		if err := validateEndpointHost(wg.EndpointHost, wg.EndpointPort); err != nil {
+			return nil, err
+		}
 		sec.Kind = "wireguard"
 		sec.WG = wg
 		return sec, nil
 	}
 	ovpn, err := ParseOvpn(trimmed)
 	if err != nil {
+		return nil, err
+	}
+	for _, srv := range ovpn.Servers {
+		if err := validateEndpointHost(srv, ovpn.RemotePort); err != nil {
+			return nil, err
+		}
+	}
+	if err := validateEndpointHost(ovpn.RemoteHost, ovpn.RemotePort); err != nil {
 		return nil, err
 	}
 	if ovpn.NeedsAuthUserPass && (username == "" || password == "") {
@@ -92,6 +124,9 @@ func (s *FileSecret) BuildEndpoint(serverHost string) (map[string]any, error) {
 		if target == "" {
 			target = s.WG.EndpointHost
 		}
+		if err := validateEndpointHost(target, s.WG.EndpointPort); err != nil {
+			return nil, err
+		}
 		mtu := s.WG.MTU
 		if mtu <= 0 {
 			mtu = 1280
@@ -123,6 +158,9 @@ func (s *FileSecret) BuildEndpoint(serverHost string) (map[string]any, error) {
 		target := serverHost
 		if target == "" {
 			target = s.OVPN.RemoteHost
+		}
+		if err := validateEndpointHost(target, s.OVPN.RemotePort); err != nil {
+			return nil, err
 		}
 		mtu := s.OVPN.TunMTU
 		if mtu <= 0 {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"v6node/internal/vpnbackend"
@@ -36,6 +37,9 @@ Endpoint = jp-tok.prod.surfshark.com:51820
 	}
 	if hint == "" {
 		t.Fatal("expected non-empty hint")
+	}
+	if strings.Contains(hint, sec.PrivateKey[len(sec.PrivateKey)-6:]) {
+		t.Fatalf("key_hint must derive from public key, not expose private key suffix: hint=%q", hint)
 	}
 
 	sec2, _, err := ParseCredential(samplePriv, "")

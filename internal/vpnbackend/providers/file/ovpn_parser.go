@@ -180,15 +180,28 @@ func ParseOvpn(content string) (*ParsedOvpn, error) {
 
 		case "cipher":
 			if len(args) >= 1 {
-				out.Cipher = args[0]
+				c, err := validateOvpnCipher(args[0])
+				if err != nil {
+					return nil, err
+				}
+				out.Cipher = c
 			}
 		case "data-ciphers", "ncp-ciphers":
 			if len(args) >= 1 && out.Cipher == "" {
-				out.Cipher = strings.Split(args[0], ":")[0]
+				first := strings.Split(args[0], ":")[0]
+				c, err := validateOvpnCipher(first)
+				if err != nil {
+					return nil, err
+				}
+				out.Cipher = c
 			}
 		case "auth":
 			if len(args) >= 1 {
-				out.Auth = args[0]
+				a, err := validateOvpnAuth(args[0])
+				if err != nil {
+					return nil, err
+				}
+				out.Auth = a
 			}
 		case "key-direction":
 			if len(args) >= 1 && args[0] == "1" {
@@ -332,4 +345,35 @@ func parseX509Name(rest string) (string, string, error) {
 		}
 	}
 	return name, ntype, nil
+}
+
+var allowedOvpnCiphers = map[string]bool{
+	"AES-256-GCM":       true,
+	"AES-128-GCM":       true,
+	"CHACHA20-POLY1305": true,
+	"AES-256-CBC":       true,
+	"AES-128-CBC":       true,
+}
+
+var allowedOvpnAuths = map[string]bool{
+	"SHA256": true,
+	"SHA384": true,
+	"SHA512": true,
+	"SHA1":   true,
+}
+
+func validateOvpnCipher(raw string) (string, error) {
+	c := strings.ToUpper(strings.TrimSpace(raw))
+	if !allowedOvpnCiphers[c] {
+		return "", fmt.Errorf("file: cipher .ovpn không được phép %q (chỉ cho phép AES-256-GCM, AES-128-GCM, CHACHA20-POLY1305, AES-256-CBC, AES-128-CBC)", raw)
+	}
+	return c, nil
+}
+
+func validateOvpnAuth(raw string) (string, error) {
+	a := strings.ToUpper(strings.TrimSpace(raw))
+	if !allowedOvpnAuths[a] {
+		return "", fmt.Errorf("file: auth digest .ovpn không được phép %q (chỉ cho phép SHA256, SHA384, SHA512, SHA1)", raw)
+	}
+	return a, nil
 }

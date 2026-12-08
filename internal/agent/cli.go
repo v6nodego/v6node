@@ -181,7 +181,7 @@ func callDaemon(socketPath, method, path string, reqBody any, out any) ([]byte, 
 		return nil, fmt.Errorf("không thể kết nối daemon (%s): %w", socketPath, err)
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		return nil, err
 	}

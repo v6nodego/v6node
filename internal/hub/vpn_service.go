@@ -143,7 +143,7 @@ func (s *Service) CreateVPNAccount(ctx context.Context, req CreateVPNAccountRequ
 		}
 		derivedJSON = string(b)
 		meta["protocol"] = "openvpn"
-		meta["username"] = sec.Username
+		meta["username"] = maskCredentialHint(sec.Username)
 		defaultConc = 5
 
 	case model.VPNProviderSurfshark:
@@ -169,8 +169,30 @@ func (s *Service) CreateVPNAccount(ctx context.Context, req CreateVPNAccountRequ
 	if maxConc <= 0 {
 		maxConc = defaultConc
 	}
+	if maxConc > 10000 {
+		return nil, errors.New("max_concurrent vượt quá giới hạn cho phép (tối đa 10000)")
+	}
 
 	return s.repo.CreateVPNAccount(ctx, name, provider, req.Label, derivedJSON, meta, maxConc)
+}
+
+func maskCredentialHint(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if at := strings.IndexByte(s, '@'); at > 0 && at < len(s)-1 {
+		local := s[:at]
+		domain := s[at+1:]
+		if len(local) <= 2 {
+			return "•••@" + domain
+		}
+		return local[:2] + "•••@" + domain
+	}
+	if len(s) <= 4 {
+		return "••••"
+	}
+	return s[:2] + "•••" + s[len(s)-2:]
 }
 
 // DeleteVPNAccount removes a VPN account and pushes updated lease lists to all affected online VPN nodes.

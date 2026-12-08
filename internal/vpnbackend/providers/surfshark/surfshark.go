@@ -2,6 +2,8 @@ package surfshark
 
 import (
 	"context"
+	"crypto/ecdh"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +20,7 @@ import (
 	"time"
 
 	"v6node/internal/model"
+	"v6node/internal/proxyengine"
 )
 
 const (
@@ -146,7 +149,15 @@ func ParseCredential(rawKeyOrConf, optionalAddress string) (*SurfsharkSecret, st
 		addr = DefaultAddress
 	}
 
-	hint := "wg …" + privKey[len(privKey)-6:]
+	hint := "wg pub"
+	if rawKey, derr := base64.StdEncoding.DecodeString(privKey); derr == nil && len(rawKey) == 32 {
+		if pk, kerr := ecdh.X25519().NewPrivateKey(rawKey); kerr == nil {
+			pubB64 := base64.StdEncoding.EncodeToString(pk.PublicKey().Bytes())
+			if len(pubB64) >= 6 {
+				hint = "wg pub …" + pubB64[len(pubB64)-6:]
+			}
+		}
+	}
 	return &SurfsharkSecret{PrivateKey: privKey, Address: addr}, hint, nil
 }
 
@@ -468,9 +479,15 @@ func ParseClustersJSON(raw []byte) ([]SurfsharkCluster, error) {
 	return out, nil
 }
 
+var endpointSSRFGuard = proxyengine.NewSSRFGuard(false)
+
 func (c *Catalog) resolveHostIPv4(ctx context.Context, host string) []string {
 	if addr, err := netip.ParseAddr(host); err == nil && addr.Unmap().Is4() {
-		return []string{addr.Unmap().String()}
+		u := addr.Unmap()
+		if endpointSSRFGuard.CheckAddr(u, WGPort) != nil {
+			return nil
+		}
+		return []string{u.String()}
 	}
 	now := time.Now()
 	c.dnsMu.RLock()
@@ -493,7 +510,11 @@ func (c *Catalog) resolveHostIPv4(ctx context.Context, host string) []string {
 		}
 		for _, raw := range res {
 			if ip, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil && ip.Unmap().Is4() {
-				s := ip.Unmap().String()
+				u := ip.Unmap()
+				if endpointSSRFGuard.CheckAddr(u, WGPort) != nil {
+					continue
+				}
+				s := u.String()
 				if !seen[s] {
 					seen[s] = true
 					out = append(out, s)

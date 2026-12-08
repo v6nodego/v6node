@@ -179,7 +179,12 @@ func (r *SingBoxRunner) Start(ctx context.Context, configJSON []byte) (TunnelPro
 
 	cmd := exec.Command(r.BinPath, "run", "-c", "stdin")
 	cmd.Stdin = bytes.NewReader(configJSON)
-	cmd.Env = append(os.Environ(), "GOMEMLIMIT="+r.GoMemLimit)
+	// Pass a minimal environment instead of inheriting v6node-vpn's full process environment.
+	cmd.Env = []string{
+		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"GOMEMLIMIT=" + r.GoMemLimit,
+	}
+	configureChildSysProcAttr(cmd)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -235,17 +240,40 @@ func (p *realSingBoxProcess) Wait() <-chan error { return p.doneCh }
 
 func (p *realSingBoxProcess) captureLogs(r io.Reader, wg *sync.WaitGroup) {
 	defer wg.Done()
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 16*1024), 256*1024)
-	for sc.Scan() {
-		line := sanitizeLogLine(sc.Text())
-		p.mu.Lock()
-		if len(p.ring) >= 100 {
-			p.ring = p.ring[1:]
+	const maxStoredLineBytes = 4096
+	br := bufio.NewReaderSize(r, 16*1024)
+	for {
+		var buf bytes.Buffer
+		for {
+			chunk, isPrefix, err := br.ReadLine()
+			if len(chunk) > 0 && buf.Len() < maxStoredLineBytes {
+				remain := maxStoredLineBytes - buf.Len()
+				if len(chunk) > remain {
+					chunk = chunk[:remain]
+				}
+				buf.Write(chunk)
+			}
+			if err != nil {
+				if buf.Len() > 0 {
+					p.appendLogLine(sanitizeLogLine(buf.String()))
+				}
+				return
+			}
+			if !isPrefix {
+				break
+			}
 		}
-		p.ring = append(p.ring, line)
-		p.mu.Unlock()
+		p.appendLogLine(sanitizeLogLine(buf.String()))
 	}
+}
+
+func (p *realSingBoxProcess) appendLogLine(line string) {
+	p.mu.Lock()
+	if len(p.ring) >= 100 {
+		p.ring = p.ring[1:]
+	}
+	p.ring = append(p.ring, line)
+	p.mu.Unlock()
 }
 
 func (p *realSingBoxProcess) Logs() []string {

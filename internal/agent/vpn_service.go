@@ -895,7 +895,11 @@ func (s *VPNService) CreateVPNProxies(ctx context.Context, req model.CreateVPNPr
 	for i, port := range ports {
 		var srvIP string
 		if i == 0 && req.ServerIP != "" {
-			srvIP = strings.TrimSpace(req.ServerIP)
+			candidate := strings.TrimSpace(req.ServerIP)
+			if err := s.validateServerIPForLease(ctx, *lease, locKey, candidate); err != nil {
+				return nil, err
+			}
+			srvIP = candidate
 		} else {
 			picked, pickErr := s.pickServerForLease(ctx, *lease, locKey, usedServers)
 			if pickErr != nil {
@@ -2471,15 +2475,134 @@ func (s *VPNService) WakePort(ctx context.Context, port int) error {
 	if !p.Enabled {
 		return fmt.Errorf("port %d đang bị tắt", port)
 	}
+	lease, err := s.repo.GetVPNLease(ctx, p.VPNLeaseID)
+	if err != nil || lease == nil {
+		return fmt.Errorf("không tìm thấy VPN lease %q cho port %d", p.VPNLeaseID, port)
+	}
+	allProxies, err := s.repo.ListProxies(ctx)
+	if err != nil {
+		return err
+	}
 	s.rtMu.Lock()
 	rt := s.runtimes[port]
 	alreadyActive := rt != nil && (rt.slot != nil || rt.state == model.VPNStateQueued || rt.state == model.VPNStateConnecting || rt.state == model.VPNStateVerifying)
-	s.rtMu.Unlock()
 	if alreadyActive {
+		s.rtMu.Unlock()
 		return nil
+	}
+	// Enforce lease seat_budget across currently active tunnels so waking a failed/sleeping port cannot exceed budget.
+	activeSeats := 0
+	for _, op := range allProxies {
+		if op.Port == port || !op.Enabled || op.VPNLeaseID != lease.ID {
+			continue
+		}
+		if ort := s.runtimes[op.Port]; ort != nil {
+			if ort.slot != nil || ort.state == model.VPNStateQueued || ort.state == model.VPNStateConnecting || ort.state == model.VPNStateVerifying || ort.state == model.VPNStateOnline || ort.state == model.VPNStateRetrying {
+				activeSeats++
+			}
+		}
+	}
+	s.rtMu.Unlock()
+	if activeSeats >= lease.SeatBudget {
+		return fmt.Errorf("không thể đánh thức port %d: đã đạt giới hạn seat_budget của lease (%d/%d)", port, activeSeats, lease.SeatBudget)
 	}
 	s.launchPortSupervisor(*p)
 	return nil
+}
+
+func (s *VPNService) validateServerIPForLease(ctx context.Context, lease model.VPNAccountLease, locKey, candidate string) error {
+	if candidate == "" {
+		return errors.New("server_ip không được để trống")
+	}
+	if ip, err := netip.ParseAddr(candidate); err == nil {
+		if s.ssrf != nil {
+			if serr := s.ssrf.CheckAddr(ip.Unmap(), 443); serr != nil {
+				return fmt.Errorf("server_ip %q bị chặn bởi chính sách SSRF: %w", candidate, serr)
+			}
+		}
+	} else if lease.Provider != model.VPNProviderFile {
+		return fmt.Errorf("server_ip %q phải là địa chỉ IP hợp lệ", candidate)
+	}
+
+	switch lease.Provider {
+	case model.VPNProviderFile:
+		sec, err := fileprovider.DecodeFileSecret(lease.DerivedSecretJSON)
+		if err != nil {
+			return err
+		}
+		loc := sec.Location(lease.AccountID, lease.AccountName)
+		for _, srv := range loc.Servers {
+			if srv == candidate {
+				return nil
+			}
+		}
+		return fmt.Errorf("server_ip %q không thuộc danh sách server của cấu hình file", candidate)
+	case model.VPNProviderNordVPN:
+		loc, err := s.nordCatalog.LookupLocation(ctx, locKey)
+		if err != nil {
+			return err
+		}
+		for _, srv := range loc.Servers {
+			if srv.IP == candidate {
+				return nil
+			}
+		}
+		return fmt.Errorf("server_ip %q không thuộc danh sách NordVPN cho vị trí %s", candidate, locKey)
+	case model.VPNProviderExpressVPN:
+		ips, err := s.expressCatalog.ResolveServerIPs(ctx, locKey)
+		if err != nil {
+			return err
+		}
+		for _, ip := range ips {
+			if ip == candidate {
+				return nil
+			}
+		}
+		return fmt.Errorf("server_ip %q không thuộc pool ExpressVPN cho vị trí %s", candidate, locKey)
+	case model.VPNProviderZoogVPN:
+		ips, err := s.zoogCatalog.ResolveServerIPs(ctx, locKey)
+		if err != nil {
+			return err
+		}
+		for _, ip := range ips {
+			if ip == candidate {
+				return nil
+			}
+		}
+		return fmt.Errorf("server_ip %q không thuộc pool ZoogVPN cho vị trí %s", candidate, locKey)
+	case model.VPNProviderSurfshark:
+		ips, err := s.surfsharkCatalog.ResolveServerIPs(ctx, locKey)
+		if err != nil {
+			return err
+		}
+		for _, ip := range ips {
+			if ip == candidate {
+				return nil
+			}
+		}
+		return fmt.Errorf("server_ip %q không thuộc pool Surfshark cho vị trí %s", candidate, locKey)
+	case model.VPNProviderHMA:
+		var ips []string
+		var hubResp struct {
+			IPs []string `json:"ips"`
+		}
+		if err := s.callHubTunnelJSON(ctx, "/_tunnel/vpn/hma/discover", map[string]string{
+			"lease_id":     lease.ID,
+			"location_key": locKey,
+		}, &hubResp); err == nil && len(hubResp.IPs) > 0 {
+			ips = s.hmaCatalog.MergeCachedOpenVPN(locKey, hubResp.IPs)
+		} else {
+			ips = s.hmaCatalog.CachedOpenVPN(locKey)
+		}
+		for _, ip := range ips {
+			if ip == candidate {
+				return nil
+			}
+		}
+		return fmt.Errorf("server_ip %q không thuộc pool HMA cho vị trí %s", candidate, locKey)
+	default:
+		return fmt.Errorf("provider VPN không hỗ trợ: %s", lease.Provider)
+	}
 }
 
 // WakePortAndWait is invoked by proxyengine when a client connects to a sleeping VPN port.
@@ -2815,7 +2938,7 @@ func (s *VPNService) Enroll(ctx context.Context, hubURL, token string) (*model.E
 		return nil, fmt.Errorf("vpn enroll request failed: %w", err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("hub enroll failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
@@ -3014,6 +3137,9 @@ func (s *VPNService) HubRPCHandler() http.Handler {
 	mux := s.buildMux()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Header.Set("X-V6Node-Source", "hub")
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+		}
 		mux.ServeHTTP(w, r)
 	})
 }
@@ -3022,11 +3148,14 @@ func (s *VPNService) LocalCLIHandler() http.Handler {
 	mux := s.buildMux()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Header.Del("X-V6Node-Source")
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+		}
 		mux.ServeHTTP(w, r)
 	})
 }
 
-// ServeLocalSocket exposes local CLI HTTP API on Unix socket (0600 + SO_PEERCRED) or tcp://127.0.0.1:port.
+// ServeLocalSocket exposes local CLI HTTP API on Unix socket (0600 + SO_PEERCRED) or loopback tcp://127.0.0.1:port.
 func (s *VPNService) ServeLocalSocket(ctx context.Context, socketPath string) (net.Listener, error) {
 	if socketPath == "" {
 		socketPath = DefaultVPNSocketPath(s.cfg.DataDir)
@@ -3036,7 +3165,11 @@ func (s *VPNService) ServeLocalSocket(ctx context.Context, socketPath string) (n
 		err error
 	)
 	if strings.HasPrefix(socketPath, "tcp://") {
-		ln, err = net.Listen("tcp4", strings.TrimPrefix(socketPath, "tcp://"))
+		addr := strings.TrimPrefix(socketPath, "tcp://")
+		if err := validateLoopbackTCPControlAddr(addr); err != nil {
+			return nil, err
+		}
+		ln, err = net.Listen("tcp4", addr)
 	} else {
 		if err := os.MkdirAll(filepath.Dir(socketPath), 0o750); err != nil {
 			return nil, fmt.Errorf("create vpn socket dir: %w", err)
@@ -3054,6 +3187,8 @@ func (s *VPNService) ServeLocalSocket(ctx context.Context, socketPath string) (n
 	srv := &http.Server{
 		Handler:           s.LocalCLIHandler(),
 		ReadHeaderTimeout: 15 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 	go func() {
 		<-ctx.Done()

@@ -206,7 +206,11 @@ func (c *Client) doRequest(ctx context.Context, req *http.Request) ([]byte, erro
 	case resp.StatusCode == http.StatusGone:
 		return nil, &SEError{Kind: ErrGone, Status: resp.StatusCode, Message: "HTTP 410 device removed"}
 	case resp.StatusCode < 200 || resp.StatusCode >= 300:
-		return nil, &SEError{Kind: ErrHTTP, Status: resp.StatusCode, Message: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))}
+		msg := strings.TrimSpace(string(body))
+		if len(msg) > 512 {
+			msg = msg[:512] + "…"
+		}
+		return nil, &SEError{Kind: ErrHTTP, Status: resp.StatusCode, Message: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, msg)}
 	}
 	return body, nil
 }

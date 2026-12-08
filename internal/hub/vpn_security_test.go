@@ -177,4 +177,46 @@ func TestVPNAPI_ScopedAPIKeyIDOR(t *testing.T) {
 	if len(allLeases) != 2 {
 		t.Fatalf("expected 2 leases for unrestricted key, got %d", len(allLeases))
 	}
+
+	// 6. seat_budget integer overflow must be rejected cleanly
+	respOv, _ := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/vpn/accounts/"+acc.ID+"/leases", "", sessCookie, csrf, map[string]any{
+		"node_id": nodeA, "seat_budget": int(^uint(0) >> 1), // MaxInt
+	})
+	if respOv.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on seat_budget overflow, got %d", respOv.StatusCode)
+	}
+
+	// 7. public_api_url with shell injection payload must be rejected
+	respInj, _ := doJSON(t, cli, http.MethodPut, ts.URL+"/api/v1/settings", "", sessCookie, csrf, map[string]any{
+		"public_api_url": "https://api.example.com;id",
+	})
+	if respInj.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on malicious public_api_url, got %d", respInj.StatusCode)
+	}
+
+	// 8. Enroll token must NOT be consumed when submitted with wrong node_kind
+	_, rawV6Tok := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/enroll-token", "", sessCookie, csrf, map[string]any{
+		"name": "vps-kind-check", "node_kind": "ipv6", "port_start": 60500, "max_proxies": 10,
+	})
+	var v6Tok struct{ Token string `json:"token"` }
+	_ = json.Unmarshal(rawV6Tok, &v6Tok)
+
+	// Wrong kind (vpn) -> rejected
+	rWrong, _ := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/agent/enroll", "", nil, "", model.EnrollRequest{
+		Token:        v6Tok.Token,
+		NodeKind:     model.NodeKindVPN,
+		PublicKeyB64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+	})
+	if rWrong.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on mismatched enroll kind, got %d", rWrong.StatusCode)
+	}
+	// Right kind (ipv6) with SAME token -> must still succeed (not wasted!)
+	rRight, rawRight := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/agent/enroll", "", nil, "", model.EnrollRequest{
+		Token:        v6Tok.Token,
+		NodeKind:     model.NodeKindIPv6,
+		PublicKeyB64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+	})
+	if rRight.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 when retrying unconsumed token with correct kind, got %d: %s", rRight.StatusCode, string(rawRight))
+	}
 }

@@ -194,6 +194,31 @@ func TestFileParsersRejectUnsafeDirectives(t *testing.T) {
 	if _, err := fileprovider.ParseOvpn(extAuthOVPN); err == nil {
 		t.Fatal("expected OpenVPN parser to reject external auth-user-pass file path")
 	}
+	// Reject weak/none cipher & auth
+	if _, err := fileprovider.ParseOvpn(strings.Replace(sampleOvpn, "cipher AES-256-GCM", "cipher none", 1)); err == nil {
+		t.Fatal("expected OpenVPN parser to reject cipher none")
+	}
+	if _, err := fileprovider.ParseOvpn(strings.Replace(sampleOvpn, "cipher AES-256-GCM", "cipher BF-CBC", 1)); err == nil {
+		t.Fatal("expected OpenVPN parser to reject cipher BF-CBC")
+	}
+	if _, err := fileprovider.ParseOvpn(strings.Replace(sampleOvpn, "auth SHA256", "auth none", 1)); err == nil {
+		t.Fatal("expected OpenVPN parser to reject auth none")
+	}
+	// Malformed WG line must never echo PrivateKey secret into error message
+	if _, err := fileprovider.ParseWireGuardConf("[Interface]\nPrivateKey SUPER_SECRET_KEY_VALUE_12345\n"); err == nil {
+		t.Fatal("expected WireGuard parser to fail on missing '='")
+	} else if strings.Contains(err.Error(), "SUPER_SECRET_KEY_VALUE_12345") {
+		t.Fatalf("WireGuard parser leaked secret in error message: %v", err)
+	}
+	// File provider must reject SSRF private/loopback/metadata endpoints
+	ssrfWG := strings.ReplaceAll(sampleWGConf, "198.51.100.10:51820", "169.254.169.254:51820")
+	if _, err := fileprovider.ParseConfigAuto(ssrfWG, "", "", "US", "Test"); err == nil {
+		t.Fatal("expected ParseConfigAuto to reject metadata IP endpoint")
+	}
+	ssrfOVPN := strings.ReplaceAll(sampleOvpn, "198.51.100.20", "127.0.0.1")
+	if _, err := fileprovider.ParseConfigAuto(ssrfOVPN, "u", "p", "US", "Test"); err == nil {
+		t.Fatal("expected ParseConfigAuto to reject loopback OVPN endpoint")
+	}
 }
 
 func TestLinuxLoopbackAllocationAndServerPartitionH1(t *testing.T) {

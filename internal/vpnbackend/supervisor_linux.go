@@ -6,8 +6,10 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // MemAvailableMB reads Linux /proc/meminfo MemAvailable in MiB (M4 RAM guard).
@@ -41,4 +43,11 @@ func setOOMScoreAdj(pid int, score int) {
 	}
 	path := fmt.Sprintf("/proc/%d/oom_score_adj", pid)
 	_ = os.WriteFile(path, []byte(strconv.Itoa(score)), 0o644)
+}
+
+// configureChildSysProcAttr ensures the kernel sends SIGKILL to sing-box children if v6node-vpn exits unexpectedly.
+func configureChildSysProcAttr(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Pdeathsig: syscall.SIGKILL,
+	}
 }

@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"v6node/internal/model"
+	"v6node/internal/proxyengine"
 )
 
 const (
@@ -141,9 +142,9 @@ func ValidateCredentials(username, password string) (*ExpressSecret, string, err
 	if len(u) > MaxCredentialBytes || len(p) > MaxCredentialBytes {
 		return nil, "", fmt.Errorf("expressvpn: username/password vượt quá giới hạn %d bytes", MaxCredentialBytes)
 	}
-	hint := u
+	hint := "••••"
 	if len(u) > 6 {
-		hint = "…" + u[len(u)-6:]
+		hint = "…" + u[len(u)-4:]
 	}
 	return &ExpressSecret{Username: u, Password: p}, "user " + hint, nil
 }
@@ -295,9 +296,15 @@ func (c *Catalog) ResolveServerIPs(ctx context.Context, locKey string) ([]string
 	return ips, nil
 }
 
+var endpointSSRFGuard = proxyengine.NewSSRFGuard(false)
+
 func (c *Catalog) resolveHostIPv4(ctx context.Context, host string) []string {
 	if addr, err := netip.ParseAddr(host); err == nil && addr.Unmap().Is4() {
-		return []string{addr.Unmap().String()}
+		u := addr.Unmap()
+		if endpointSSRFGuard.CheckAddr(u, ServerPort) != nil {
+			return nil
+		}
+		return []string{u.String()}
 	}
 	now := time.Now()
 	c.dnsMu.RLock()
@@ -320,7 +327,11 @@ func (c *Catalog) resolveHostIPv4(ctx context.Context, host string) []string {
 		}
 		for _, raw := range res {
 			if ip, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil && ip.Unmap().Is4() {
-				s := ip.Unmap().String()
+				u := ip.Unmap()
+				if endpointSSRFGuard.CheckAddr(u, ServerPort) != nil {
+					continue
+				}
+				s := u.String()
 				if !seen[s] {
 					seen[s] = true
 					out = append(out, s)

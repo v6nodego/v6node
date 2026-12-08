@@ -39,7 +39,8 @@ func ParseWireGuardConf(content string) (*ParsedWireGuard, error) {
 		out        ParsedWireGuard
 	)
 
-	for _, rawLine := range lines {
+	for idx, rawLine := range lines {
+		lineNum := idx + 1
 		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
 			continue
@@ -63,13 +64,14 @@ func ParseWireGuardConf(content string) (*ParsedWireGuard, error) {
 
 		eq := strings.IndexByte(line, '=')
 		if eq <= 0 {
-			return nil, fmt.Errorf("file: malformed WireGuard line: %q", line)
+			// Never echo raw line contents so malformed PrivateKey/PresharedKey lines cannot leak secrets into errors.
+			return nil, fmt.Errorf("file: malformed WireGuard syntax at line %d (expected key = value)", lineNum)
 		}
 		key := strings.TrimSpace(line[:eq])
 		keyLow := strings.ToLower(key)
 		val := strings.TrimSpace(line[eq+1:])
 		if section == "" {
-			return nil, fmt.Errorf("file: key %q appears before [Interface]/[Peer]", key)
+			return nil, fmt.Errorf("file: key at line %d appears before [Interface]/[Peer]", lineNum)
 		}
 
 		if section == "interface" {
@@ -81,12 +83,12 @@ func ParseWireGuardConf(content string) (*ParsedWireGuard, error) {
 			case "mtu":
 				n, err := strconv.Atoi(val)
 				if err != nil || n < 576 || n > 65535 {
-					return nil, fmt.Errorf("file: invalid WireGuard MTU %q", val)
+					return nil, fmt.Errorf("file: invalid WireGuard MTU at line %d", lineNum)
 				}
 				out.MTU = n
 			default:
 				if !ignorableWGInterfaceKeys[keyLow] {
-					return nil, fmt.Errorf("file: unsupported WireGuard [Interface] directive %q", key)
+					return nil, fmt.Errorf("file: unsupported WireGuard [Interface] directive %q (line %d)", truncateSafeKey(key), lineNum)
 				}
 			}
 		} else {
@@ -115,7 +117,7 @@ func ParseWireGuardConf(content string) (*ParsedWireGuard, error) {
 				}
 				out.Keepalive = n
 			default:
-				return nil, fmt.Errorf("file: unsupported WireGuard [Peer] directive %q", key)
+				return nil, fmt.Errorf("file: unsupported WireGuard [Peer] directive %q (line %d)", truncateSafeKey(key), lineNum)
 			}
 		}
 	}
@@ -146,4 +148,14 @@ func splitCSVTrim(s string) []string {
 		}
 	}
 	return out
+}
+
+func truncateSafeKey(k string) string {
+	if idx := strings.IndexAny(k, " \t"); idx > 0 {
+		k = k[:idx]
+	}
+	if len(k) > 32 {
+		return k[:32] + "…"
+	}
+	return k
 }

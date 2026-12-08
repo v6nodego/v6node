@@ -18,8 +18,11 @@ func TestExpressVPNValidateAndCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if hint != "user …abcdef" {
+	if hint != "user …cdef" {
 		t.Fatalf("unexpected hint: %s", hint)
+	}
+	if _, shortHint, err := ValidateCredentials("short", "myopenpass123"); err != nil || shortHint != "user ••••" {
+		t.Fatalf("expected short username to be masked, got hint=%q err=%v", shortHint, err)
 	}
 
 	cat := NewCatalog()

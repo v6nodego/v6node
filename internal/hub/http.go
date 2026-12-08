@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -301,14 +302,18 @@ func (s *Service) Handler() http.Handler {
 		apiURL, _ := s.repo.GetMeta(r.Context(), "public_api_url")
 		if apiURL == "" {
 			apiURL = "https://api.domain.com"
+		} else if clean, verr := validatePublicHubURL(apiURL); verr == nil {
+			apiURL = clean
+		} else {
+			apiURL = "https://api.domain.com"
 		}
 		var oneLiner string
 		if nodeKind == model.NodeKindVPN {
 			oneLiner = fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo VPN_ONLY=1 HUB_URL=%s VPN_ENROLL_TOKEN=%s VPN_PORT_START=%d VPN_MAX_PROXIES=%d bash",
-				apiURL, tok, ps, mp)
+				shellSingleQuote(apiURL), shellSingleQuote(tok), ps, mp)
 		} else {
 			oneLiner = fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo HUB_URL=%s ENROLL_TOKEN=%s PORT_START=%d MAX_PROXIES=%d bash",
-				apiURL, tok, ps, mp)
+				shellSingleQuote(apiURL), shellSingleQuote(tok), ps, mp)
 		}
 		writeJSON(w, http.StatusCreated, map[string]any{
 			"token":      tok,
@@ -481,14 +486,18 @@ func (s *Service) Handler() http.Handler {
 		apiURL, _ := s.repo.GetMeta(r.Context(), "public_api_url")
 		if apiURL == "" {
 			apiURL = "https://api.domain.com"
+		} else if clean, verr := validatePublicHubURL(apiURL); verr == nil {
+			apiURL = clean
+		} else {
+			apiURL = "https://api.domain.com"
 		}
 		var cmd string
 		if node.NodeKind == model.NodeKindVPN {
 			cmd = fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo VPN_ONLY=1 HUB_URL=%s RESTORE_FROM_HUB=%s RESTORE_TOKEN=%s bash",
-				apiURL, node.ID, tok)
+				shellSingleQuote(apiURL), shellSingleQuote(node.ID), shellSingleQuote(tok))
 		} else {
 			cmd = fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo HUB_URL=%s RESTORE_FROM_HUB=%s RESTORE_TOKEN=%s bash",
-				apiURL, node.ID, tok)
+				shellSingleQuote(apiURL), shellSingleQuote(node.ID), shellSingleQuote(tok))
 		}
 		writeJSON(w, http.StatusCreated, map[string]any{
 			"node_id":       node.ID,
@@ -1177,10 +1186,20 @@ func (s *Service) Handler() http.Handler {
 			return
 		}
 		if body.PublicAPIURL != nil {
-			_ = s.repo.SetMeta(r.Context(), "public_api_url", strings.TrimRight(strings.TrimSpace(*body.PublicAPIURL), "/"))
+			clean, err := validatePublicHubURL(*body.PublicAPIURL)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, "public_api_url không hợp lệ: "+err.Error())
+				return
+			}
+			_ = s.repo.SetMeta(r.Context(), "public_api_url", clean)
 		}
 		if body.PublicUIURL != nil {
-			_ = s.repo.SetMeta(r.Context(), "public_ui_url", strings.TrimRight(strings.TrimSpace(*body.PublicUIURL), "/"))
+			clean, err := validatePublicHubURL(*body.PublicUIURL)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, "public_ui_url không hợp lệ: "+err.Error())
+				return
+			}
+			_ = s.repo.SetMeta(r.Context(), "public_ui_url", clean)
 		}
 		if body.TelegramBotToken != nil && *body.TelegramBotToken != "" {
 			_ = s.repo.SetSecretMeta(r.Context(), "telegram_bot_token", strings.TrimSpace(*body.TelegramBotToken))
@@ -1226,7 +1245,35 @@ func (s *Service) Handler() http.Handler {
 		uiHandler.ServeHTTP(w, r)
 	})
 
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil && !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func validatePublicHubURL(raw string) (string, error) {
+	s := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if s == "" {
+		return "", nil
+	}
+	if strings.ContainsAny(s, " \t\r\n'\"`$;&|<>()\\") {
+		return "", errors.New("chứa ký tự không hợp lệ")
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return "", errors.New("định dạng URL không hợp lệ")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return "", errors.New("chỉ hỗ trợ scheme https hoặc http")
+	}
+	return s, nil
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // handleQuickRotate serves GET/POST /api/v1/r/{token} (H9).
@@ -1279,19 +1326,20 @@ func (s *Service) handleQuickRotate(w http.ResponseWriter, r *http.Request) {
 	node, _ := s.repo.GetNode(r.Context(), rec.NodeID)
 	isVPN := node != nil && node.NodeKind == model.NodeKindVPN
 
-	// Enforce cooldown per port: 15s for IPv6, 45s for VPN (H3)
+	// Atomically check & claim cooldown per port: 15s for IPv6, 45s for VPN (H3)
 	cooldown := s.cfg.QuickRotateCD
 	if isVPN {
 		cooldown = s.cfg.VPNQuickRotateCD
 	}
-	if rec.LastRotatedAt != nil {
-		elapsed := time.Since(*rec.LastRotatedAt)
-		if elapsed < cooldown {
-			retryAfter := int((cooldown - elapsed).Seconds()) + 1
-			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
-			writeErr(w, http.StatusTooManyRequests, fmt.Sprintf("cooldown active, retry in %ds", retryAfter))
-			return
-		}
+	retryAfter, err := s.repo.ClaimQuickRotateCooldown(r.Context(), rec.NodeID, rec.Port, cooldown)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if retryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		writeErr(w, http.StatusTooManyRequests, fmt.Sprintf("cooldown active, retry in %ds", retryAfter))
+		return
 	}
 
 	if isVPN {
@@ -1304,7 +1352,6 @@ func (s *Service) handleQuickRotate(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, code, err.Error())
 			return
 		}
-		_ = s.repo.TouchQuickRotateTime(r.Context(), rec.NodeID, rec.Port)
 		writeJSON(w, http.StatusAccepted, map[string]any{
 			"ok":         true,
 			"accepted":   true,
@@ -1325,7 +1372,6 @@ func (s *Service) handleQuickRotate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, code, err.Error())
 		return
 	}
-	_ = s.repo.TouchQuickRotateTime(r.Context(), rec.NodeID, rec.Port)
 	_ = s.WaitForAppliedRev(r.Context(), rec.NodeID, rotRes.Rev)
 
 	// Response intentionally omits username/password credentials!

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -20,6 +21,9 @@ func (s *Service) HubRPCHandler() http.Handler {
 	mux := s.buildMux()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Header.Set("X-V6Node-Source", "hub")
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+		}
 		mux.ServeHTTP(w, r)
 	})
 }
@@ -29,12 +33,30 @@ func (s *Service) LocalCLIHandler() http.Handler {
 	mux := s.buildMux()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Header.Del("X-V6Node-Source")
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+		}
 		mux.ServeHTTP(w, r)
 	})
 }
 
+func validateLoopbackTCPControlAddr(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("địa chỉ tcp control socket không hợp lệ %q: %w", addr, err)
+	}
+	if strings.EqualFold(host, "localhost") {
+		return nil
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil || !ip.Unmap().IsLoopback() {
+		return fmt.Errorf("tcp control socket chỉ được phép bind loopback (127.0.0.1/localhost), từ chối %q", addr)
+	}
+	return nil
+}
+
 // ServeLocalSocket starts the local CLI control server on a Unix socket (0600 + SO_PEERCRED on Linux)
-// or tcp://127.0.0.1:port if explicitly configured.
+// or loopback tcp://127.0.0.1:port if explicitly configured.
 func (s *Service) ServeLocalSocket(ctx context.Context, socketPath string) (net.Listener, error) {
 	if socketPath == "" {
 		socketPath = DefaultSocketPath(s.cfg.DataDir)
@@ -45,6 +67,9 @@ func (s *Service) ServeLocalSocket(ctx context.Context, socketPath string) (net.
 	)
 	if strings.HasPrefix(socketPath, "tcp://") {
 		addr := strings.TrimPrefix(socketPath, "tcp://")
+		if err := validateLoopbackTCPControlAddr(addr); err != nil {
+			return nil, err
+		}
 		ln, err = net.Listen("tcp4", addr)
 	} else {
 		if err := os.MkdirAll(filepath.Dir(socketPath), 0o750); err != nil {
@@ -64,6 +89,8 @@ func (s *Service) ServeLocalSocket(ctx context.Context, socketPath string) (net.
 	srv := &http.Server{
 		Handler:           s.LocalCLIHandler(),
 		ReadHeaderTimeout: 15 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 	go func() {
 		<-ctx.Done()

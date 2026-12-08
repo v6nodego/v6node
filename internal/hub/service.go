@@ -60,6 +60,7 @@ type Config struct {
 	ExpressCatalog   *expressvpn.Catalog
 	ZoogCatalog      *zoogvpn.Catalog
 	SurfsharkCatalog *surfshark.Catalog
+	WARPAPIBase      string
 	Logger           *slog.Logger
 }
 
@@ -680,7 +681,7 @@ func (s *Service) CallNodeJSON(ctx context.Context, nodeID, method, path string,
 		return http.StatusBadGateway, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		return http.StatusBadGateway, err
 	}
@@ -707,7 +708,7 @@ func (s *Service) EnrollNode(ctx context.Context, req model.EnrollRequest, obser
 	if req.Token == "" || req.PublicKeyB64 == "" {
 		return nil, errors.New("token and public_key_b64 are required")
 	}
-	tokRec, err := s.repo.ConsumeEnrollToken(ctx, req.Token)
+	tokRec, err := s.repo.ConsumeEnrollToken(ctx, req.Token, req.NodeKind)
 	if err != nil {
 		return nil, err
 	}

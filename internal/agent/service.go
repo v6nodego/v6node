@@ -1845,7 +1845,7 @@ func (s *Service) Enroll(ctx context.Context, hubURL, token string) (*model.Enro
 		return nil, fmt.Errorf("enroll request failed: %w", err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("hub enroll failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}

@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"v6node/internal/model"
+	"v6node/internal/proxyengine"
 )
 
 const (
@@ -270,9 +271,15 @@ func (c *Catalog) ResolveServerIPs(ctx context.Context, locKey string) ([]string
 	return ips, nil
 }
 
+var endpointSSRFGuard = proxyengine.NewSSRFGuard(false)
+
 func (c *Catalog) resolveHostIPv4(ctx context.Context, host string) []string {
 	if addr, err := netip.ParseAddr(host); err == nil && addr.Unmap().Is4() {
-		return []string{addr.Unmap().String()}
+		u := addr.Unmap()
+		if endpointSSRFGuard.CheckAddr(u, ServerPort) != nil {
+			return nil
+		}
+		return []string{u.String()}
 	}
 	now := time.Now()
 	c.dnsMu.RLock()
@@ -291,7 +298,11 @@ func (c *Catalog) resolveHostIPv4(ctx context.Context, host string) []string {
 		var out []string
 		for _, raw := range res {
 			if ip, perr := netip.ParseAddr(strings.TrimSpace(raw)); perr == nil && ip.Unmap().Is4() {
-				s := ip.Unmap().String()
+				u := ip.Unmap()
+				if endpointSSRFGuard.CheckAddr(u, ServerPort) != nil {
+					continue
+				}
+				s := u.String()
 				if !seen[s] {
 					seen[s] = true
 					out = append(out, s)
