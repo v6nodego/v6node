@@ -59,17 +59,22 @@ func (s *Service) runAutoRotatePass(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	defs := s.GetDefaults(ctx)
 	now := time.Now().UTC()
 	var due []int
 	for _, p := range proxies {
-		if !p.Enabled || p.AutoRotateMin <= 0 || p.EgressFamily != model.FamilyIPv6 {
+		rotMin := p.AutoRotateMin
+		if rotMin < 0 {
+			rotMin = defs.DefaultAutoRotateMin
+		}
+		if !p.Enabled || rotMin <= 0 || p.EgressFamily != model.FamilyIPv6 {
 			continue
 		}
 		last := p.CreatedAt
 		if p.LastRotatedAt != nil {
 			last = *p.LastRotatedAt
 		}
-		if now.Sub(last) >= time.Duration(p.AutoRotateMin)*time.Minute {
+		if now.Sub(last) >= time.Duration(rotMin)*time.Minute {
 			due = append(due, p.Port)
 		}
 	}

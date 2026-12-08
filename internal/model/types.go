@@ -33,12 +33,21 @@ const (
 	VPNProviderSurfshark  = "surfshark"
 )
 
+// VPN rotation strategies (per-port).
+const (
+	VPNRotateSameLocation = "same_location" // default: rotate server IP inside current city/location
+	VPNRotateSameCountry  = "same_country"  // rotate across cities within the same country
+	VPNRotateAnyGeo       = "any_geo"       // rotate across any location available on the lease
+	VPNRotatePool         = "pool"          // rotate across an explicit list of locations
+)
+
 // VPN tunnel health state machine states.
 const (
 	VPNStateQueued     = "queued"
 	VPNStateConnecting = "connecting"
 	VPNStateVerifying  = "verifying"
 	VPNStateOnline     = "online"
+	VPNStateSleeping   = "sleeping"
 	VPNStateRetrying   = "retrying"
 	VPNStateFailed     = "failed"
 	VPNStateStopped    = "stopped"
@@ -98,16 +107,19 @@ type Proxy struct {
 	EgressIP      string     `json:"egress_ip"`
 	EgressFamily  string     `json:"egress_family"`
 	IPv4Fallback  bool       `json:"ipv4_fallback"`
-	SharedBase    bool       `json:"shared_base"`
-	Enabled       bool       `json:"enabled"`
-	AutoRotateMin int        `json:"auto_rotate_min"`
-	Generation    int64      `json:"generation"`
-	Note          string     `json:"note,omitempty"`
-	VPNLeaseID    string     `json:"vpn_lease_id,omitempty"`
-	VPNProvider   string     `json:"vpn_provider,omitempty"`
-	VPNLocation   string     `json:"vpn_location,omitempty"`
-	VPNServerIP   string     `json:"vpn_server_ip,omitempty"`
-	LastRotatedAt *time.Time `json:"last_rotated_at,omitempty"`
+	SharedBase        bool       `json:"shared_base"`
+	Enabled           bool       `json:"enabled"`
+	AutoRotateMin     int        `json:"auto_rotate_min"`
+	IdleDisconnectMin int        `json:"idle_disconnect_min"` // -1 = inherit node default, 0 = disabled (always connected), >0 = sleep after N idle mins
+	Generation        int64      `json:"generation"`
+	Note              string     `json:"note,omitempty"`
+	VPNLeaseID        string     `json:"vpn_lease_id,omitempty"`
+	VPNProvider       string     `json:"vpn_provider,omitempty"`
+	VPNLocation       string     `json:"vpn_location,omitempty"`
+	VPNServerIP       string     `json:"vpn_server_ip,omitempty"`
+	VPNRotateScope    string     `json:"vpn_rotate_scope,omitempty"` // same_location | same_country | any_geo | pool
+	VPNRotatePool  []string   `json:"vpn_rotate_pool,omitempty"`
+	LastRotatedAt  *time.Time `json:"last_rotated_at,omitempty"`
 	CreatedAt     time.Time  `json:"created_at"`
 	UpdatedAt     time.Time  `json:"updated_at"`
 }
@@ -202,6 +214,15 @@ type NodeStatus struct {
 	ActiveConns     int64    `json:"active_conns"`
 }
 
+// NodeDefaults holds node-wide default rotation & idle-disconnect policies.
+// Ports with -1 (auto_rotate_min / idle_disconnect_min) or "" (vpn_rotate_scope) inherit these defaults.
+type NodeDefaults struct {
+	DefaultAutoRotateMin     int    `json:"default_auto_rotate_min"`
+	DefaultVPNRotateScope    string `json:"default_vpn_rotate_scope,omitempty"`
+	DefaultIdleDisconnectMin int    `json:"default_idle_disconnect_min"`
+	ApplyToExisting          bool   `json:"apply_to_existing,omitempty"`
+}
+
 // QuotaConfig defines the allowed port range and cap on a Node.
 type QuotaConfig struct {
 	PortStart  int `json:"port_start"`
@@ -242,14 +263,18 @@ type BulkCreateRequest struct {
 
 // EditProxyRequest updates mutable proxy settings.
 type EditProxyRequest struct {
-	Protocol      *string `json:"protocol,omitempty"`
-	Username      *string `json:"username,omitempty"`
-	Password      *string `json:"password,omitempty"`
-	EgressMode    *string `json:"egress_mode,omitempty"` // "64" | "6" | "4" | "46"
-	IPv4Fallback  *bool   `json:"ipv4_fallback,omitempty"`
-	Enabled       *bool   `json:"enabled,omitempty"`
-	AutoRotateMin *int    `json:"auto_rotate_min,omitempty"`
-	Note          *string `json:"note,omitempty"`
+	Protocol       *string  `json:"protocol,omitempty"`
+	Username       *string  `json:"username,omitempty"`
+	Password       *string  `json:"password,omitempty"`
+	EgressMode     *string  `json:"egress_mode,omitempty"` // "64" | "6" | "4" | "46"
+	IPv4Fallback   *bool    `json:"ipv4_fallback,omitempty"`
+	Enabled           *bool    `json:"enabled,omitempty"`
+	AutoRotateMin     *int     `json:"auto_rotate_min,omitempty"`
+	IdleDisconnectMin *int     `json:"idle_disconnect_min,omitempty"`
+	Note              *string  `json:"note,omitempty"`
+	VPNLocation       *string  `json:"vpn_location,omitempty"`
+	VPNRotateScope *string  `json:"vpn_rotate_scope,omitempty"`
+	VPNRotatePool  []string `json:"vpn_rotate_pool,omitempty"`
 }
 
 // BulkEgressModeRequest switches egress mode (-64, -6, -4, -46) for one or more ports.
@@ -510,16 +535,19 @@ type HubMirrorProxy struct {
 	EgressIP      string     `json:"egress_ip"`
 	EgressFamily  string     `json:"egress_family"`
 	IPv4Fallback  bool       `json:"ipv4_fallback"`
-	SharedBase    bool       `json:"shared_base"`
-	Enabled       bool       `json:"enabled"`
-	AutoRotateMin int        `json:"auto_rotate_min"`
-	Generation    int64      `json:"generation"`
-	Note          string     `json:"note,omitempty"`
-	VPNLeaseID    string     `json:"vpn_lease_id,omitempty"`
-	VPNProvider   string     `json:"vpn_provider,omitempty"`
-	VPNLocation   string     `json:"vpn_location,omitempty"`
-	VPNServerIP   string     `json:"vpn_server_ip,omitempty"`
-	VPNState      string     `json:"vpn_state,omitempty"`
+	SharedBase        bool       `json:"shared_base"`
+	Enabled           bool       `json:"enabled"`
+	AutoRotateMin     int        `json:"auto_rotate_min"`
+	IdleDisconnectMin int        `json:"idle_disconnect_min"`
+	Generation        int64      `json:"generation"`
+	Note              string     `json:"note,omitempty"`
+	VPNLeaseID        string     `json:"vpn_lease_id,omitempty"`
+	VPNProvider       string     `json:"vpn_provider,omitempty"`
+	VPNLocation       string     `json:"vpn_location,omitempty"`
+	VPNServerIP       string     `json:"vpn_server_ip,omitempty"`
+	VPNRotateScope    string     `json:"vpn_rotate_scope,omitempty"`
+	VPNRotatePool     []string   `json:"vpn_rotate_pool,omitempty"`
+	VPNState          string     `json:"vpn_state,omitempty"`
 	ExitIP        string     `json:"exit_ip,omitempty"`
 	ExitCountry   string     `json:"exit_country,omitempty"`
 	LatencyMs     int64      `json:"latency_ms,omitempty"`
@@ -629,16 +657,19 @@ type VPNLocation struct {
 
 // CreateVPNProxyRequest provisions one or more VPN-backed proxy ports on a VPN Node.
 type CreateVPNProxyRequest struct {
-	Port          int    `json:"port,omitempty"`
-	Count         int    `json:"count,omitempty"`
-	Protocol      string `json:"protocol,omitempty"`
-	Username      string `json:"username,omitempty"`
-	Password      string `json:"password,omitempty"`
-	LeaseID       string `json:"lease_id"`
-	LocationKey   string `json:"location_key"`
-	ServerIP      string `json:"server_ip,omitempty"`
-	AutoRotateMin int    `json:"auto_rotate_min,omitempty"`
-	Note          string `json:"note,omitempty"`
+	Port           int      `json:"port,omitempty"`
+	Count          int      `json:"count,omitempty"`
+	Protocol       string   `json:"protocol,omitempty"`
+	Username       string   `json:"username,omitempty"`
+	Password       string   `json:"password,omitempty"`
+	LeaseID        string   `json:"lease_id"`
+	LocationKey    string   `json:"location_key"`
+	ServerIP          string   `json:"server_ip,omitempty"`
+	AutoRotateMin     *int     `json:"auto_rotate_min,omitempty"`
+	IdleDisconnectMin *int     `json:"idle_disconnect_min,omitempty"`
+	VPNRotateScope    string   `json:"vpn_rotate_scope,omitempty"`
+	VPNRotatePool  []string `json:"vpn_rotate_pool,omitempty"`
+	Note           string   `json:"note,omitempty"`
 }
 
 // AsyncRotateResponse is returned with HTTP 202 when rotating VPN ports asynchronously (H3).

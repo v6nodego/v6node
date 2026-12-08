@@ -86,6 +86,8 @@ type VPNConfig struct {
 	SurfsharkCatalog  *surfshark.Catalog
 	StartQueue        *vpnbackend.StartQueue
 	HealthInterval    time.Duration
+	IdleCheckInterval time.Duration
+	IdleMinuteUnit    time.Duration // default time.Minute; overridable in tests
 	StartupTimeout    time.Duration
 	MinBlueGreenMemMB int64
 	MemAvailFn        func() int64
@@ -116,6 +118,7 @@ type vpnPortRuntime struct {
 	retryAt     *time.Time
 	failures    int
 	rotating    bool
+	onlineSince time.Time
 	updatedAt   time.Time
 }
 
@@ -198,6 +201,12 @@ func NewVPNService(ctx context.Context, cfg VPNConfig) (*VPNService, error) {
 	}
 	if cfg.HealthInterval <= 0 {
 		cfg.HealthInterval = 30 * time.Second
+	}
+	if cfg.IdleCheckInterval <= 0 {
+		cfg.IdleCheckInterval = 15 * time.Second
+	}
+	if cfg.IdleMinuteUnit <= 0 {
+		cfg.IdleMinuteUnit = time.Minute
 	}
 	if cfg.StartupTimeout <= 0 {
 		cfg.StartupTimeout = 20 * time.Second
@@ -342,6 +351,9 @@ func NewVPNService(ctx context.Context, cfg VPNConfig) (*VPNService, error) {
 		cancel:         runCancel,
 	}
 	s.refreshSSRFLocalIPs()
+	// Wire Wake-on-Demand hook: when a proxy client connects to a sleeping VPN port,
+	// wake sing-box automatically and wait until verified online (zero VPS IP leak!).
+	s.engine.SetUpstreamWaker(s.WakePortAndWait)
 	return s, nil
 }
 
@@ -815,6 +827,34 @@ func (s *VPNService) CreateVPNProxies(ctx context.Context, req model.CreateVPNPr
 		}
 	}
 
+	// Resolve rotation & idle policies (nil -> -1 inherit Node defaults)
+	rotScope := ""
+	if strings.TrimSpace(req.VPNRotateScope) != "" {
+		var serr error
+		rotScope, serr = normalizeVPNRotateScope(req.VPNRotateScope)
+		if serr != nil {
+			return nil, serr
+		}
+	}
+	rotPool := sanitizeLocationPool(req.VPNRotatePool)
+	if rotScope == model.VPNRotatePool && len(rotPool) == 0 {
+		rotPool = []string{locKey}
+	}
+	autoRot := -1
+	if req.AutoRotateMin != nil {
+		if *req.AutoRotateMin < -1 {
+			return nil, errors.New("auto_rotate_min không hợp lệ")
+		}
+		autoRot = *req.AutoRotateMin
+	}
+	idleDisc := -1
+	if req.IdleDisconnectMin != nil {
+		if *req.IdleDisconnectMin < -1 {
+			return nil, errors.New("idle_disconnect_min không hợp lệ")
+		}
+		idleDisc = *req.IdleDisconnectMin
+	}
+
 	// Pre-select disjoint servers so each port gets a distinct server IP (H1)
 	now := time.Now().UTC()
 	created := make([]model.Proxy, 0, len(ports))
@@ -843,24 +883,27 @@ func (s *VPNService) CreateVPNProxies(ctx context.Context, req model.CreateVPNPr
 		}
 
 		p := model.Proxy{
-			Port:          port,
-			Backend:       model.BackendVPN,
-			Protocol:      proto,
-			Username:      user,
-			Password:      pass,
-			EgressIP:      "", // Populated when tunnel finishes verifying exit IP
-			EgressFamily:  model.FamilyIPv4,
-			IPv4Fallback:  false,
-			Enabled:       true,
-			AutoRotateMin: req.AutoRotateMin,
-			Generation:    1,
-			Note:          req.Note,
-			VPNLeaseID:    lease.ID,
-			VPNProvider:   lease.Provider,
-			VPNLocation:   locKey,
-			VPNServerIP:   srvIP,
-			CreatedAt:     now,
-			UpdatedAt:     now,
+			Port:           port,
+			Backend:        model.BackendVPN,
+			Protocol:       proto,
+			Username:       user,
+			Password:       pass,
+			EgressIP:       "", // Populated when tunnel finishes verifying exit IP
+			EgressFamily:   model.FamilyIPv4,
+			IPv4Fallback:   false,
+			Enabled:           true,
+			AutoRotateMin:     autoRot,
+			IdleDisconnectMin: idleDisc,
+			Generation:        1,
+			Note:           req.Note,
+			VPNLeaseID:     lease.ID,
+			VPNProvider:    lease.Provider,
+			VPNLocation:    locKey,
+			VPNServerIP:    srvIP,
+			VPNRotateScope: rotScope,
+			VPNRotatePool:  rotPool,
+			CreatedAt:      now,
+			UpdatedAt:      now,
 		}
 		// Bind listener with nil upstream (kill-switch active until verified)
 		if err := s.engine.UpsertProxyWithUpstream(p, nil); err != nil {
@@ -904,7 +947,8 @@ func (s *VPNService) CreateVPNProxies(ctx context.Context, req model.CreateVPNPr
 	return resp, nil
 }
 
-// EditProxy updates mutable settings (protocol, credentials, enabled, auto_rotate_min, note).
+// EditProxy updates mutable settings (protocol, credentials, enabled, auto_rotate_min, note,
+// vpn_location for live Geo switching, and vpn_rotate_scope/vpn_rotate_pool).
 func (s *VPNService) EditProxy(ctx context.Context, port int, req model.EditProxyRequest) (*model.MutationResponse, error) {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
@@ -917,6 +961,7 @@ func (s *VPNService) EditProxy(ctx context.Context, port int, req model.EditProx
 		return nil, fmt.Errorf("proxy on port %d not found", port)
 	}
 	wasEnabled := p.Enabled
+	locationChanged := false
 
 	if req.Protocol != nil {
 		proto, err := normalizeProtocol(*req.Protocol)
@@ -935,10 +980,61 @@ func (s *VPNService) EditProxy(ctx context.Context, port int, req model.EditProx
 		p.Enabled = *req.Enabled
 	}
 	if req.AutoRotateMin != nil {
+		if *req.AutoRotateMin < -1 {
+			return nil, errors.New("auto_rotate_min không hợp lệ (dùng -1 cho mặc định node, 0 để tắt, >0 là số phút)")
+		}
 		p.AutoRotateMin = *req.AutoRotateMin
+	}
+	if req.IdleDisconnectMin != nil {
+		if *req.IdleDisconnectMin < -1 {
+			return nil, errors.New("idle_disconnect_min không hợp lệ (dùng -1 cho mặc định node, 0 để luôn giữ kết nối, >0 là số phút)")
+		}
+		p.IdleDisconnectMin = *req.IdleDisconnectMin
 	}
 	if req.Note != nil {
 		p.Note = *req.Note
+	}
+	if req.VPNRotateScope != nil {
+		if strings.TrimSpace(*req.VPNRotateScope) == "" {
+			p.VPNRotateScope = "" // inherit node default
+		} else {
+			scope, err := normalizeVPNRotateScope(*req.VPNRotateScope)
+			if err != nil {
+				return nil, err
+			}
+			p.VPNRotateScope = scope
+		}
+	}
+	if req.VPNRotatePool != nil {
+		p.VPNRotatePool = sanitizeLocationPool(req.VPNRotatePool)
+	}
+	if p.VPNRotateScope == model.VPNRotatePool && len(p.VPNRotatePool) == 0 {
+		return nil, errors.New("chiến lược xoay theo danh sách (pool) cần ít nhất 1 vị trí Geo")
+	}
+	if req.VPNLocation != nil {
+		newLoc := strings.TrimSpace(*req.VPNLocation)
+		if newLoc != "" && newLoc != p.VPNLocation {
+			if p.VPNProvider == model.VPNProviderFile {
+				return nil, errors.New("tài khoản VPN dạng file (.conf/.ovpn) chỉ có 1 vị trí cố định")
+			}
+			locs, lerr := s.ListLocationsForLease(ctx, p.VPNLeaseID)
+			if lerr != nil {
+				return nil, lerr
+			}
+			valid := false
+			for _, l := range locs {
+				if l.Key == newLoc {
+					valid = true
+					break
+				}
+			}
+			if !valid {
+				return nil, fmt.Errorf("vị trí Geo %q không tồn tại trên lease VPN của port %d", newLoc, port)
+			}
+			p.VPNLocation = newLoc
+			p.VPNServerIP = ""
+			locationChanged = true
+		}
 	}
 
 	rev, err := s.repo.UpsertProxy(ctx, *p)
@@ -958,12 +1054,27 @@ func (s *VPNService) EditProxy(ctx context.Context, port int, req model.EditProx
 		// Keep existing live upstream intact while updating auth/protocol in O(1)
 		s.rtMu.Lock()
 		var up *proxyengine.UpstreamTarget
+		hasLiveSlot := false
 		if rt := s.runtimes[p.Port]; rt != nil && rt.slot != nil {
 			up = rt.slot.upstream
+			hasLiveSlot = true
 		}
 		s.rtMu.Unlock()
 		if err := s.engine.UpsertProxyWithUpstream(*p, up); err != nil {
 			return nil, err
+		}
+		if locationChanged {
+			if hasLiveSlot {
+				// Switch Geo asynchronously (Blue/Green if spare seat & RAM allow, else Stop-then-Start)
+				s.wg.Add(1)
+				go func(targetPort int) {
+					defer s.wg.Done()
+					s.rotateOnePort(s.ctx, targetPort, false, "geo-change")
+				}(p.Port)
+			} else {
+				// Not yet online -> restart supervisor immediately on the newly selected Geo
+				s.launchPortSupervisor(*p)
+			}
 		}
 	}
 
@@ -1299,7 +1410,9 @@ func (s *VPNService) portSupervisorLoop(ctx context.Context, port int) {
 		rt.lastError = ""
 		rt.retryAt = nil
 		rt.failures = 0
-		rt.updatedAt = time.Now().UTC()
+		nowUTC := time.Now().UTC()
+		rt.onlineSince = nowUTC
+		rt.updatedAt = nowUTC
 		s.rtMu.Unlock()
 
 		// Persist observed exit IP / server IP if changed so Hub Mirror reflects it
@@ -1557,10 +1670,11 @@ func (s *VPNService) rotateOnePort(ctx context.Context, port int, force bool, re
 	if p.VPNServerIP != "" {
 		excl[p.VPNServerIP] = true
 	}
-	newServerIP, err := s.pickServerForLease(rotCtx, *lease, p.VPNLocation, excl)
+	targetLoc, newServerIP, err := s.pickNextLocationAndServer(rotCtx, *lease, *p, excl, reason)
 	if err != nil {
 		// Single-server fallback (e.g. .conf file with 1 endpoint): reconnect same server
 		if p.VPNServerIP != "" && lease.Provider == model.VPNProviderFile {
+			targetLoc = p.VPNLocation
 			newServerIP = p.VPNServerIP
 		} else {
 			s.setRuntimeState(port, rt.state, "", "", 0, "xoay thất bại: "+err.Error(), nil)
@@ -1597,7 +1711,9 @@ func (s *VPNService) rotateOnePort(ctx context.Context, port int, force bool, re
 		oldSlot = nil
 	}
 
-	newSlot, probeRes, authFail, startErr := s.startAndVerifySlot(rotCtx, *p, *lease, newServerIP, nextGreen)
+	candProxy := *p
+	candProxy.VPNLocation = targetLoc
+	newSlot, probeRes, authFail, startErr := s.startAndVerifySlot(rotCtx, candProxy, *lease, newServerIP, nextGreen)
 	release()
 
 	if startErr != nil {
@@ -1642,6 +1758,7 @@ func (s *VPNService) rotateOnePort(ctx context.Context, port int, force bool, re
 		oldGen = 1
 	}
 	p.EgressIP = probeRes.ExitIP
+	p.VPNLocation = targetLoc
 	p.VPNServerIP = newServerIP
 	p.Generation = oldGen + 1
 	if _, err := s.repo.RecordRotation(rotCtx, *p, oldIP, reason); err != nil {
@@ -1680,7 +1797,9 @@ func (s *VPNService) rotateOnePort(ctx context.Context, port int, force bool, re
 	cur.lastError = ""
 	cur.retryAt = nil
 	cur.failures = 0
-	cur.updatedAt = time.Now().UTC()
+	nowUTC := time.Now().UTC()
+	cur.onlineSince = nowUTC
+	cur.updatedAt = nowUTC
 	if oldSlot != nil {
 		s.drainingSlots[oldSlot.id] = oldSlot
 	}
@@ -1745,6 +1864,141 @@ func (s *VPNService) activeServersForAccount(accountID string, exceptPort int) m
 		}
 	}
 	return used
+}
+
+func normalizeVPNRotateScope(raw string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "", model.VPNRotateSameLocation:
+		return model.VPNRotateSameLocation, nil
+	case model.VPNRotateSameCountry, model.VPNRotateAnyGeo, model.VPNRotatePool:
+		return s, nil
+	default:
+		return "", fmt.Errorf("chiến lược xoay VPN không hợp lệ: %q (hỗ trợ: same_location, same_country, any_geo, pool)", raw)
+	}
+}
+
+func sanitizeLocationPool(in []string) []string {
+	seen := make(map[string]bool, len(in))
+	var out []string
+	for _, item := range in {
+		k := strings.TrimSpace(item)
+		if k != "" && !seen[k] {
+			seen[k] = true
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+func shuffleStrings(in []string) []string {
+	out := append([]string(nil), in...)
+	for i := len(out) - 1; i > 0; i-- {
+		j := rand.IntN(i + 1)
+		out[i], out[j] = out[j], out[i]
+	}
+	return out
+}
+
+// pickNextLocationAndServer chooses the next (locationKey, serverIP) honoring the port's VPNRotateScope
+// (falling back to the VPN node's default rotation scope when empty).
+func (s *VPNService) pickNextLocationAndServer(ctx context.Context, lease model.VPNAccountLease, p model.Proxy, exclude map[string]bool, reason string) (string, string, error) {
+	scope := p.VPNRotateScope
+	if scope == "" {
+		defs := s.GetDefaults(ctx)
+		scope = defs.DefaultVPNRotateScope
+	}
+	if scope == "" {
+		scope = model.VPNRotateSameLocation
+	}
+	// Explicit geo-change or file provider always uses the port's target VPNLocation directly
+	if reason == "geo-change" || lease.Provider == model.VPNProviderFile || scope == model.VPNRotateSameLocation {
+		srv, err := s.pickServerForLease(ctx, lease, p.VPNLocation, exclude)
+		return p.VPNLocation, srv, err
+	}
+
+	var candidates []string
+	switch scope {
+	case model.VPNRotatePool:
+		var others []string
+		hasCurrent := false
+		for _, k := range sanitizeLocationPool(p.VPNRotatePool) {
+			if k == p.VPNLocation {
+				hasCurrent = true
+			} else {
+				others = append(others, k)
+			}
+		}
+		candidates = append(shuffleStrings(others), p.VPNLocation)
+		if !hasCurrent && len(others) > 0 {
+			candidates = shuffleStrings(others)
+		}
+
+	case model.VPNRotateSameCountry:
+		locs, err := s.ListLocationsForLease(ctx, lease.ID)
+		if err != nil {
+			srv, serr := s.pickServerForLease(ctx, lease, p.VPNLocation, exclude)
+			return p.VPNLocation, srv, serr
+		}
+		curCC := locationCountryCode(p.VPNLocation)
+		for _, l := range locs {
+			if l.Key == p.VPNLocation && l.Country != "" {
+				curCC = strings.ToUpper(l.Country)
+				break
+			}
+		}
+		var sameCountryOther []string
+		for _, l := range locs {
+			if strings.EqualFold(l.Country, curCC) && l.Key != p.VPNLocation {
+				sameCountryOther = append(sameCountryOther, l.Key)
+			}
+		}
+		candidates = append(shuffleStrings(sameCountryOther), p.VPNLocation)
+
+	case model.VPNRotateAnyGeo:
+		locs, err := s.ListLocationsForLease(ctx, lease.ID)
+		if err != nil {
+			srv, serr := s.pickServerForLease(ctx, lease, p.VPNLocation, exclude)
+			return p.VPNLocation, srv, serr
+		}
+		curCC := locationCountryCode(p.VPNLocation)
+		for _, l := range locs {
+			if l.Key == p.VPNLocation && l.Country != "" {
+				curCC = strings.ToUpper(l.Country)
+				break
+			}
+		}
+		var diffCountry, sameCountry []string
+		for _, l := range locs {
+			if l.Key == p.VPNLocation {
+				continue
+			}
+			if !strings.EqualFold(l.Country, curCC) {
+				diffCountry = append(diffCountry, l.Key)
+			} else {
+				sameCountry = append(sameCountry, l.Key)
+			}
+		}
+		candidates = append(shuffleStrings(diffCountry), shuffleStrings(sameCountry)...)
+		candidates = append(candidates, p.VPNLocation)
+	}
+
+	if len(candidates) == 0 {
+		candidates = []string{p.VPNLocation}
+	}
+	maxTry := min(8, len(candidates))
+	var lastErr error
+	for _, locKey := range candidates[:maxTry] {
+		srv, err := s.pickServerForLease(ctx, lease, locKey, exclude)
+		if err == nil && srv != "" {
+			return locKey, srv, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("không tìm thấy server khả dụng theo chiến lược %s", scope)
+	}
+	return "", "", lastErr
 }
 
 func (s *VPNService) pickServerForLease(ctx context.Context, lease model.VPNAccountLease, locKey string, exclude map[string]bool) (string, error) {
@@ -1976,14 +2230,195 @@ func (s *VPNService) hubEchoURL(ctx context.Context) string {
 	return strings.TrimRight(hubURL, "/") + "/api/v1/echo"
 }
 
+// --- Node Defaults, Idle Tunnel Sleep & Wake-on-Demand ---
+
+// GetDefaults returns node-wide default rotation & idle-disconnect policies stored in node_meta.
+func (s *VPNService) GetDefaults(ctx context.Context) model.NodeDefaults {
+	d := model.NodeDefaults{
+		DefaultVPNRotateScope: model.VPNRotateSameLocation,
+	}
+	if v, _ := s.repo.GetMeta(ctx, "default_auto_rotate_min"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			d.DefaultAutoRotateMin = n
+		}
+	}
+	if v, _ := s.repo.GetMeta(ctx, "default_idle_disconnect_min"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			d.DefaultIdleDisconnectMin = n
+		}
+	}
+	if v, _ := s.repo.GetMeta(ctx, "default_vpn_rotate_scope"); v != "" {
+		if sc, err := normalizeVPNRotateScope(v); err == nil && sc != model.VPNRotatePool {
+			d.DefaultVPNRotateScope = sc
+		}
+	}
+	return d
+}
+
+// UpdateDefaults persists node-wide default rotation & idle-disconnect policies
+// and optionally resets existing ports to inherit them.
+func (s *VPNService) UpdateDefaults(ctx context.Context, req model.NodeDefaults) (model.NodeDefaults, int64, error) {
+	if req.DefaultAutoRotateMin < 0 {
+		return model.NodeDefaults{}, 0, errors.New("default_auto_rotate_min không được âm")
+	}
+	if req.DefaultIdleDisconnectMin < 0 {
+		return model.NodeDefaults{}, 0, errors.New("default_idle_disconnect_min không được âm")
+	}
+	scope := model.VPNRotateSameLocation
+	if strings.TrimSpace(req.DefaultVPNRotateScope) != "" {
+		sc, err := normalizeVPNRotateScope(req.DefaultVPNRotateScope)
+		if err != nil {
+			return model.NodeDefaults{}, 0, err
+		}
+		if sc == model.VPNRotatePool {
+			return model.NodeDefaults{}, 0, errors.New("mặc định cấp Node không dùng chế độ pool (chỉ hỗ trợ same_location, same_country, any_geo)")
+		}
+		scope = sc
+	}
+
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	if err := s.repo.SetMeta(ctx, "default_auto_rotate_min", strconv.Itoa(req.DefaultAutoRotateMin)); err != nil {
+		return model.NodeDefaults{}, 0, err
+	}
+	if err := s.repo.SetMeta(ctx, "default_idle_disconnect_min", strconv.Itoa(req.DefaultIdleDisconnectMin)); err != nil {
+		return model.NodeDefaults{}, 0, err
+	}
+	if err := s.repo.SetMeta(ctx, "default_vpn_rotate_scope", scope); err != nil {
+		return model.NodeDefaults{}, 0, err
+	}
+
+	var rev int64
+	if req.ApplyToExisting {
+		proxies, err := s.repo.ListProxies(ctx)
+		if err != nil {
+			return model.NodeDefaults{}, 0, err
+		}
+		for i := range proxies {
+			proxies[i].AutoRotateMin = -1
+			proxies[i].IdleDisconnectMin = -1
+			if proxies[i].VPNRotateScope != model.VPNRotatePool {
+				proxies[i].VPNRotateScope = ""
+			}
+		}
+		if len(proxies) > 0 {
+			r, err := s.repo.UpsertProxiesBatch(ctx, proxies)
+			if err != nil {
+				return model.NodeDefaults{}, 0, err
+			}
+			rev = r
+			s.notifyHubOutbox()
+		}
+	}
+	return s.GetDefaults(ctx), rev, nil
+}
+
+// SleepPort disconnects the port's sing-box tunnel (freeing RAM & VPN seat) while keeping
+// the proxy listener open for automatic Wake-on-Demand when traffic arrives.
+func (s *VPNService) SleepPort(ctx context.Context, port int, reason string) error {
+	p, err := s.repo.GetProxy(ctx, port)
+	if err != nil {
+		return err
+	}
+	if p == nil {
+		return fmt.Errorf("port %d not found", port)
+	}
+	if !p.Enabled {
+		return nil
+	}
+	s.stopPortRuntime(port, true, model.VPNStateSleeping, reason)
+	_ = s.engine.UpsertProxyWithUpstream(*p, nil)
+	go s.pushVPNStats(context.Background(), true)
+	return nil
+}
+
+// WakePort launches the supervisor for a sleeping/stopped/failed VPN port asynchronously.
+func (s *VPNService) WakePort(ctx context.Context, port int) error {
+	p, err := s.repo.GetProxy(ctx, port)
+	if err != nil {
+		return err
+	}
+	if p == nil {
+		return fmt.Errorf("port %d not found", port)
+	}
+	if !p.Enabled {
+		return fmt.Errorf("port %d đang bị tắt", port)
+	}
+	s.rtMu.Lock()
+	rt := s.runtimes[port]
+	alreadyActive := rt != nil && (rt.slot != nil || rt.state == model.VPNStateQueued || rt.state == model.VPNStateConnecting || rt.state == model.VPNStateVerifying)
+	s.rtMu.Unlock()
+	if alreadyActive {
+		return nil
+	}
+	s.launchPortSupervisor(*p)
+	return nil
+}
+
+// WakePortAndWait is invoked by proxyengine when a client connects to a sleeping VPN port.
+// It wakes the port once (coalescing concurrent requests) and waits until verified online.
+func (s *VPNService) WakePortAndWait(ctx context.Context, port int) (*proxyengine.UpstreamTarget, error) {
+	s.rtMu.Lock()
+	rt := s.runtimes[port]
+	if rt != nil && rt.slot != nil && rt.slot.upstream != nil {
+		up := rt.slot.upstream
+		s.rtMu.Unlock()
+		return up, nil
+	}
+	state := ""
+	if rt != nil {
+		state = rt.state
+	}
+	s.rtMu.Unlock()
+
+	if state == model.VPNStateSleeping {
+		if err := s.WakePort(ctx, port); err != nil {
+			return nil, err
+		}
+	} else if state != model.VPNStateQueued && state != model.VPNStateConnecting && state != model.VPNStateVerifying {
+		return nil, fmt.Errorf("vpn tunnel on port %d is not ready (state=%s)", port, fallback(state, "stopped"))
+	}
+
+	waitTimeout := s.cfg.StartupTimeout + 5*time.Second
+	if waitTimeout < 10*time.Second {
+		waitTimeout = 10 * time.Second
+	}
+	deadline := time.Now().Add(waitTimeout)
+	for time.Now().Before(deadline) {
+		s.rtMu.Lock()
+		cur := s.runtimes[port]
+		if cur != nil && cur.slot != nil && cur.slot.upstream != nil {
+			up := cur.slot.upstream
+			s.rtMu.Unlock()
+			return up, nil
+		}
+		if cur != nil && (cur.state == model.VPNStateFailed || cur.state == model.VPNStateStopped) {
+			errMsg := cur.lastError
+			s.rtMu.Unlock()
+			return nil, fmt.Errorf("vpn tunnel on port %d failed to wake: %s", port, errMsg)
+		}
+		s.rtMu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return nil, fmt.Errorf("quá thời gian đánh thức tunnel VPN trên port %d", port)
+}
+
 // --- Scheduler, Stats Push & IPv4 Watchdog ---
 
 func (s *VPNService) runVPNScheduler(ctx context.Context) {
 	autoRotTicker := time.NewTicker(30 * time.Second)
+	idleTicker := time.NewTicker(s.cfg.IdleCheckInterval)
 	statsTicker := time.NewTicker(15 * time.Second)
 	watchdogTicker := time.NewTicker(60 * time.Second)
 	retentionTicker := time.NewTicker(6 * time.Hour)
 	defer autoRotTicker.Stop()
+	defer idleTicker.Stop()
 	defer statsTicker.Stop()
 	defer watchdogTicker.Stop()
 	defer retentionTicker.Stop()
@@ -1994,6 +2429,8 @@ func (s *VPNService) runVPNScheduler(ctx context.Context) {
 			return
 		case <-autoRotTicker.C:
 			s.runVPNAutoRotatePass(ctx)
+		case <-idleTicker.C:
+			s.runVPNIdleSleepPass(ctx)
 		case <-statsTicker.C:
 			s.pushVPNStats(ctx, true)
 		case <-watchdogTicker.C:
@@ -2004,22 +2441,81 @@ func (s *VPNService) runVPNScheduler(ctx context.Context) {
 	}
 }
 
+func (s *VPNService) runVPNIdleSleepPass(ctx context.Context) {
+	proxies, err := s.repo.ListProxies(ctx)
+	if err != nil {
+		return
+	}
+	defs := s.GetDefaults(ctx)
+	now := time.Now()
+	for _, p := range proxies {
+		if !p.Enabled || p.Backend != model.BackendVPN {
+			continue
+		}
+		idleMin := p.IdleDisconnectMin
+		if idleMin < 0 {
+			idleMin = defs.DefaultIdleDisconnectMin
+		}
+		if idleMin <= 0 {
+			continue
+		}
+
+		s.rtMu.Lock()
+		rt := s.runtimes[p.Port]
+		isOnline := rt != nil && rt.state == model.VPNStateOnline && rt.slot != nil && !rt.rotating
+		onlineSince := time.Time{}
+		if rt != nil {
+			onlineSince = rt.onlineSince
+		}
+		s.rtMu.Unlock()
+		if !isOnline {
+			continue
+		}
+
+		active, lastAct, ok := s.engine.PortActivity(p.Port)
+		if !ok || active > 0 {
+			continue
+		}
+		ref := lastAct
+		if onlineSince.After(ref) {
+			ref = onlineSince
+		}
+		if now.Sub(ref) >= time.Duration(idleMin)*s.cfg.IdleMinuteUnit {
+			s.logger.Info("putting idle VPN port to sleep to free RAM & VPN seat", "port", p.Port, "idle_min", idleMin)
+			_ = s.SleepPort(ctx, p.Port, "")
+		}
+	}
+}
+
 func (s *VPNService) runVPNAutoRotatePass(ctx context.Context) {
 	proxies, err := s.repo.ListProxies(ctx)
 	if err != nil {
 		return
 	}
+	defs := s.GetDefaults(ctx)
 	now := time.Now().UTC()
 	var due []int
 	for _, p := range proxies {
-		if !p.Enabled || p.AutoRotateMin <= 0 {
+		rotMin := p.AutoRotateMin
+		if rotMin < 0 {
+			rotMin = defs.DefaultAutoRotateMin
+		}
+		if !p.Enabled || rotMin <= 0 {
+			continue
+		}
+		// Never wastefully wake a sleeping VPN tunnel just to rotate it!
+		s.rtMu.Lock()
+		rt := s.runtimes[p.Port]
+		isSleeping := rt != nil && rt.state == model.VPNStateSleeping
+		s.rtMu.Unlock()
+		if isSleeping {
 			continue
 		}
 		last := p.CreatedAt
 		if p.LastRotatedAt != nil {
 			last = *p.LastRotatedAt
 		}
-		if now.Sub(last) >= time.Duration(p.AutoRotateMin)*time.Minute {
+		if now.Sub(last) >= time.Duration(rotMin)*time.Minute {
 			due = append(due, p.Port)
 		}
 	}
@@ -2466,6 +2962,53 @@ func (s *VPNService) buildMux() *http.ServeMux {
 			return
 		}
 		writeJSON(w, http.StatusOK, model.QuotaConfig{PortStart: body.PortStart, MaxProxies: body.MaxProxies})
+	})
+
+	mux.HandleFunc("GET /agent/v1/defaults", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.GetDefaults(r.Context()))
+	})
+
+	mux.HandleFunc("PUT /agent/v1/defaults", func(w http.ResponseWriter, r *http.Request) {
+		var req model.NodeDefaults
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		defs, rev, err := s.UpdateDefaults(r.Context(), req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"defaults": defs,
+			"rev":      rev,
+		})
+	})
+
+	mux.HandleFunc("POST /agent/v1/proxies/{port}/wake", func(w http.ResponseWriter, r *http.Request) {
+		port, err := strconv.Atoi(r.PathValue("port"))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid port")
+			return
+		}
+		if err := s.WakePort(r.Context(), port); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{"port": port, "status": "waking"})
+	})
+
+	mux.HandleFunc("POST /agent/v1/proxies/{port}/sleep", func(w http.ResponseWriter, r *http.Request) {
+		port, err := strconv.Atoi(r.PathValue("port"))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid port")
+			return
+		}
+		if err := s.SleepPort(r.Context(), port, ""); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"port": port, "status": "sleeping"})
 	})
 
 	mux.HandleFunc("GET /agent/v1/proxies", func(w http.ResponseWriter, r *http.Request) {

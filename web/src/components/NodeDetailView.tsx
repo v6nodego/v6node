@@ -15,6 +15,9 @@ import {
   Check,
   Pencil,
   X,
+  SlidersHorizontal,
+  Moon,
+  Zap,
 } from 'lucide-react';
 import { apiFetch, formatBytes } from '../api';
 import {
@@ -33,6 +36,7 @@ import {
   HubDomain,
   HubMirrorProxy,
   HubNode,
+  NodeDefaults,
   ProxyCheckResult,
   RotationLog,
   VPNAccountLease,
@@ -83,8 +87,34 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   const [vpnProto, setVpnProto] = useState('mixed');
   const [vpnUser, setVpnUser] = useState('vpn');
   const [vpnPass, setVpnPass] = useState('');
-  const [vpnAutoRot, setVpnAutoRot] = useState(0);
+  const [vpnAutoRot, setVpnAutoRot] = useState(-1);
+  const [vpnIdleDisc, setVpnIdleDisc] = useState(-1);
+  const [vpnRotateScope, setVpnRotateScope] = useState<'' | 'same_location' | 'same_country' | 'any_geo'>('');
   const [vpnLocLoading, setVpnLocLoading] = useState(false);
+
+  // Node-level default rotation & idle-sleep policies
+  const [nodeDefaults, setNodeDefaults] = useState<NodeDefaults>({
+    default_auto_rotate_min: 0,
+    default_vpn_rotate_scope: 'same_location',
+    default_idle_disconnect_min: 0,
+  });
+  const [defAutoRot, setDefAutoRot] = useState(0);
+  const [defIdleDisc, setDefIdleDisc] = useState(0);
+  const [defRotScope, setDefRotScope] = useState<'same_location' | 'same_country' | 'any_geo'>('same_location');
+  const [defApplyExisting, setDefApplyExisting] = useState(false);
+  const defaultsLoadedRef = useRef(false);
+
+  // Per-port Rotation Strategy, Idle Sleep & Geo Switch modal
+  const [editPort, setEditPort] = useState<HubMirrorProxy | null>(null);
+  const [editAutoRot, setEditAutoRot] = useState(-1);
+  const [editIdleDisc, setEditIdleDisc] = useState(-1);
+  const [editVpnLoc, setEditVpnLoc] = useState('');
+  const [editRotateScope, setEditRotateScope] = useState<'' | 'same_location' | 'same_country' | 'any_geo' | 'pool'>('');
+  const [editRotatePool, setEditRotatePool] = useState<string[]>([]);
+  const [editLocs, setEditLocs] = useState<VPNLocation[]>([]);
+  const [editLocFilter, setEditLocFilter] = useState('');
+  const [editPoolFilter, setEditPoolFilter] = useState('');
+  const [editLocLoading, setEditLocLoading] = useState(false);
 
   // DNS assignment
   const [dnsDomainId, setDnsDomainId] = useState('');
@@ -125,12 +155,26 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         const ls = await apiFetch<VPNAccountLease[]>(`/api/v1/nodes/${nodeId}/vpn/leases`).catch(() => [] as VPNAccountLease[]);
         setVpnLeases(ls);
       }
+      if (n.online) {
+        const defs = await apiFetch<NodeDefaults>(`/api/v1/nodes/${nodeId}/defaults`).catch(() => null);
+        if (defs) {
+          setNodeDefaults(defs);
+          if (!defaultsLoadedRef.current) {
+            defaultsLoadedRef.current = true;
+            setDefAutoRot(defs.default_auto_rotate_min || 0);
+            setDefIdleDisc(defs.default_idle_disconnect_min || 0);
+            const sc = defs.default_vpn_rotate_scope;
+            setDefRotScope(sc === 'same_country' || sc === 'any_geo' ? sc : 'same_location');
+          }
+        }
+      }
     } catch (err) {
       setMsg({ type: 'err', text: err instanceof Error ? err.message : 'Lỗi tải dữ liệu' });
     }
   };
 
   useEffect(() => {
+    defaultsLoadedRef.current = false;
     void loadAll();
   }, [nodeId]);
 
@@ -186,6 +230,8 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
           username: vpnUser.trim(),
           password: vpnPass,
           auto_rotate_min: Number(vpnAutoRot),
+          idle_disconnect_min: Number(vpnIdleDisc),
+          vpn_rotate_scope: vpnRotateScope,
         },
       });
       setShowCreateVPN(false);
@@ -257,6 +303,170 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
     } finally {
       setBusy(false);
     }
+  };
+
+  const openPortSettings = async (p: HubMirrorProxy) => {
+    setEditPort(p);
+    setEditAutoRot(p.auto_rotate_min ?? 0);
+    setEditIdleDisc(p.idle_disconnect_min ?? 0);
+    setEditVpnLoc(p.vpn_location || '');
+    const sc = p.vpn_rotate_scope;
+    setEditRotateScope(
+      sc === 'same_location' || sc === 'same_country' || sc === 'any_geo' || sc === 'pool' ? sc : ''
+    );
+    setEditRotatePool(p.vpn_rotate_pool ? [...p.vpn_rotate_pool] : []);
+    setEditLocFilter('');
+    setEditPoolFilter('');
+    setEditLocs([]);
+
+    if ((isVPN || p.backend === 'vpn') && p.vpn_provider !== 'file' && p.vpn_lease_id) {
+      const lease = vpnLeases.find((l) => l.id === p.vpn_lease_id);
+      if (lease) {
+        setEditLocLoading(true);
+        try {
+          const locs = await apiFetch<VPNLocation[]>(`/api/v1/vpn/accounts/${lease.account_id}/locations`);
+          setEditLocs(locs);
+        } catch {
+          setEditLocs([]);
+        } finally {
+          setEditLocLoading(false);
+        }
+      }
+    }
+  };
+
+  const handleSaveNodeDefaults = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const saved = await apiFetch<NodeDefaults>(`/api/v1/nodes/${nodeId}/defaults`, {
+        method: 'PUT',
+        body: {
+          default_auto_rotate_min: Math.max(0, Number(defAutoRot) || 0),
+          default_idle_disconnect_min: isVPN ? Math.max(0, Number(defIdleDisc) || 0) : 0,
+          default_vpn_rotate_scope: isVPN ? defRotScope : undefined,
+          apply_to_existing: defApplyExisting,
+        },
+      });
+      setNodeDefaults(saved);
+      setDefApplyExisting(false);
+      notify(
+        'ok',
+        defApplyExisting
+          ? 'Đã lưu cài đặt mặc định Node và áp dụng cho toàn bộ port hiện có!'
+          : 'Đã lưu cài đặt mặc định cho Node!'
+      );
+      await loadAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Lưu cài đặt mặc định thất bại');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleSleep = async (p: HubMirrorProxy) => {
+    const isSleeping = p.vpn_state === 'sleeping';
+    setBusy(true);
+    try {
+      await apiFetch(`/api/v1/nodes/${nodeId}/proxies/${p.port}/${isSleeping ? 'wake' : 'sleep'}`, {
+        method: 'POST',
+      });
+      notify(
+        'ok',
+        isSleeping
+          ? `Đang đánh thức tunnel VPN port ${p.port}...`
+          : `Đã tạm ngắt tunnel VPN port ${p.port} (chế độ ngủ, tự bật lại khi có traffic)`
+      );
+      window.setTimeout(() => void loadAll(), 1200);
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Thao tác thất bại');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSavePortSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editPort) return;
+    const isPortVPN = isVPN || editPort.backend === 'vpn';
+    if (isPortVPN && editRotateScope === 'pool' && editRotatePool.length === 0) {
+      notify('err', 'Vui lòng chọn ít nhất 1 vị trí Geo trong danh sách xoay (pool)');
+      return;
+    }
+    setBusy(true);
+    try {
+      const body: Record<string, unknown> = {
+        auto_rotate_min: Number(editAutoRot) < 0 ? -1 : Number(editAutoRot) || 0,
+      };
+      if (isPortVPN) {
+        body.idle_disconnect_min = Number(editIdleDisc) < 0 ? -1 : Number(editIdleDisc) || 0;
+        body.vpn_rotate_scope = editRotateScope;
+        body.vpn_rotate_pool = editRotateScope === 'pool' ? editRotatePool : [];
+        if (editVpnLoc && editVpnLoc !== editPort.vpn_location) {
+          body.vpn_location = editVpnLoc;
+        }
+      }
+      await apiFetch(`/api/v1/nodes/${nodeId}/proxies/${editPort.port}`, {
+        method: 'PATCH',
+        body,
+      });
+      const switchedGeo = isPortVPN && editVpnLoc && editVpnLoc !== editPort.vpn_location;
+      setEditPort(null);
+      notify(
+        'ok',
+        switchedGeo
+          ? `Đã lưu cài đặt & đang đổi Geo port ${editPort.port} sang ${editVpnLoc} (chạy nền)...`
+          : `Đã cập nhật chiến lược xoay & ngắt nhàn rỗi cho port ${editPort.port}`
+      );
+      await loadAll();
+      if (switchedGeo) {
+        window.setTimeout(() => void loadAll(), 2500);
+      }
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Lưu cài đặt xoay thất bại');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const scopeName = (sc?: string): string => {
+    switch (sc) {
+      case 'same_country':
+        return 'Cùng QG';
+      case 'any_geo':
+        return 'Toàn cầu';
+      case 'pool':
+        return 'Pool';
+      default:
+        return 'Cùng vị trí';
+    }
+  };
+
+  const rotateScopeLabel = (p: HubMirrorProxy): string => {
+    if (!p.vpn_rotate_scope) {
+      return `${scopeName(nodeDefaults.default_vpn_rotate_scope)}*`;
+    }
+    if (p.vpn_rotate_scope === 'pool') {
+      return `Pool (${p.vpn_rotate_pool?.length || 0} Geo)`;
+    }
+    return scopeName(p.vpn_rotate_scope);
+  };
+
+  const effectiveRotLabel = (val: number): string => {
+    if (val < 0) {
+      const eff = nodeDefaults.default_auto_rotate_min || 0;
+      return eff > 0 ? `${eff}p*` : 'Tắt*';
+    }
+    return val > 0 ? `${val}p` : 'Tắt';
+  };
+
+  const effectiveIdleLabel = (val?: number): string => {
+    const v = val ?? 0;
+    if (v < 0) {
+      const eff = nodeDefaults.default_idle_disconnect_min || 0;
+      return eff > 0 ? `Ngắt ${eff}p*` : '';
+    }
+    return v > 0 ? `Ngắt ${v}p` : '';
   };
 
   const handleDeletePorts = async (ports: number[]) => {
@@ -512,6 +722,8 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
     switch (state) {
       case 'online':
         return <span className="rounded bg-emerald-500/15 border border-emerald-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 uppercase">online</span>;
+      case 'sleeping':
+        return <span className="rounded bg-indigo-500/15 border border-indigo-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-300 uppercase">ngủ (chờ traffic)</span>;
       case 'connecting':
       case 'verifying':
       case 'queued':
@@ -753,6 +965,89 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         </form>
       </div>
 
+      {/* Node Default Rotation & Idle Auto-Sleep Settings */}
+      <form
+        onSubmit={handleSaveNodeDefaults}
+        className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs font-semibold uppercase text-slate-300">
+            <SlidersHorizontal className="h-4 w-4 text-violet-400" />
+            <span>
+              Cài đặt mặc định của Node — Tự xoay IP {isVPN ? '& Tự ngắt VPN khi không dùng (Idle Sleep)' : ''}
+            </span>
+          </div>
+          <span className="text-[11px] text-slate-400">
+            Áp dụng cho port mới và các port để chế độ <strong>Theo mặc định Node (*)</strong>
+          </span>
+        </div>
+
+        <div className={`grid grid-cols-1 ${isVPN ? 'md:grid-cols-4' : 'md:grid-cols-2'} gap-3`}>
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">Tự xoay IP mặc định (phút, 0 = tắt)</label>
+            <input
+              type="number"
+              min={0}
+              max={10080}
+              value={defAutoRot}
+              onChange={(e) => setDefAutoRot(Math.max(0, Number(e.target.value) || 0))}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-mono text-white"
+            />
+          </div>
+          {isVPN && (
+            <>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Chiến lược xoay VPN mặc định</label>
+                <select
+                  value={defRotScope}
+                  onChange={(e) => setDefRotScope(e.target.value as 'same_location' | 'same_country' | 'any_geo')}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                >
+                  <option value="same_location">Cùng thành phố / vị trí</option>
+                  <option value="same_country">Cùng quốc gia (đổi thành phố)</option>
+                  <option value="any_geo">Ngẫu nhiên toàn cầu (đổi QG)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  Tự ngắt VPN khi rảnh (phút, 0 = luôn bật)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={10080}
+                  value={defIdleDisc}
+                  onChange={(e) => setDefIdleDisc(Math.max(0, Number(e.target.value) || 0))}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-mono text-white"
+                />
+              </div>
+            </>
+          )}
+          <div className="flex flex-col justify-end gap-1.5">
+            <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={defApplyExisting}
+                onChange={(e) => setDefApplyExisting(e.target.checked)}
+              />
+              Áp dụng cho toàn bộ port hiện có
+            </label>
+            <button
+              type="submit"
+              disabled={!node.online || busy}
+              className="w-full rounded-lg bg-violet-600/90 hover:bg-violet-500 disabled:opacity-40 px-3 py-1.5 text-xs font-semibold text-white cursor-pointer"
+            >
+              Lưu mặc định Node
+            </button>
+          </div>
+        </div>
+        {isVPN && (
+          <div className="text-[11px] text-slate-400">
+            Khi bật <strong>Tự ngắt VPN khi rảnh</strong>, các port không có traffic quá số phút đã đặt sẽ tự tắt <code>sing-box</code> để giải phóng RAM & seat VPN, và <strong>tự đánh thức ngay (Wake-on-Demand)</strong> khi có kết nối mới gửi vào port.
+          </div>
+        )}
+      </form>
+
       {/* Proxies Action Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -936,8 +1231,17 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                             {p.exit_country && <span className="rounded bg-slate-800 px-1 text-[10px] text-amber-300">{p.exit_country}</span>}
                             {p.latency_ms ? <span className="text-[10px] text-slate-400">{p.latency_ms}ms</span> : null}
                           </div>
-                          <div className="text-[10px] text-slate-400">
-                            {p.vpn_provider?.toUpperCase()} · {p.vpn_location || '—'} · gen #{p.generation}
+                          <div className="text-[10px] text-slate-400 flex flex-wrap items-center gap-1.5">
+                            <span>{p.vpn_provider?.toUpperCase()} · {p.vpn_location || '—'} · gen #{p.generation}</span>
+                            <button
+                              type="button"
+                              onClick={() => void openPortSettings(p)}
+                              title="Cài đặt tự xoay IP, chiến lược xoay, tự ngắt nhàn rỗi & đổi Geo"
+                              className="rounded border border-slate-700/80 bg-slate-950/80 hover:border-violet-500/60 px-1.5 py-0.5 text-[10px] text-violet-300 font-sans cursor-pointer"
+                            >
+                              {effectiveRotLabel(p.auto_rotate_min)} · {rotateScopeLabel(p)}
+                              {effectiveIdleLabel(p.idle_disconnect_min) ? ` · ${effectiveIdleLabel(p.idle_disconnect_min)}` : ''}
+                            </button>
                           </div>
                           {p.last_error && (
                             <div className="text-[10px] text-rose-400 font-sans truncate max-w-xs" title={p.last_error}>
@@ -964,6 +1268,14 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                             <span>
                               {p.egress_family} · gen #{p.generation}
                             </span>
+                            <button
+                              type="button"
+                              onClick={() => void openPortSettings(p)}
+                              title="Cài đặt tự xoay IP cho port này"
+                              className="rounded border border-slate-700/80 bg-slate-950/80 hover:border-sky-500/60 px-1.5 py-0.5 text-[10px] text-sky-300 font-sans cursor-pointer"
+                            >
+                              Tự xoay: {effectiveRotLabel(p.auto_rotate_min)}
+                            </button>
                           </div>
                         </>
                       )}
@@ -987,9 +1299,29 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                         )}
                       </span>
                       <button
+                        onClick={() => void openPortSettings(p)}
+                        disabled={!node.online || busy}
+                        title={isVPN ? 'Cài đặt xoay IP, tự ngắt VPN & đổi Geo' : 'Cài đặt tự xoay IP cho port'}
+                        className="rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 p-1.5 text-violet-300 cursor-pointer"
+                      >
+                        <SlidersHorizontal className="h-3.5 w-3.5" />
+                      </button>
+                      {(isVPN || p.backend === 'vpn') && (
+                        <button
+                          onClick={() => void handleToggleSleep(p)}
+                          disabled={!node.online || busy}
+                          title={p.vpn_state === 'sleeping' ? 'Đánh thức tunnel VPN ngay' : 'Tạm ngắt tunnel VPN (ngủ chờ traffic)'}
+                          className={`rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 p-1.5 cursor-pointer ${
+                            p.vpn_state === 'sleeping' ? 'text-emerald-300' : 'text-indigo-300'
+                          }`}
+                        >
+                          {p.vpn_state === 'sleeping' ? <Zap className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+                        </button>
+                      )}
+                      <button
                         onClick={() => void handleRotate([p.port], false, false)}
                         disabled={!node.online || busy}
-                        title="Xoay IPv6 (<5ms)"
+                        title={isVPN ? 'Đổi IP VPN (theo chiến lược xoay của port)' : 'Xoay IPv6 (<5ms)'}
                         className="rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 p-1.5 text-sky-300 cursor-pointer"
                       >
                         <RotateCw className="h-3.5 w-3.5" />
@@ -1297,15 +1629,40 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                   </div>
                 </div>
 
-                <div>
-                  <label className="block text-xs text-slate-400 mb-1">Tự xoay server VPN định kỳ (phút, 0 = tắt)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={vpnAutoRot}
-                    onChange={(e) => setVpnAutoRot(Number(e.target.value))}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                  />
+                <div className="grid grid-cols-3 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">Tự xoay (phút, -1=mặc định Node)</label>
+                    <input
+                      type="number"
+                      min={-1}
+                      value={vpnAutoRot}
+                      onChange={(e) => setVpnAutoRot(Number(e.target.value))}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">Ngắt rảnh (phút, -1=Node)</label>
+                    <input
+                      type="number"
+                      min={-1}
+                      value={vpnIdleDisc}
+                      onChange={(e) => setVpnIdleDisc(Number(e.target.value))}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">Chiến lược xoay IP</label>
+                    <select
+                      value={vpnRotateScope}
+                      onChange={(e) => setVpnRotateScope(e.target.value as '' | 'same_location' | 'same_country' | 'any_geo')}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
+                    >
+                      <option value="">Theo mặc định Node</option>
+                      <option value="same_location">Cùng thành phố / vị trí</option>
+                      <option value="same_country">Cùng quốc gia (đổi TP)</option>
+                      <option value="any_geo">Toàn cầu (đổi quốc gia)</option>
+                    </select>
+                  </div>
                 </div>
 
                 <div className="text-[11px] text-slate-400 bg-slate-950/60 border border-slate-800 rounded-lg p-2.5">
@@ -1330,6 +1687,313 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                 </div>
               </form>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Per-Port Rotation Strategy & Geo Switch Modal */}
+      {editPort && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 overflow-y-auto">
+          <div className="w-full max-w-xl rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-lg font-bold text-white">
+                  Chiến lược xoay IP {isVPN || editPort.backend === 'vpn' ? '& Đổi Geo' : ''} — Port {editPort.port}
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Giữ nguyên port, tài khoản <code>{editPort.username}</code> và Quick Rotate Link.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditPort(null)}
+                className="rounded-lg border border-slate-700 p-1.5 text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSavePortSettings} className="space-y-4">
+              {/* Auto-rotate timer */}
+              <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold uppercase text-slate-300">Tự xoay IP định kỳ</span>
+                  <span className="text-[11px] text-slate-400">
+                    Mặc định Node: {nodeDefaults.default_auto_rotate_min > 0 ? `${nodeDefaults.default_auto_rotate_min} phút` : 'Tắt'}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-sm text-slate-200">
+                  <span>Tự xoay mỗi</span>
+                  <input
+                    type="number"
+                    min={-1}
+                    max={10080}
+                    value={editAutoRot}
+                    onChange={(e) => setEditAutoRot(Math.max(-1, Number(e.target.value) || 0))}
+                    className="w-24 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-center font-mono text-white"
+                  />
+                  <span>phút</span>
+                  <span className="text-xs text-slate-400">
+                    ({editAutoRot < 0
+                      ? `Theo Node (${nodeDefaults.default_auto_rotate_min > 0 ? nodeDefaults.default_auto_rotate_min + 'p' : 'Tắt'})`
+                      : editAutoRot === 0
+                      ? 'Đang tắt riêng'
+                      : `Riêng port này: mỗi ${editAutoRot} phút`})
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { v: -1, label: 'Theo mặc định Node' },
+                    { v: 0, label: 'Tắt' },
+                    { v: 5, label: '5 phút' },
+                    { v: 15, label: '15 phút' },
+                    { v: 30, label: '30 phút' },
+                    { v: 60, label: '60 phút' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.v}
+                      type="button"
+                      onClick={() => setEditAutoRot(opt.v)}
+                      className={`rounded-md border px-2.5 py-1 text-xs cursor-pointer ${
+                        editAutoRot === opt.v
+                          ? 'border-emerald-500 bg-emerald-500/15 text-emerald-200 font-semibold'
+                          : 'border-slate-700 bg-slate-900 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {(isVPN || editPort.backend === 'vpn') && (
+                /* Idle auto-disconnect VPN tunnel (Wake-on-Demand) */
+                <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold uppercase text-indigo-300">
+                      Tự ngắt kết nối VPN khi không dùng (Idle Sleep)
+                    </span>
+                    <span className="text-[11px] text-slate-400">
+                      Mặc định Node: {nodeDefaults.default_idle_disconnect_min > 0 ? `${nodeDefaults.default_idle_disconnect_min} phút` : 'Luôn giữ'}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-sm text-slate-200">
+                    <span>Tự tắt tunnel sau</span>
+                    <input
+                      type="number"
+                      min={-1}
+                      max={10080}
+                      value={editIdleDisc}
+                      onChange={(e) => setEditIdleDisc(Math.max(-1, Number(e.target.value) || 0))}
+                      className="w-24 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-center font-mono text-white"
+                    />
+                    <span>phút rảnh</span>
+                    <span className="text-xs text-slate-400">
+                      ({editIdleDisc < 0
+                        ? `Theo Node (${nodeDefaults.default_idle_disconnect_min > 0 ? nodeDefaults.default_idle_disconnect_min + 'p' : 'Luôn bật'})`
+                        : editIdleDisc === 0
+                        ? 'Luôn giữ kết nối'
+                        : `Tự ngắt sau ${editIdleDisc}p không traffic`})
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      { v: -1, label: 'Theo mặc định Node' },
+                      { v: 0, label: 'Luôn giữ (0)' },
+                      { v: 5, label: '5 phút' },
+                      { v: 15, label: '15 phút' },
+                      { v: 30, label: '30 phút' },
+                      { v: 60, label: '60 phút' },
+                    ].map((opt) => (
+                      <button
+                        key={opt.v}
+                        type="button"
+                        onClick={() => setEditIdleDisc(opt.v)}
+                        className={`rounded-md border px-2.5 py-1 text-xs cursor-pointer ${
+                          editIdleDisc === opt.v
+                            ? 'border-indigo-500 bg-indigo-500/15 text-indigo-200 font-semibold'
+                            : 'border-slate-700 bg-slate-900 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    Khi port ngủ, <code>sing-box</code> sẽ tắt để không treo seat VPN & RAM; khi có client gọi lại vào port, tunnel tự bật lại ngay (Wake-on-Demand).
+                  </p>
+                </div>
+              )}
+
+              {(isVPN || editPort.backend === 'vpn') && editPort.vpn_provider !== 'file' && (
+                <>
+                  {/* Switch Geo immediately */}
+                  <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold uppercase text-violet-300">Đổi vị trí Geo ngay</span>
+                      <span className="text-[11px] text-slate-400 font-mono">
+                        Hiện tại: {editPort.vpn_location || '—'}
+                      </span>
+                    </div>
+                    {editLocLoading ? (
+                      <div className="text-xs text-slate-400 py-2">Đang tải danh sách vị trí Geo...</div>
+                    ) : (
+                      <>
+                        {editLocs.length > 5 && (
+                          <input
+                            type="text"
+                            placeholder="Tìm quốc gia / thành phố (vd: US, Japan, Singapore...)"
+                            value={editLocFilter}
+                            onChange={(e) => setEditLocFilter(e.target.value)}
+                            className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-white"
+                          />
+                        )}
+                        <select
+                          value={editVpnLoc}
+                          onChange={(e) => setEditVpnLoc(e.target.value)}
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+                        >
+                          {editLocs
+                            .filter((l) => {
+                              const q = editLocFilter.trim().toLowerCase();
+                              if (!q) return true;
+                              return `${l.country} ${l.country_name} ${l.city} ${l.label} ${l.key}`.toLowerCase().includes(q);
+                            })
+                            .map((l) => (
+                              <option key={l.key} value={l.key}>
+                                [{l.country}] {l.label} ({l.provider === 'hma' && l.server_count === 0 ? 'dynamic pool' : `${l.server_count} server`}){l.virtual ? ' [Virtual]' : ''}
+                              </option>
+                            ))}
+                        </select>
+                        {editVpnLoc && editVpnLoc !== editPort.vpn_location && (
+                          <div className="text-[11px] text-amber-300">
+                            Khi bấm Lưu, port {editPort.port} sẽ tự động chuyển tunnel sang <strong>{editVpnLoc}</strong> (giữ nguyên port & user:pass).
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+
+                  {/* Rotation Strategy */}
+                  <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-2.5">
+                    <div className="text-xs font-semibold uppercase text-sky-300">
+                      Chiến lược khi xoay IP (nút Đổi IP / Tự xoay / Quick Rotate Link)
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      {(
+                        [
+                          { id: '', title: `Theo mặc định Node (${scopeName(nodeDefaults.default_vpn_rotate_scope)})`, desc: 'Tự cập nhật khi bạn đổi mặc định của Node' },
+                          { id: 'same_location', title: 'Cùng thành phố / vị trí', desc: 'Đổi IP khác trong cùng vị trí hiện tại' },
+                          { id: 'same_country', title: 'Cùng quốc gia (đổi thành phố)', desc: 'Xoay ngẫu nhiên sang thành phố khác cùng QG' },
+                          { id: 'any_geo', title: 'Ngẫu nhiên toàn cầu', desc: 'Đổi sang quốc gia/thành phố khác bất kỳ' },
+                          { id: 'pool', title: 'Danh sách Geo tùy chọn', desc: 'Chỉ xoay vòng trong các vị trí bạn tick chọn' },
+                        ] as const
+                      ).map((st) => (
+                        <button
+                          key={st.id}
+                          type="button"
+                          onClick={() => setEditRotateScope(st.id)}
+                          className={`rounded-lg border p-2.5 text-left cursor-pointer transition ${
+                            editRotateScope === st.id
+                              ? 'border-sky-500 bg-sky-500/15 text-white'
+                              : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-600'
+                          }`}
+                        >
+                          <div className="text-xs font-semibold">{st.title}</div>
+                          <div className="text-[10px] text-slate-400 mt-0.5">{st.desc}</div>
+                        </button>
+                      ))}
+                    </div>
+
+                    {editRotateScope === 'pool' && (
+                      <div className="space-y-2 pt-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-slate-300">
+                            Đã chọn <strong className="text-emerald-300">{editRotatePool.length}</strong> vị trí xoay vòng
+                          </span>
+                          <div className="space-x-2">
+                            {editVpnLoc && !editRotatePool.includes(editVpnLoc) && (
+                              <button
+                                type="button"
+                                onClick={() => setEditRotatePool([...editRotatePool, editVpnLoc])}
+                                className="text-sky-400 hover:underline cursor-pointer"
+                              >
+                                + Thêm vị trí hiện tại
+                              </button>
+                            )}
+                            {editRotatePool.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setEditRotatePool([])}
+                                className="text-rose-400 hover:underline cursor-pointer"
+                              >
+                                Bỏ chọn hết
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        <input
+                          type="text"
+                          placeholder="Lọc vị trí để tick vào pool..."
+                          value={editPoolFilter}
+                          onChange={(e) => setEditPoolFilter(e.target.value)}
+                          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-white"
+                        />
+                        <div className="max-h-44 overflow-y-auto rounded-lg border border-slate-800 bg-slate-900 divide-y divide-slate-800/70">
+                          {editLocs
+                            .filter((l) => {
+                              const q = editPoolFilter.trim().toLowerCase();
+                              if (!q) return true;
+                              return `${l.country} ${l.country_name} ${l.city} ${l.label} ${l.key}`.toLowerCase().includes(q);
+                            })
+                            .slice(0, 120)
+                            .map((l) => {
+                              const checked = editRotatePool.includes(l.key);
+                              return (
+                                <label
+                                  key={l.key}
+                                  className="flex items-center gap-2 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800/50 cursor-pointer"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={(e) => {
+                                      if (e.target.checked) {
+                                        setEditRotatePool([...editRotatePool, l.key]);
+                                      } else {
+                                        setEditRotatePool(editRotatePool.filter((k) => k !== l.key));
+                                      }
+                                    }}
+                                  />
+                                  <span className="font-mono text-[10px] text-amber-300">[{l.country}]</span>
+                                  <span className="truncate">{l.label}</span>
+                                </label>
+                              );
+                            })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setEditPort(null)}
+                  className="rounded-lg border border-slate-700 px-4 py-2 text-xs text-slate-300 cursor-pointer"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+                >
+                  {busy ? 'Đang lưu...' : 'Lưu cài đặt'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

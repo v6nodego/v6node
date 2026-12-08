@@ -130,6 +130,27 @@ func (s *Service) buildMux() *http.ServeMux {
 		writeJSON(w, http.StatusOK, model.QuotaConfig{PortStart: body.PortStart, MaxProxies: body.MaxProxies})
 	})
 
+	mux.HandleFunc("GET /agent/v1/defaults", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.GetDefaults(r.Context()))
+	})
+
+	mux.HandleFunc("PUT /agent/v1/defaults", func(w http.ResponseWriter, r *http.Request) {
+		var req model.NodeDefaults
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		defs, rev, err := s.UpdateDefaults(r.Context(), req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"defaults": defs,
+			"rev":      rev,
+		})
+	})
+
 	mux.HandleFunc("GET /agent/v1/proxies", func(w http.ResponseWriter, r *http.Request) {
 		list, err := s.repo.ListProxies(r.Context())
 		if err != nil {

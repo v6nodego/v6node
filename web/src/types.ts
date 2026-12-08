@@ -48,12 +48,15 @@ export interface HubMirrorProxy {
   shared_base: boolean;
   enabled: boolean;
   auto_rotate_min: number;
+  idle_disconnect_min?: number;
   generation: number;
   note?: string;
   vpn_lease_id?: string;
   vpn_provider?: string;
   vpn_location?: string;
   vpn_server_ip?: string;
+  vpn_rotate_scope?: 'same_location' | 'same_country' | 'any_geo' | 'pool' | string;
+  vpn_rotate_pool?: string[];
   vpn_state?: string;
   exit_ip?: string;
   exit_country?: string;
@@ -95,6 +98,13 @@ export interface HubAlert {
   node_id?: string;
   message: string;
   created_at: string;
+}
+
+export interface NodeDefaults {
+  default_auto_rotate_min: number;
+  default_vpn_rotate_scope?: 'same_location' | 'same_country' | 'any_geo' | string;
+  default_idle_disconnect_min: number;
+  apply_to_existing?: boolean;
 }
 
 export interface OverviewData {

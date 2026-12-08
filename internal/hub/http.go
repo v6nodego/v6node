@@ -353,6 +353,83 @@ func (s *Service) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, s.EnrichNodes([]model.HubNode{*updated})[0])
 	}))
 
+	mux.HandleFunc("GET /api/v1/nodes/{id}/defaults", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		var defs model.NodeDefaults
+		code, err := s.CallNodeJSON(r.Context(), node.ID, http.MethodGet, "/agent/v1/defaults", nil, &defs)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, defs)
+	}))
+
+	mux.HandleFunc("PUT /api/v1/nodes/{id}/defaults", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		var req model.NodeDefaults
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		var out struct {
+			Defaults model.NodeDefaults `json:"defaults"`
+			Rev      int64              `json:"rev"`
+		}
+		code, err := s.CallNodeJSON(r.Context(), node.ID, http.MethodPut, "/agent/v1/defaults", req, &out)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		if out.Rev > 0 {
+			_ = s.WaitForAppliedRev(r.Context(), node.ID, out.Rev)
+		}
+		writeJSON(w, http.StatusOK, out.Defaults)
+	}))
+
+	mux.HandleFunc("POST /api/v1/nodes/{id}/proxies/{port}/wake", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		port, err := strconv.Atoi(r.PathValue("port"))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid port")
+			return
+		}
+		var out map[string]any
+		code, err := s.CallNodeJSON(r.Context(), node.ID, http.MethodPost, fmt.Sprintf("/agent/v1/proxies/%d/wake", port), nil, &out)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, out)
+	}))
+
+	mux.HandleFunc("POST /api/v1/nodes/{id}/proxies/{port}/sleep", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		port, err := strconv.Atoi(r.PathValue("port"))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid port")
+			return
+		}
+		var out map[string]any
+		code, err := s.CallNodeJSON(r.Context(), node.ID, http.MethodPost, fmt.Sprintf("/agent/v1/proxies/%d/sleep", port), nil, &out)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	}))
+
 	mux.HandleFunc("PUT /api/v1/nodes/{id}/dns", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
 		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
 		if !ok {

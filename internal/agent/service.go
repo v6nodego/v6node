@@ -600,6 +600,49 @@ func (s *Service) UpdateQuota(ctx context.Context, portStart, maxProxies int, fr
 	return nil
 }
 
+// GetDefaults returns node-wide default auto-rotate settings persisted in node_meta.
+func (s *Service) GetDefaults(ctx context.Context) model.NodeDefaults {
+	var d model.NodeDefaults
+	if v, _ := s.repo.GetMeta(ctx, "default_auto_rotate_min"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			d.DefaultAutoRotateMin = n
+		}
+	}
+	return d
+}
+
+// UpdateDefaults updates node-wide default auto-rotate settings (and optionally resets existing ports to inherit).
+func (s *Service) UpdateDefaults(ctx context.Context, req model.NodeDefaults) (model.NodeDefaults, int64, error) {
+	if req.DefaultAutoRotateMin < 0 {
+		return model.NodeDefaults{}, 0, errors.New("default_auto_rotate_min không được âm")
+	}
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	if err := s.repo.SetMeta(ctx, "default_auto_rotate_min", strconv.Itoa(req.DefaultAutoRotateMin)); err != nil {
+		return model.NodeDefaults{}, 0, err
+	}
+	var rev int64
+	if req.ApplyToExisting {
+		proxies, err := s.repo.ListProxies(ctx)
+		if err != nil {
+			return model.NodeDefaults{}, 0, err
+		}
+		for i := range proxies {
+			proxies[i].AutoRotateMin = -1
+		}
+		if len(proxies) > 0 {
+			r, err := s.repo.UpsertProxiesBatch(ctx, proxies)
+			if err != nil {
+				return model.NodeDefaults{}, 0, err
+			}
+			rev = r
+			s.notifyHubOutbox()
+		}
+	}
+	return s.GetDefaults(ctx), rev, nil
+}
+
 func (s *Service) buildExcludeSet(ctx context.Context) map[netip.Addr]struct{} {
 	excl := make(map[netip.Addr]struct{})
 	info := s.driver.Info()

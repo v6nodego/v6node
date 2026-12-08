@@ -245,6 +245,9 @@ func OpenHubRepo(path string, cipher *auth.CipherBox) (*HubRepo, error) {
 		{"vpn_provider", "TEXT NOT NULL DEFAULT ''"},
 		{"vpn_location", "TEXT NOT NULL DEFAULT ''"},
 		{"vpn_server_ip", "TEXT NOT NULL DEFAULT ''"},
+		{"vpn_rotate_scope", "TEXT NOT NULL DEFAULT ''"},
+		{"vpn_rotate_pool_json", "TEXT NOT NULL DEFAULT ''"},
+		{"idle_disconnect_min", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	if err := EnsureColumns(sqldb, "hub_node_proxies", proxyCols); err != nil {
 		_ = sqldb.Close()
@@ -1019,13 +1022,20 @@ func (r *HubRepo) ApplyOutboxEvents(ctx context.Context, nodeID, dbEpoch string,
 			if backend == "" {
 				backend = model.BackendNative
 			}
+			poolJSON := ""
+			if len(p.VPNRotatePool) > 0 {
+				if b, merr := json.Marshal(p.VPNRotatePool); merr == nil {
+					poolJSON = string(b)
+				}
+			}
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO hub_node_proxies(
 					node_id, port, backend, protocol, username, password_enc, egress_ip, egress_family,
-					ipv4_fallback, shared_base, enabled, auto_rotate_min, generation,
+					ipv4_fallback, shared_base, enabled, auto_rotate_min, idle_disconnect_min, generation,
 					note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
+					vpn_rotate_scope, vpn_rotate_pool_json,
 					last_rotated_at, updated_at
-				) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT(node_id, port) DO UPDATE SET
 					backend=excluded.backend,
 					protocol=excluded.protocol,
@@ -1037,18 +1047,22 @@ func (r *HubRepo) ApplyOutboxEvents(ctx context.Context, nodeID, dbEpoch string,
 					shared_base=excluded.shared_base,
 					enabled=excluded.enabled,
 					auto_rotate_min=excluded.auto_rotate_min,
+					idle_disconnect_min=excluded.idle_disconnect_min,
 					generation=excluded.generation,
 					note=excluded.note,
 					vpn_lease_id=excluded.vpn_lease_id,
 					vpn_provider=excluded.vpn_provider,
 					vpn_location=excluded.vpn_location,
 					vpn_server_ip=excluded.vpn_server_ip,
+					vpn_rotate_scope=excluded.vpn_rotate_scope,
+					vpn_rotate_pool_json=excluded.vpn_rotate_pool_json,
 					last_rotated_at=excluded.last_rotated_at,
 					updated_at=excluded.updated_at
 			`, nodeID, p.Port, backend, p.Protocol, p.Username, encPass, p.EgressIP, p.EgressFamily,
 				boolInt(p.IPv4Fallback), boolInt(p.SharedBase), boolInt(p.Enabled),
-				p.AutoRotateMin, p.Generation, p.Note,
+				p.AutoRotateMin, p.IdleDisconnectMin, p.Generation, p.Note,
 				p.VPNLeaseID, p.VPNProvider, p.VPNLocation, p.VPNServerIP,
+				p.VPNRotateScope, poolJSON,
 				lastRot,
 				time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 				return lastRev, err
@@ -1106,26 +1120,36 @@ func (r *HubRepo) InsertSnapshotStaging(ctx context.Context, syncID, nodeID stri
 		if backend == "" {
 			backend = model.BackendNative
 		}
+		poolJSON := ""
+		if len(p.VPNRotatePool) > 0 {
+			if b, merr := json.Marshal(p.VPNRotatePool); merr == nil {
+				poolJSON = string(b)
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO hub_node_proxies_staging(
 				sync_id, node_id, port, backend, protocol, username, password_enc, egress_ip, egress_family,
-				ipv4_fallback, shared_base, enabled, auto_rotate_min, generation,
+				ipv4_fallback, shared_base, enabled, auto_rotate_min, idle_disconnect_min, generation,
 				note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
+				vpn_rotate_scope, vpn_rotate_pool_json,
 				last_rotated_at, updated_at
-			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(sync_id, node_id, port) DO UPDATE SET
 				backend=excluded.backend, protocol=excluded.protocol, username=excluded.username, password_enc=excluded.password_enc,
 				egress_ip=excluded.egress_ip, egress_family=excluded.egress_family,
 				ipv4_fallback=excluded.ipv4_fallback, shared_base=excluded.shared_base,
 				enabled=excluded.enabled, auto_rotate_min=excluded.auto_rotate_min,
+				idle_disconnect_min=excluded.idle_disconnect_min,
 				generation=excluded.generation, note=excluded.note,
 				vpn_lease_id=excluded.vpn_lease_id, vpn_provider=excluded.vpn_provider,
 				vpn_location=excluded.vpn_location, vpn_server_ip=excluded.vpn_server_ip,
+				vpn_rotate_scope=excluded.vpn_rotate_scope, vpn_rotate_pool_json=excluded.vpn_rotate_pool_json,
 				last_rotated_at=excluded.last_rotated_at, updated_at=excluded.updated_at
 		`, syncID, nodeID, p.Port, backend, p.Protocol, p.Username, encPass, p.EgressIP, p.EgressFamily,
 			boolInt(p.IPv4Fallback), boolInt(p.SharedBase), boolInt(p.Enabled),
-			p.AutoRotateMin, p.Generation, p.Note,
+			p.AutoRotateMin, p.IdleDisconnectMin, p.Generation, p.Note,
 			p.VPNLeaseID, p.VPNProvider, p.VPNLocation, p.VPNServerIP,
+			p.VPNRotateScope, poolJSON,
 			lastRot, now); err != nil {
 			return err
 		}
@@ -1147,13 +1171,15 @@ func (r *HubRepo) CommitSnapshotStaging(ctx context.Context, syncID, nodeID, dbE
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO hub_node_proxies(
 			node_id, port, backend, protocol, username, password_enc, egress_ip, egress_family,
-			ipv4_fallback, shared_base, enabled, auto_rotate_min, generation,
+			ipv4_fallback, shared_base, enabled, auto_rotate_min, idle_disconnect_min, generation,
 			note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
+			vpn_rotate_scope, vpn_rotate_pool_json,
 			last_rotated_at, updated_at
 		)
 		SELECT node_id, port, backend, protocol, username, password_enc, egress_ip, egress_family,
-		       ipv4_fallback, shared_base, enabled, auto_rotate_min, generation,
+		       ipv4_fallback, shared_base, enabled, auto_rotate_min, idle_disconnect_min, generation,
 		       note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
+		       vpn_rotate_scope, vpn_rotate_pool_json,
 		       last_rotated_at, updated_at
 		FROM hub_node_proxies_staging WHERE sync_id = ? AND node_id = ?
 	`, syncID, nodeID); err != nil {
@@ -1216,8 +1242,9 @@ func (r *HubRepo) QueryFleetProxies(ctx context.Context, f ProxyQueryFilter) ([]
 	query := `
 		SELECT p.node_id, n.node_kind, n.name, n.ipv4_public, n.fqdn,
 		       p.port, p.backend, p.protocol, p.username, p.password_enc, p.egress_ip, p.egress_family,
-		       p.ipv4_fallback, p.shared_base, p.enabled, p.auto_rotate_min, p.generation,
+		       p.ipv4_fallback, p.shared_base, p.enabled, p.auto_rotate_min, p.idle_disconnect_min, p.generation,
 		       p.note, p.vpn_lease_id, p.vpn_provider, p.vpn_location, p.vpn_server_ip,
+		       p.vpn_rotate_scope, p.vpn_rotate_pool_json,
 		       p.last_rotated_at, p.updated_at,
 		       CASE WHEN q.token_hash IS NOT NULL THEN 1 ELSE 0 END
 		FROM hub_node_proxies p
@@ -1241,17 +1268,21 @@ func (r *HubRepo) QueryFleetProxies(ctx context.Context, f ProxyQueryFilter) ([]
 	var out []model.HubMirrorProxy
 	for rows.Next() {
 		var m model.HubMirrorProxy
-		var encPass, updated string
+		var encPass, updated, poolJSON string
 		var lastRot sql.NullString
 		var v4fb, shared, enabled, hasQR int
 		if err := rows.Scan(
 			&m.NodeID, &m.NodeKind, &m.NodeName, &m.NodeIPv4, &m.NodeFQDN,
 			&m.Port, &m.Backend, &m.Protocol, &m.Username, &encPass, &m.EgressIP, &m.EgressFamily,
-			&v4fb, &shared, &enabled, &m.AutoRotateMin, &m.Generation,
+			&v4fb, &shared, &enabled, &m.AutoRotateMin, &m.IdleDisconnectMin, &m.Generation,
 			&m.Note, &m.VPNLeaseID, &m.VPNProvider, &m.VPNLocation, &m.VPNServerIP,
+			&m.VPNRotateScope, &poolJSON,
 			&lastRot, &updated, &hasQR,
 		); err != nil {
 			return nil, err
+		}
+		if poolJSON != "" {
+			_ = json.Unmarshal([]byte(poolJSON), &m.VPNRotatePool)
 		}
 		if m.Backend == "" {
 			m.Backend = model.BackendNative
@@ -1301,14 +1332,17 @@ func (r *HubRepo) GetNodeProxiesDecrypted(ctx context.Context, nodeID string) ([
 			IPv4Fallback:  m.IPv4Fallback,
 			SharedBase:    m.SharedBase,
 			Enabled:       m.Enabled,
-			AutoRotateMin: m.AutoRotateMin,
-			Generation:    m.Generation,
+			AutoRotateMin:     m.AutoRotateMin,
+			IdleDisconnectMin: m.IdleDisconnectMin,
+			Generation:        m.Generation,
 			Note:          m.Note,
-			VPNLeaseID:    m.VPNLeaseID,
-			VPNProvider:   m.VPNProvider,
-			VPNLocation:   m.VPNLocation,
-			VPNServerIP:   m.VPNServerIP,
-			LastRotatedAt: m.LastRotatedAt,
+			VPNLeaseID:     m.VPNLeaseID,
+			VPNProvider:    m.VPNProvider,
+			VPNLocation:    m.VPNLocation,
+			VPNServerIP:    m.VPNServerIP,
+			VPNRotateScope: m.VPNRotateScope,
+			VPNRotatePool:  m.VPNRotatePool,
+			LastRotatedAt:  m.LastRotatedAt,
 			UpdatedAt:     m.UpdatedAt,
 		})
 	}

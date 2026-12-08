@@ -136,6 +136,9 @@ func OpenNodeRepo(path string) (*NodeRepo, error) {
 		{"vpn_provider", "TEXT NOT NULL DEFAULT ''"},
 		{"vpn_location", "TEXT NOT NULL DEFAULT ''"},
 		{"vpn_server_ip", "TEXT NOT NULL DEFAULT ''"},
+		{"vpn_rotate_scope", "TEXT NOT NULL DEFAULT ''"},
+		{"vpn_rotate_pool_json", "TEXT NOT NULL DEFAULT ''"},
+		{"idle_disconnect_min", "INTEGER NOT NULL DEFAULT 0"},
 	}); err != nil {
 		_ = sqldb.Close()
 		return nil, fmt.Errorf("migrate node proxies columns: %w", err)
@@ -307,13 +310,20 @@ func upsertProxyTx(ctx context.Context, tx *sql.Tx, p model.Proxy) error {
 	if backend == "" {
 		backend = model.BackendNative
 	}
+	poolJSON := ""
+	if len(p.VPNRotatePool) > 0 {
+		if b, merr := json.Marshal(p.VPNRotatePool); merr == nil {
+			poolJSON = string(b)
+		}
+	}
 	_, err := tx.ExecContext(ctx, `
 		INSERT INTO proxies(
 			port, backend, protocol, username, password, egress_ip, egress_family,
-			ipv4_fallback, shared_base, enabled, auto_rotate_min, generation,
+			ipv4_fallback, shared_base, enabled, auto_rotate_min, idle_disconnect_min, generation,
 			note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
+			vpn_rotate_scope, vpn_rotate_pool_json,
 			last_rotated_at, created_at, updated_at
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(port) DO UPDATE SET
 			backend=excluded.backend,
 			protocol=excluded.protocol,
@@ -325,19 +335,23 @@ func upsertProxyTx(ctx context.Context, tx *sql.Tx, p model.Proxy) error {
 			shared_base=excluded.shared_base,
 			enabled=excluded.enabled,
 			auto_rotate_min=excluded.auto_rotate_min,
+			idle_disconnect_min=excluded.idle_disconnect_min,
 			generation=excluded.generation,
 			note=excluded.note,
 			vpn_lease_id=excluded.vpn_lease_id,
 			vpn_provider=excluded.vpn_provider,
 			vpn_location=excluded.vpn_location,
 			vpn_server_ip=excluded.vpn_server_ip,
+			vpn_rotate_scope=excluded.vpn_rotate_scope,
+			vpn_rotate_pool_json=excluded.vpn_rotate_pool_json,
 			last_rotated_at=excluded.last_rotated_at,
 			updated_at=excluded.updated_at
 	`,
 		p.Port, backend, p.Protocol, p.Username, p.Password, p.EgressIP, p.EgressFamily,
 		boolInt(p.IPv4Fallback), boolInt(p.SharedBase), boolInt(p.Enabled),
-		p.AutoRotateMin, p.Generation, p.Note,
+		p.AutoRotateMin, p.IdleDisconnectMin, p.Generation, p.Note,
 		p.VPNLeaseID, p.VPNProvider, p.VPNLocation, p.VPNServerIP,
+		p.VPNRotateScope, poolJSON,
 		lastRot,
 		p.CreatedAt.UTC().Format(time.RFC3339Nano),
 		p.UpdatedAt.UTC().Format(time.RFC3339Nano),
@@ -392,8 +406,9 @@ func (r *NodeRepo) DeleteProxy(ctx context.Context, port int) (int64, error) {
 func (r *NodeRepo) GetProxy(ctx context.Context, port int) (*model.Proxy, error) {
 	row := r.db.QueryRowContext(ctx, `
 		SELECT port, backend, protocol, username, password, egress_ip, egress_family,
-		       ipv4_fallback, shared_base, enabled, auto_rotate_min, generation,
+		       ipv4_fallback, shared_base, enabled, auto_rotate_min, idle_disconnect_min, generation,
 		       note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
+		       vpn_rotate_scope, vpn_rotate_pool_json,
 		       last_rotated_at, created_at, updated_at
 		FROM proxies WHERE port = ?
 	`, port)
@@ -411,8 +426,9 @@ func (r *NodeRepo) GetProxy(ctx context.Context, port int) (*model.Proxy, error)
 func (r *NodeRepo) ListProxies(ctx context.Context) ([]model.Proxy, error) {
 	rows, err := r.db.QueryContext(ctx, `
 		SELECT port, backend, protocol, username, password, egress_ip, egress_family,
-		       ipv4_fallback, shared_base, enabled, auto_rotate_min, generation,
+		       ipv4_fallback, shared_base, enabled, auto_rotate_min, idle_disconnect_min, generation,
 		       note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
+		       vpn_rotate_scope, vpn_rotate_pool_json,
 		       last_rotated_at, created_at, updated_at
 		FROM proxies ORDER BY port ASC
 	`)
@@ -447,8 +463,9 @@ func (r *NodeRepo) SnapshotAllProxies(ctx context.Context) (string, int64, []mod
 
 	rows, err := tx.QueryContext(ctx, `
 		SELECT port, backend, protocol, username, password, egress_ip, egress_family,
-		       ipv4_fallback, shared_base, enabled, auto_rotate_min, generation,
+		       ipv4_fallback, shared_base, enabled, auto_rotate_min, idle_disconnect_min, generation,
 		       note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
+		       vpn_rotate_scope, vpn_rotate_pool_json,
 		       last_rotated_at, created_at, updated_at
 		FROM proxies ORDER BY port ASC
 	`)
@@ -717,11 +734,13 @@ func scanProxy(s rowScanner) (model.Proxy, error) {
 	var p model.Proxy
 	var v4fb, shared, enabled int
 	var lastRot sql.NullString
+	var poolJSON string
 	var created, updated string
 	err := s.Scan(
 		&p.Port, &p.Backend, &p.Protocol, &p.Username, &p.Password, &p.EgressIP, &p.EgressFamily,
-		&v4fb, &shared, &enabled, &p.AutoRotateMin, &p.Generation,
+		&v4fb, &shared, &enabled, &p.AutoRotateMin, &p.IdleDisconnectMin, &p.Generation,
 		&p.Note, &p.VPNLeaseID, &p.VPNProvider, &p.VPNLocation, &p.VPNServerIP,
+		&p.VPNRotateScope, &poolJSON,
 		&lastRot, &created, &updated,
 	)
 	if err != nil {
@@ -729,6 +748,9 @@ func scanProxy(s rowScanner) (model.Proxy, error) {
 	}
 	if p.Backend == "" {
 		p.Backend = model.BackendNative
+	}
+	if poolJSON != "" {
+		_ = json.Unmarshal([]byte(poolJSON), &p.VPNRotatePool)
 	}
 	p.IPv4Fallback = v4fb != 0
 	p.SharedBase = shared != 0

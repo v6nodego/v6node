@@ -81,11 +81,12 @@ type portSlot struct {
 	listener net.Listener
 	cfg      atomic.Pointer[portConfig]
 
-	activeConns atomic.Int64
-	totalConns  atomic.Int64
-	bytesIn     atomic.Int64
-	bytesOut    atomic.Int64
-	dirty       atomic.Bool
+	activeConns      atomic.Int64
+	totalConns       atomic.Int64
+	bytesIn          atomic.Int64
+	bytesOut         atomic.Int64
+	lastActivityUnix atomic.Int64
+	dirty            atomic.Bool
 
 	genMu        sync.Mutex
 	genConns     map[int64]map[*trackedPair]struct{}
@@ -99,6 +100,7 @@ func newPortSlot(port int, ln net.Listener, cfg *portConfig) *portSlot {
 		genConns:     make(map[int64]map[*trackedPair]struct{}),
 		drainWaiters: make(map[int64][]chan struct{}),
 	}
+	s.lastActivityUnix.Store(time.Now().Unix())
 	s.cfg.Store(cfg)
 	return s
 }
@@ -186,6 +188,9 @@ type Engine struct {
 
 	allowMu   sync.RWMutex
 	allowlist []netip.Prefix
+
+	wakerMu       sync.RWMutex
+	upstreamWaker func(ctx context.Context, port int) (*UpstreamTarget, error)
 
 	slotsMu     sync.RWMutex
 	slots       map[int]*portSlot
@@ -285,6 +290,26 @@ func (e *Engine) isClientAllowed(ipStr string) bool {
 	return false
 }
 
+// SetUpstreamWaker registers an optional Wake-on-Demand hook invoked when a client connects
+// to a sleeping VPN port whose upstream is nil.
+func (e *Engine) SetUpstreamWaker(fn func(ctx context.Context, port int) (*UpstreamTarget, error)) {
+	e.wakerMu.Lock()
+	e.upstreamWaker = fn
+	e.wakerMu.Unlock()
+}
+
+// PortActivity returns active connection count and last activity timestamp for port.
+func (e *Engine) PortActivity(port int) (int64, time.Time, bool) {
+	e.slotsMu.RLock()
+	slot, ok := e.slots[port]
+	e.slotsMu.RUnlock()
+	if !ok {
+		return 0, time.Time{}, false
+	}
+	ts := slot.lastActivityUnix.Load()
+	return slot.activeConns.Load(), time.Unix(ts, 0), true
+}
+
 func (e *Engine) acquireConnSlot(slot *portSlot) bool {
 	if e.globalConns.Add(1) > e.maxConnsGlobal {
 		e.globalConns.Add(-1)
@@ -296,6 +321,7 @@ func (e *Engine) acquireConnSlot(slot *portSlot) bool {
 		return false
 	}
 	slot.totalConns.Add(1)
+	slot.lastActivityUnix.Store(time.Now().Unix())
 	slot.dirty.Store(true)
 	return true
 }
@@ -303,12 +329,26 @@ func (e *Engine) acquireConnSlot(slot *portSlot) bool {
 func (e *Engine) releaseConnSlot(slot *portSlot) {
 	slot.activeConns.Add(-1)
 	e.globalConns.Add(-1)
+	slot.lastActivityUnix.Store(time.Now().Unix())
 	slot.dirty.Store(true)
 }
 
 func (e *Engine) dialForPort(ctx context.Context, cfg *portConfig, host string, port int) (net.Conn, error) {
-	if cfg.Upstream != nil {
-		return e.chainDialer.DialThrough(ctx, cfg.Upstream, host, port)
+	up := cfg.Upstream
+	if up == nil && (cfg.Backend == model.BackendVPN || e.dialer == nil) {
+		e.wakerMu.RLock()
+		waker := e.upstreamWaker
+		e.wakerMu.RUnlock()
+		if waker != nil {
+			woken, err := waker(ctx, cfg.Port)
+			if err != nil {
+				return nil, err
+			}
+			up = woken
+		}
+	}
+	if up != nil {
+		return e.chainDialer.DialThrough(ctx, up, host, port)
 	}
 	if cfg.Backend == model.BackendVPN || e.dialer == nil {
 		return nil, fmt.Errorf("vpn tunnel on port %d is not ready (kill-switch active)", cfg.Port)
