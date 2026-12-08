@@ -232,24 +232,29 @@ func (s *Server) Start(parent context.Context) error {
 	}
 
 	if s.tcpLn != nil {
+		tcpLn := s.tcpLn
+		runCtx := s.ctx
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
-			s.acceptTCPLoop()
+			s.acceptTCPLoop(runCtx, tcpLn)
 		}()
 	}
 	if s.quicLn != nil {
+		quicLn := s.quicLn
+		runCtx := s.ctx
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
-			s.acceptQUICLoop()
+			s.acceptQUICLoop(runCtx, quicLn)
 		}()
 	}
 
+	runCtx := s.ctx
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.pingLoop()
+		s.pingLoop(runCtx)
 	}()
 
 	s.logger.Info("relay tunnel server started", "tcp", s.tcpAddr, "quic", s.udpAddr)
@@ -303,21 +308,21 @@ func (s *Server) Close() error {
 	return nil
 }
 
-func (s *Server) acceptQUICLoop() {
+func (s *Server) acceptQUICLoop(ctx context.Context, ql *quic.Listener) {
 	for {
-		conn, err := s.quicLn.Accept(s.ctx)
+		conn, err := ql.Accept(ctx)
 		if err != nil {
-			if s.ctx.Err() != nil {
+			if ctx.Err() != nil {
 				return
 			}
 			continue
 		}
-		go s.handleQUICConn(conn)
+		go s.handleQUICConn(ctx, conn)
 	}
 }
 
-func (s *Server) handleQUICConn(conn quic.Connection) {
-	authCtx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
+func (s *Server) handleQUICConn(ctx context.Context, conn quic.Connection) {
+	authCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
 	// Control stream opened by Relay Server (writes RelayChallenge first, triggering Client AcceptStream with 0 deadlock)
@@ -341,30 +346,30 @@ func (s *Server) handleQUICConn(conn quic.Connection) {
 	}
 
 	mux := newQUICMuxSession(conn)
-	s.registerAndWait(ea, mux)
+	s.registerAndWait(ctx, ea, mux)
 }
 
-func (s *Server) acceptTCPLoop() {
+func (s *Server) acceptTCPLoop(ctx context.Context, ln net.Listener) {
 	for {
-		rawConn, err := s.tcpLn.Accept()
+		rawConn, err := ln.Accept()
 		if err != nil {
-			if s.ctx.Err() != nil {
+			if ctx.Err() != nil {
 				return
 			}
 			continue
 		}
-		go s.handleTCPConn(rawConn)
+		go s.handleTCPConn(ctx, rawConn)
 	}
 }
 
-func (s *Server) handleTCPConn(rawConn net.Conn) {
+func (s *Server) handleTCPConn(ctx context.Context, rawConn net.Conn) {
 	if tc, ok := rawConn.(*net.TCPConn); ok {
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(30 * time.Second)
 		_ = tc.SetNoDelay(true)
 	}
 	tlsConn := tls.Server(rawConn, s.tlsCfg.Clone())
-	authCtx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
+	authCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	err := tlsConn.HandshakeContext(authCtx)
 	cancel()
 	if err != nil {
@@ -389,10 +394,10 @@ func (s *Server) handleTCPConn(rawConn net.Conn) {
 		return
 	}
 	mux := newYamuxMuxSession(ys)
-	s.registerAndWait(ea, mux)
+	s.registerAndWait(ctx, ea, mux)
 }
 
-func (s *Server) registerAndWait(ea ExitAuth, mux MuxSession) {
+func (s *Server) registerAndWait(ctx context.Context, ea ExitAuth, mux MuxSession) {
 	rs := &registeredSession{
 		id:          s.nextID.Add(1),
 		exitNodeID:  ea.ExitNodeID,
@@ -441,7 +446,7 @@ func (s *Server) registerAndWait(ea ExitAuth, mux MuxSession) {
 		"remote", mux.RemoteAddr().String())
 
 	// Initial ping to populate RTT latency quickly
-	go s.pingSession(rs)
+	go s.pingSession(ctx, rs)
 
 	if !wasOnline && s.cfg.OnChange != nil {
 		go s.cfg.OnChange(ea.ExitNodeID, true)
@@ -449,7 +454,7 @@ func (s *Server) registerAndWait(ea ExitAuth, mux MuxSession) {
 
 	select {
 	case <-mux.Done():
-	case <-s.ctx.Done():
+	case <-ctx.Done():
 	}
 
 	// Clean up this session
@@ -569,12 +574,12 @@ func (s *Server) DialRelay(ctx context.Context, exitNodeID, slotID, host string,
 	return st, nil
 }
 
-func (s *Server) pingLoop() {
+func (s *Server) pingLoop(ctx context.Context) {
 	t := time.NewTicker(s.cfg.PingInterval)
 	defer t.Stop()
 	for {
 		select {
-		case <-s.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-t.C:
 			s.sessMu.RLock()
@@ -584,17 +589,17 @@ func (s *Server) pingLoop() {
 			}
 			s.sessMu.RUnlock()
 			for _, rs := range list {
-				go s.pingSession(rs)
+				go s.pingSession(ctx, rs)
 			}
 		}
 	}
 }
 
-func (s *Server) pingSession(rs *registeredSession) {
+func (s *Server) pingSession(parentCtx context.Context, rs *registeredSession) {
 	if rs.mux.IsClosed() {
 		return
 	}
-	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
 	defer cancel()
 	start := time.Now()
 	st, err := rs.mux.OpenStream(ctx)
