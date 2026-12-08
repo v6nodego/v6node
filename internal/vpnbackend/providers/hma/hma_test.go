@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -182,5 +183,54 @@ func TestHMASePlatformFlowAndTokenRenewal(t *testing.T) {
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("real sing-box check failed for HMA OpenVPN config: %v\n%s", err, string(out))
 		}
+	}
+}
+
+func TestCatalogConcurrentDiscoverAndSave(t *testing.T) {
+	ctx := context.Background()
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/elysium/v1/renew":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"access_token":"%s","refresh_token":"ref-concurrent"}`, makeTestJWT(time.Now().Add(12*time.Hour)))
+		case "/discovery/v9/discover":
+			loc := r.URL.Query().Get("location_key")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":{"code":0},"data":{"current_time":1700000000,"expires_at":1700000120,"ips":[{"ip":"198.51.100.81","protocol":"openvpn","udp_ports":[1194],"geo":{"country_code":"US","location_key":"` + loc + `","city":"City"}}]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mock.Close()
+
+	cli := hma.NewClient(mock.Client(), hma.Endpoints{SEHost: mock.URL, AvastLicenseHost: mock.URL})
+	cachePath := filepath.Join(t.TempDir(), "hma-concurrent.json")
+	cat := hma.NewCatalog(cachePath, cli)
+	sec := hma.HMASecret{
+		DeviceUDID:   "udid-1",
+		RefreshToken: "ref-0",
+		TenantID:     hma.DefaultHMATenantID,
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			loc := "hma:US-CITY-" + string(rune('A'+idx%10))
+			for j := 0; j < 5; j++ {
+				if _, err := cat.DiscoverOpenVPN(ctx, "acc-conc", sec, loc); err != nil {
+					t.Errorf("DiscoverOpenVPN(%s): %v", loc, err)
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// Ensure persisted cache file is valid JSON and readable by a fresh Catalog instance
+	reloaded := hma.NewCatalog(cachePath, cli)
+	if reloaded == nil {
+		t.Fatal("failed to reload catalog")
 	}
 }

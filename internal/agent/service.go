@@ -741,10 +741,22 @@ func (s *Service) CreateProxy(ctx context.Context, req model.CreateProxyRequest)
 		}
 	}
 	if user == "" {
-		user = fmt.Sprintf("u%d", port)
+		if proto == model.ProtoSOCKS4 {
+			randUser, rerr := auth.RandomAlnum(16)
+			if rerr != nil {
+				return nil, fmt.Errorf("không thể sinh username ngẫu nhiên: %w", rerr)
+			}
+			user = randUser
+		} else {
+			user = fmt.Sprintf("u%d", port)
+		}
 	}
 	if pass == "" && proto != model.ProtoSOCKS4 {
-		pass, _ = auth.RandomAlnum(12)
+		randPass, rerr := auth.RandomAlnum(12)
+		if rerr != nil {
+			return nil, fmt.Errorf("không thể sinh password ngẫu nhiên: %w", rerr)
+		}
+		pass = randPass
 	}
 
 	ipv4Fallback := true
@@ -926,14 +938,38 @@ func (s *Service) BulkCreate(ctx context.Context, req model.BulkCreateRequest) (
 			}
 		}
 		if user == "" {
-			if req.RandomPassword {
+			if proto == model.ProtoSOCKS4 {
+				if req.UsernamePrefix == "" {
+					randUser, rerr := auth.RandomAlnum(16)
+					if rerr != nil {
+						rollback()
+						return nil, fmt.Errorf("không thể sinh username ngẫu nhiên: %w", rerr)
+					}
+					user = randUser
+				} else if req.RandomPassword {
+					user = fmt.Sprintf("%s%d", prefixUser, port)
+				} else {
+					user = prefixUser
+				}
+				pass = ""
+			} else if req.RandomPassword {
 				user = fmt.Sprintf("%s%d", prefixUser, port)
-				pass, _ = auth.RandomAlnum(12)
+				randPass, rerr := auth.RandomAlnum(12)
+				if rerr != nil {
+					rollback()
+					return nil, fmt.Errorf("không thể sinh password ngẫu nhiên: %w", rerr)
+				}
+				pass = randPass
 			} else {
 				user = prefixUser
 				pass = req.SamePassword
-				if pass == "" && proto != model.ProtoSOCKS4 {
-					pass, _ = auth.RandomAlnum(12)
+				if pass == "" {
+					randPass, rerr := auth.RandomAlnum(12)
+					if rerr != nil {
+						rollback()
+						return nil, fmt.Errorf("không thể sinh password ngẫu nhiên: %w", rerr)
+					}
+					pass = randPass
 				}
 			}
 		}

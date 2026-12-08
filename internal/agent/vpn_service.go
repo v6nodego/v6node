@@ -874,12 +874,24 @@ func (s *VPNService) CreateVPNProxies(ctx context.Context, req model.CreateVPNPr
 		user := req.Username
 		pass := req.Password
 		if user == "" {
-			user = fmt.Sprintf("vpn%d", port)
+			if proto == model.ProtoSOCKS4 {
+				randUser, rerr := auth.RandomAlnum(16)
+				if rerr != nil {
+					return nil, fmt.Errorf("không thể sinh username ngẫu nhiên: %w", rerr)
+				}
+				user = randUser
+			} else {
+				user = fmt.Sprintf("vpn%d", port)
+			}
 		} else if count > 1 {
 			user = fmt.Sprintf("%s%d", user, port)
 		}
 		if pass == "" && proto != model.ProtoSOCKS4 {
-			pass, _ = auth.RandomAlnum(12)
+			randPass, rerr := auth.RandomAlnum(12)
+			if rerr != nil {
+				return nil, fmt.Errorf("không thể sinh password ngẫu nhiên: %w", rerr)
+			}
+			pass = randPass
 		}
 
 		p := model.Proxy{

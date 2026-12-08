@@ -25,6 +25,7 @@ type cachedCatalogFile struct {
 // Catalog caches HMA's geos list (12h) and accumulated dynamically-discovered OpenVPN gateway IPs on disk.
 type Catalog struct {
 	mu        sync.RWMutex
+	saveMu    sync.Mutex
 	cachePath string
 	client    *Client
 	geosAt    time.Time
@@ -220,15 +221,27 @@ func (c *Catalog) saveToDisk() {
 	if c.cachePath == "" {
 		return
 	}
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+
 	if err := os.MkdirAll(filepath.Dir(c.cachePath), 0o750); err != nil {
 		return
 	}
 	c.mu.RLock()
+	geosCopy := make([]GeoCountry, len(c.geos))
+	for i, g := range c.geos {
+		g.Cities = append([]GeoCity(nil), g.Cities...)
+		geosCopy[i] = g
+	}
+	gwCopy := make(map[string][]string, len(c.gateways))
+	for k, v := range c.gateways {
+		gwCopy[k] = append([]string(nil), v...)
+	}
 	cf := cachedCatalogFile{
 		Version:  1,
 		GeosAt:   c.geosAt,
-		Geos:     c.geos,
-		Gateways: c.gateways,
+		Geos:     geosCopy,
+		Gateways: gwCopy,
 	}
 	c.mu.RUnlock()
 	b, err := json.Marshal(cf)
