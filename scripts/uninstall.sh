@@ -29,13 +29,30 @@ backup_path() {
   fi
 }
 
+remove_ufw_comment() {
+  local comment="$1"
+  if ! command -v ufw >/dev/null 2>&1 || ! ufw status 2>/dev/null | grep -qi "Status: active"; then
+    return 0
+  fi
+  local nums
+  nums=$(ufw status numbered 2>/dev/null | grep -F "$comment" | sed -n 's/^\[[[:space:]]*\([0-9][0-9]*\)\].*/\1/p' | sort -rn || true)
+  for n in $nums; do
+    yes | ufw delete "$n" >/dev/null 2>&1 || true
+  done
+}
+
+cleanup_shared_node_files() {
+  if [[ ! -f /etc/systemd/system/v6node.service && ! -f /etc/systemd/system/v6node-vpn.service ]]; then
+    rm -f /etc/sysctl.d/90-v6node.conf /usr/local/bin/v6node
+  fi
+}
+
 uninstall_node() {
   echo "🛑 Đang gỡ v6node (IPv6 VPS Node)..."
   systemctl disable --now v6node.service 2>/dev/null || true
-  rm -f /etc/systemd/system/v6node.service /etc/sysctl.d/90-v6node.conf
-  if [[ ! -f /etc/systemd/system/v6node-vpn.service ]]; then
-    rm -f /usr/local/bin/v6node
-  fi
+  rm -f /etc/systemd/system/v6node.service
+  remove_ufw_comment "v6node ipv6 proxies"
+  cleanup_shared_node_files
   backup_path /var/lib/v6node
   rm -rf /var/lib/v6node /run/v6node
   systemctl daemon-reload
@@ -46,9 +63,8 @@ uninstall_vpn() {
   echo "🛑 Đang gỡ v6node-vpn (VPN Geo-IPv4 Node)..."
   systemctl disable --now v6node-vpn.service 2>/dev/null || true
   rm -f /etc/systemd/system/v6node-vpn.service /etc/sysctl.d/90-v6node-vpn.conf /usr/local/bin/sing-box
-  if [[ ! -f /etc/systemd/system/v6node.service ]]; then
-    rm -f /usr/local/bin/v6node
-  fi
+  remove_ufw_comment "v6node vpn proxies"
+  cleanup_shared_node_files
   backup_path /var/lib/v6node-vpn
   rm -rf /var/lib/v6node-vpn /run/v6node-vpn
   systemctl daemon-reload

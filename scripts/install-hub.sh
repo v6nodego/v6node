@@ -61,6 +61,18 @@ echo "======================================================================"
 [[ -z "$ADMIN_PASS" && "$NON_INTERACTIVE" != true ]] && prompt_tty "Mật khẩu Admin (Enter = random)" "" ADMIN_PASS
 [[ -z "$CF_TUNNEL_TOKEN" && "$NON_INTERACTIVE" != true ]] && prompt_tty "Cloudflare Tunnel Token (Enter = bỏ qua)" "" CF_TUNNEL_TOKEN
 
+if [[ ! "$ADMIN_USER" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+  echo "❌ ADMIN_USER không hợp lệ: ${ADMIN_USER}" >&2
+  exit 1
+fi
+for _url_var in PUBLIC_UI_URL PUBLIC_API_URL; do
+  _uval="${!_url_var}"
+  if [[ -n "$_uval" && ! "$_uval" =~ ^https?://[A-Za-z0-9._:@\[\]-]+(/[A-Za-z0-9._~:/?#@!%+=-]*)?$ ]]; then
+    echo "❌ ${_url_var} không hợp lệ: ${_uval}" >&2
+    exit 1
+  fi
+done
+
 # 1. System user & directories
 id -u v6node-hub >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin v6node-hub
 mkdir -p /var/lib/v6node-hub /etc/v6node-hub
@@ -182,10 +194,21 @@ ExecStart=/usr/local/bin/v6node-hub \\
 Restart=always
 RestartSec=3
 LimitNOFILE=1048576
+UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 ReadWritePaths=/var/lib/v6node-hub /etc/v6node-hub
 
 [Install]
@@ -200,7 +223,7 @@ systemctl restart v6node-hub.service
 if [[ -n "$CF_TUNNEL_TOKEN" ]]; then
   if ! command -v cloudflared >/dev/null 2>&1; then
     echo "📥 Đang cài cloudflared (${GOARCH})..."
-    curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${GOARCH}" -o /usr/local/bin/cloudflared
+    curl -fsSL --proto '=https' --tlsv1.2 "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${GOARCH}" -o /usr/local/bin/cloudflared
     chmod +x /usr/local/bin/cloudflared
   fi
   cloudflared service install "$CF_TUNNEL_TOKEN" || true

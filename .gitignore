@@ -9,8 +9,9 @@
 *.db-shm
 *.db-wal
 *.key
-!internal/vpnbackend/providers/expressvpn/assets/*.key
-!internal/vpnbackend/providers/zoogvpn/assets/*.key
+!internal/vpnbackend/providers/expressvpn/assets/expressvpn-client.key
+!internal/vpnbackend/providers/expressvpn/assets/expressvpn-tls-auth.key
+!internal/vpnbackend/providers/zoogvpn/assets/zoogvpn-tls-auth.key
 .env
 .env.hub
 hub-data/

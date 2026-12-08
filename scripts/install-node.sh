@@ -97,6 +97,43 @@ case "$(uname -m)" in
   *) echo "❌ Kiến trúc chưa hỗ trợ: $(uname -m)" >&2; exit 1 ;;
 esac
 
+# Validate parameters interpolated into systemd units / CLI flags
+if [[ -n "$HUB_URL" ]]; then
+  if [[ ! "$HUB_URL" =~ ^https?://[A-Za-z0-9._:@\[\]-]+(/[A-Za-z0-9._~:/?#@!%+=-]*)?$ ]]; then
+    echo "❌ HUB_URL không hợp lệ hoặc chứa ký tự bị cấm: ${HUB_URL}" >&2
+    exit 1
+  fi
+  if [[ "$HUB_URL" == http://* && "${ALLOW_INSECURE_HUB:-0}" != "1" ]]; then
+    if [[ ! "$HUB_URL" =~ ^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/|$) ]]; then
+      echo "❌ HUB_URL dùng HTTP không mã hóa bị từ chối (chỉ cho phép localhost hoặc bật ALLOW_INSECURE_HUB=1): ${HUB_URL}" >&2
+      exit 1
+    fi
+  fi
+fi
+if [[ -n "$IFACE" && ! "$IFACE" =~ ^[A-Za-z0-9._:@-]{1,32}$ ]]; then
+  echo "❌ IFACE không hợp lệ: ${IFACE}" >&2
+  exit 1
+fi
+if [[ -n "$SUBNET" && ! "$SUBNET" =~ ^[0-9a-fA-F:]+/[0-9]{1,3}$ ]]; then
+  echo "❌ SUBNET không hợp lệ: ${SUBNET}" >&2
+  exit 1
+fi
+if [[ -n "$DRIVER" && ! "$DRIVER" =~ ^(auto|routed|onlink|mock)$ ]]; then
+  echo "❌ DRIVER không hợp lệ (chỉ hỗ trợ auto|routed|onlink|mock): ${DRIVER}" >&2
+  exit 1
+fi
+if [[ -n "$VPN_MEMORY_MAX" && ! "$VPN_MEMORY_MAX" =~ ^[0-9]+[KMG]?$ ]]; then
+  echo "❌ VPN_MEMORY_MAX không hợp lệ (vd: 1024M, 2G): ${VPN_MEMORY_MAX}" >&2
+  exit 1
+fi
+for _num_var in PORT_START MAX_PROXIES VPN_PORT_START VPN_MAX_PROXIES; do
+  _num_val="${!_num_var}"
+  if [[ -n "$_num_val" && ! "$_num_val" =~ ^[0-9]+$ ]]; then
+    echo "❌ ${_num_var} phải là số nguyên dương: ${_num_val}" >&2
+    exit 1
+  fi
+done
+
 echo "======================================================================"
 echo "  v6node — Headless VPS Node Installer (${GITHUB_REPO} @ ${VERSION})"
 echo "  Modes: IPv6=${INSTALL_IPV6} | VPN=${INSTALL_VPN} | Arch=${GOARCH}"
@@ -333,7 +370,7 @@ RuntimeDirectory=v6node
 RuntimeDirectoryMode=0750
 AmbientCapabilities=CAP_NET_ADMIN
 CapabilityBoundingSet=CAP_NET_ADMIN
-ExecStartPre=+/sbin/sysctl -p /etc/sysctl.d/90-v6node.conf
+ExecStartPre=+-/sbin/sysctl -p /etc/sysctl.d/90-v6node.conf
 ExecStart=/usr/local/bin/v6node agent \\
   -data-dir /var/lib/v6node \\
   -socket /run/v6node/agent.sock \\
@@ -343,10 +380,20 @@ ExecStart=/usr/local/bin/v6node agent \\
 Restart=always
 RestartSec=3
 LimitNOFILE=1048576
+UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 ReadWritePaths=/var/lib/v6node /run/v6node
 
 [Install]
@@ -508,7 +555,7 @@ RuntimeDirectory=v6node-vpn
 RuntimeDirectoryMode=0750
 AmbientCapabilities=
 CapabilityBoundingSet=
-ExecStartPre=+/sbin/sysctl -p /etc/sysctl.d/90-v6node.conf
+ExecStartPre=+-/sbin/sysctl -p /etc/sysctl.d/90-v6node.conf
 ExecStart=/usr/local/bin/v6node vpn-agent \\
   -data-dir /var/lib/v6node-vpn \\
   -socket /run/v6node-vpn/agent.sock \\
@@ -522,10 +569,20 @@ MemoryMax=${VPN_MEMORY_MAX}
 TasksMax=512
 OOMPolicy=continue
 KillMode=control-group
+UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 ReadWritePaths=/var/lib/v6node-vpn /run/v6node-vpn
 
 [Install]
