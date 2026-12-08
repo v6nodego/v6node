@@ -908,19 +908,11 @@ func (s *VPNService) CreateVPNProxies(ctx context.Context, req model.CreateVPNPr
 		user := req.Username
 		pass := req.Password
 		if user == "" {
-			if proto == model.ProtoSOCKS4 {
-				randUser, rerr := auth.RandomAlnum(16)
-				if rerr != nil {
-					return nil, fmt.Errorf("không thể sinh username ngẫu nhiên: %w", rerr)
-				}
-				user = randUser
-			} else {
-				user = fmt.Sprintf("vpn%d", port)
-			}
+			user = fmt.Sprintf("vpn%d", port)
 		} else if count > 1 {
 			user = fmt.Sprintf("%s%d", user, port)
 		}
-		if pass == "" && proto != model.ProtoSOCKS4 {
+		if pass == "" {
 			randPass, rerr := auth.RandomAlnum(12)
 			if rerr != nil {
 				return nil, fmt.Errorf("không thể sinh password ngẫu nhiên: %w", rerr)
@@ -3003,8 +2995,6 @@ func (s *VPNService) ExportProxies(ctx context.Context, format, hostOverride str
 		scheme := "socks5"
 		if p.Protocol == model.ProtoHTTP {
 			scheme = "http"
-		} else if p.Protocol == model.ProtoSOCKS4 {
-			scheme = "socks4"
 		}
 		switch format {
 		case "host:port:user:pass":

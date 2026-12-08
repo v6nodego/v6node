@@ -170,7 +170,6 @@ export const FleetProxiesView: React.FC = () => {
           <option value="mixed">Mixed</option>
           <option value="socks5">SOCKS5</option>
           <option value="http">HTTP</option>
-          <option value="socks4">SOCKS4</option>
         </select>
         <button
           onClick={() => void load()}

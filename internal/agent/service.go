@@ -687,10 +687,10 @@ func normalizeProtocol(p string) (string, error) {
 		return model.ProtoSOCKS5, nil
 	}
 	switch strings.ToLower(p) {
-	case model.ProtoSOCKS5, model.ProtoSOCKS4, model.ProtoHTTP, model.ProtoMixed:
+	case model.ProtoSOCKS5, model.ProtoHTTP, model.ProtoMixed:
 		return strings.ToLower(p), nil
 	default:
-		return "", fmt.Errorf("unsupported protocol %q (allowed: socks5, socks4, http, mixed)", p)
+		return "", fmt.Errorf("unsupported protocol %q (allowed: socks5, http, mixed)", p)
 	}
 }
 
@@ -754,17 +754,9 @@ func (s *Service) CreateProxy(ctx context.Context, req model.CreateProxyRequest)
 		}
 	}
 	if user == "" {
-		if proto == model.ProtoSOCKS4 {
-			randUser, rerr := auth.RandomAlnum(16)
-			if rerr != nil {
-				return nil, fmt.Errorf("không thể sinh username ngẫu nhiên: %w", rerr)
-			}
-			user = randUser
-		} else {
-			user = fmt.Sprintf("u%d", port)
-		}
+		user = fmt.Sprintf("u%d", port)
 	}
-	if pass == "" && proto != model.ProtoSOCKS4 {
+	if pass == "" {
 		randPass, rerr := auth.RandomAlnum(12)
 		if rerr != nil {
 			return nil, fmt.Errorf("không thể sinh password ngẫu nhiên: %w", rerr)
@@ -951,21 +943,7 @@ func (s *Service) BulkCreate(ctx context.Context, req model.BulkCreateRequest) (
 			}
 		}
 		if user == "" {
-			if proto == model.ProtoSOCKS4 {
-				if req.UsernamePrefix == "" {
-					randUser, rerr := auth.RandomAlnum(16)
-					if rerr != nil {
-						rollback()
-						return nil, fmt.Errorf("không thể sinh username ngẫu nhiên: %w", rerr)
-					}
-					user = randUser
-				} else if req.RandomPassword {
-					user = fmt.Sprintf("%s%d", prefixUser, port)
-				} else {
-					user = prefixUser
-				}
-				pass = ""
-			} else if req.RandomPassword {
+			if req.RandomPassword {
 				user = fmt.Sprintf("%s%d", prefixUser, port)
 				randPass, rerr := auth.RandomAlnum(12)
 				if rerr != nil {
@@ -1771,8 +1749,6 @@ func (s *Service) ExportProxies(ctx context.Context, format, hostOverride string
 		scheme := "socks5"
 		if p.Protocol == model.ProtoHTTP {
 			scheme = "http"
-		} else if p.Protocol == model.ProtoSOCKS4 {
-			scheme = "socks4"
 		}
 		switch format {
 		case "host:port:user:pass":

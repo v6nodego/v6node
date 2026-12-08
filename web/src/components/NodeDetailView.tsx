@@ -1427,10 +1427,9 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                     onChange={(e) => setBulkProto(e.target.value)}
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                   >
-                    <option value="mixed">Mixed (SOCKS5 + SOCKS4 + HTTP)</option>
+                    <option value="mixed">Mixed (SOCKS5 + HTTP)</option>
                     <option value="socks5">SOCKS5</option>
                     <option value="http">HTTP/HTTPS</option>
-                    <option value="socks4">SOCKS4/4a</option>
                   </select>
                 </div>
               </div>
@@ -1601,7 +1600,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                       onChange={(e) => setVpnProto(e.target.value)}
                       className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                     >
-                      <option value="mixed">Mixed (SOCKS5 + HTTP + SOCKS4)</option>
+                      <option value="mixed">Mixed (SOCKS5 + HTTP)</option>
                       <option value="socks5">SOCKS5</option>
                       <option value="http">HTTP/HTTPS</option>
                     </select>

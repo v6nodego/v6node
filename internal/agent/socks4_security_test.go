@@ -3,8 +3,6 @@ package agent_test
 import (
 	"context"
 	"encoding/json"
-	"fmt"
-	"strings"
 	"testing"
 	"time"
 
@@ -14,7 +12,7 @@ import (
 	fileprovider "v6node/internal/vpnbackend/providers/file"
 )
 
-func TestSOCKS4GeneratesRandomUsernameOnIPv6CreateAndBulk(t *testing.T) {
+func TestSOCKS4RejectedOnIPv6CreateAndBulk(t *testing.T) {
 	ctx := context.Background()
 	svc, err := agent.NewService(ctx, agent.Config{
 		DataDir:    t.TempDir(),
@@ -31,56 +29,17 @@ func TestSOCKS4GeneratesRandomUsernameOnIPv6CreateAndBulk(t *testing.T) {
 	}
 	defer svc.Close()
 
-	// Single create without username must generate >=16 char random username and empty password
-	res, err := svc.CreateProxy(ctx, model.CreateProxyRequest{
-		Protocol: model.ProtoSOCKS4,
-	})
-	if err != nil {
-		t.Fatalf("CreateProxy socks4: %v", err)
-	}
-	p := res.Proxy
-	if len(p.Username) < 16 {
-		t.Fatalf("expected random username len >= 16 for socks4, got %q", p.Username)
-	}
-	if p.Username == fmt.Sprintf("u%d", p.Port) {
-		t.Fatalf("socks4 username must not be predictable %q", p.Username)
-	}
-	if p.Password != "" {
-		t.Fatalf("expected empty password for socks4, got %q", p.Password)
+	if _, err := svc.CreateProxy(ctx, model.CreateProxyRequest{
+		Protocol: "socks4",
+	}); err == nil {
+		t.Fatal("expected CreateProxy to reject socks4")
 	}
 
-	// Bulk create without username prefix must generate distinct random >=16 char usernames and empty password
-	bulkRes, err := svc.BulkCreate(ctx, model.BulkCreateRequest{
-		Count:          2,
-		Protocol:       model.ProtoSOCKS4,
-		RandomPassword: true,
-	})
-	if err != nil {
-		t.Fatalf("BulkCreate socks4: %v", err)
-	}
-	if len(bulkRes.Proxies) != 2 {
-		t.Fatalf("expected 2 bulk proxies, got %d", len(bulkRes.Proxies))
-	}
-	if len(bulkRes.Proxies[0].Username) < 16 || len(bulkRes.Proxies[1].Username) < 16 {
-		t.Fatalf("expected random usernames >=16 chars, got %q, %q", bulkRes.Proxies[0].Username, bulkRes.Proxies[1].Username)
-	}
-	if bulkRes.Proxies[0].Username == bulkRes.Proxies[1].Username {
-		t.Fatalf("expected distinct random usernames, both got %q", bulkRes.Proxies[0].Username)
-	}
-	if bulkRes.Proxies[0].Password != "" || bulkRes.Proxies[1].Password != "" {
-		t.Fatalf("expected empty password for socks4 bulk proxies, got %q, %q", bulkRes.Proxies[0].Password, bulkRes.Proxies[1].Password)
-	}
-
-	// Explicit username must still be honored
-	explicitRes, err := svc.CreateProxy(ctx, model.CreateProxyRequest{
-		Protocol: model.ProtoSOCKS4,
-		Username: "customsocks4user",
-	})
-	if err != nil {
-		t.Fatalf("CreateProxy socks4 explicit: %v", err)
-	}
-	if explicitRes.Proxy.Username != "customsocks4user" {
-		t.Fatalf("expected explicit username, got %q", explicitRes.Proxy.Username)
+	if _, err := svc.BulkCreate(ctx, model.BulkCreateRequest{
+		Count:    2,
+		Protocol: "socks4",
+	}); err == nil {
+		t.Fatal("expected BulkCreate to reject socks4")
 	}
 }
 
@@ -90,7 +49,7 @@ func (noopTunnelRunner) Start(ctx context.Context, configJSON []byte) (vpnbacken
 	return nil, context.Canceled
 }
 
-func TestSOCKS4GeneratesRandomUsernameOnVPNCreate(t *testing.T) {
+func TestSOCKS4RejectedOnVPNCreate(t *testing.T) {
 	ctx := context.Background()
 	svc, err := agent.NewVPNService(ctx, agent.VPNConfig{
 		DataDir:          t.TempDir(),
@@ -140,22 +99,11 @@ AllowedIPs = 0.0.0.0/0
 		t.Fatalf("SyncHubLeases: %v", err)
 	}
 
-	res, err := svc.CreateVPNProxies(ctx, model.CreateVPNProxyRequest{
-		Protocol:    model.ProtoSOCKS4,
+	if _, err := svc.CreateVPNProxies(ctx, model.CreateVPNProxyRequest{
+		Protocol:    "socks4",
 		LeaseID:     lease.ID,
 		LocationKey: fsec.Location(lease.AccountID, lease.AccountName).Key,
-	})
-	if err != nil {
-		t.Fatalf("VPN CreateProxy socks4: %v", err)
-	}
-	p := res.Proxy
-	if len(p.Username) < 16 {
-		t.Fatalf("expected random username len >= 16 for VPN socks4, got %q", p.Username)
-	}
-	if strings.HasPrefix(p.Username, "vpn") && p.Username == fmt.Sprintf("vpn%d", p.Port) {
-		t.Fatalf("VPN socks4 username must not be predictable %q", p.Username)
-	}
-	if p.Password != "" {
-		t.Fatalf("expected empty password for VPN socks4, got %q", p.Password)
+	}); err == nil {
+		t.Fatal("expected CreateVPNProxies to reject socks4")
 	}
 }

@@ -67,12 +67,7 @@ export function formatProxyLine(
 
   const user = p.username || '';
   const pass = p.password || '';
-  const scheme =
-    p.protocol === 'http'
-      ? 'http'
-      : p.protocol === 'socks4'
-      ? 'socks4'
-      : 'socks5';
+  const scheme = p.protocol === 'http' ? 'http' : 'socks5';
 
   switch (format) {
     case 'host:port:user:pass':

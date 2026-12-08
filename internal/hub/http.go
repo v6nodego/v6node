@@ -1489,8 +1489,6 @@ func formatFleetExport(list []model.HubMirrorProxy, format, hostMode string) str
 		scheme := "socks5"
 		if p.Protocol == model.ProtoHTTP {
 			scheme = "http"
-		} else if p.Protocol == model.ProtoSOCKS4 {
-			scheme = "socks4"
 		}
 		switch format {
 		case "host:port:user:pass":

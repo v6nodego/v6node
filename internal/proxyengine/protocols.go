@@ -63,7 +63,7 @@ func (c *bufConn) CloseWrite() error {
 	return nil
 }
 
-// handleClient dispatches SOCKS5, SOCKS4/4a, HTTP CONNECT/Forward, or Mixed mode.
+// handleClient dispatches SOCKS5, HTTP CONNECT/Forward, or Mixed mode.
 func (e *Engine) handleClient(ctx context.Context, slot *portSlot, rawConn net.Conn) {
 	cfg := slot.cfg.Load()
 	if cfg == nil || !cfg.Enabled {
@@ -107,12 +107,9 @@ func (e *Engine) handleClient(ctx context.Context, slot *portSlot, rawConn net.C
 		if err != nil {
 			return
 		}
-		switch first[0] {
-		case 0x05:
+		if first[0] == 0x05 {
 			proto = model.ProtoSOCKS5
-		case 0x04:
-			proto = model.ProtoSOCKS4
-		default:
+		} else {
 			proto = model.ProtoHTTP
 		}
 	}
@@ -120,8 +117,6 @@ func (e *Engine) handleClient(ctx context.Context, slot *portSlot, rawConn net.C
 	switch proto {
 	case model.ProtoSOCKS5:
 		e.serveSOCKS5(ctx, slot, cfg, bc, connHolder, srcIP)
-	case model.ProtoSOCKS4:
-		e.serveSOCKS4(ctx, slot, cfg, bc, connHolder, srcIP)
 	case model.ProtoHTTP:
 		e.serveHTTP(ctx, slot, cfg, bc, connHolder, srcIP)
 	default:
@@ -267,81 +262,6 @@ func readSOCKS5Target(r *bufio.Reader, atyp byte) (string, int, error) {
 		return "", 0, err
 	}
 	return host, int(binary.BigEndian.Uint16(pBuf[:])), nil
-}
-
-// serveSOCKS4 implements SOCKS4 and SOCKS4a (TCP CONNECT only).
-func (e *Engine) serveSOCKS4(ctx context.Context, slot *portSlot, cfg *portConfig, c *bufConn, pair *trackedPair, srcIP string) {
-	var hdr [8]byte
-	if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
-		return
-	}
-	if hdr[0] != 0x04 || hdr[1] != 0x01 {
-		_, _ = c.Write([]byte{0x00, 0x5B, 0, 0, 0, 0, 0, 0})
-		return
-	}
-	port := int(binary.BigEndian.Uint16(hdr[2:4]))
-	dstIP := hdr[4:8]
-
-	userID, err := readNullTerminated(c.br, 256)
-	if err != nil {
-		_, _ = c.Write([]byte{0x00, 0x5B, 0, 0, 0, 0, 0, 0})
-		return
-	}
-
-	// SOCKS4 has no password field; deny if password authentication is required
-	if cfg.Password != "" {
-		e.authLimiter.RecordFailure(srcIP)
-		_, _ = c.Write([]byte{0x00, 0x5B, 0, 0, 0, 0, 0, 0})
-		return
-	}
-	if cfg.Username != "" && !constantTimeEqual(userID, cfg.Username) {
-		e.authLimiter.RecordFailure(srcIP)
-		_, _ = c.Write([]byte{0x00, 0x5B, 0, 0, 0, 0, 0, 0})
-		return
-	}
-
-	var host string
-	// SOCKS4a: 0.0.0.x with x != 0 means domain name follows USERID
-	if dstIP[0] == 0 && dstIP[1] == 0 && dstIP[2] == 0 && dstIP[3] != 0 {
-		host, err = readNullTerminated(c.br, 256)
-		if err != nil || host == "" {
-			_, _ = c.Write([]byte{0x00, 0x5B, 0, 0, 0, 0, 0, 0})
-			return
-		}
-	} else {
-		host = netip.AddrFrom4([4]byte{dstIP[0], dstIP[1], dstIP[2], dstIP[3]}).String()
-	}
-
-	if cfg.Upstream == nil && (cfg.Backend == model.BackendVPN || e.dialer == nil) {
-		_ = c.SetDeadline(time.Now().Add(35 * time.Second))
-	}
-	upstream, err := e.dialForPort(ctx, cfg, host, port)
-	if err != nil {
-		_, _ = c.Write([]byte{0x00, 0x5B, 0, 0, 0, 0, 0, 0})
-		return
-	}
-	pair.SetUpstream(upstream)
-
-	if _, err := c.Write([]byte{0x00, 0x5A, hdr[2], hdr[3], dstIP[0], dstIP[1], dstIP[2], dstIP[3]}); err != nil {
-		return
-	}
-	_ = c.SetDeadline(time.Time{})
-	e.relayBidirectional(slot, c, upstream)
-}
-
-func readNullTerminated(r *bufio.Reader, maxLen int) (string, error) {
-	buf := make([]byte, 0, 32)
-	for len(buf) <= maxLen {
-		b, err := r.ReadByte()
-		if err != nil {
-			return "", err
-		}
-		if b == 0x00 {
-			return string(buf), nil
-		}
-		buf = append(buf, b)
-	}
-	return "", errors.New("null-terminated field too long")
 }
 
 // serveHTTP handles HTTP CONNECT tunneling and HTTP Forward absolute-URI (Connection: close at v1).

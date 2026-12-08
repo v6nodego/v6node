@@ -31,6 +31,8 @@ const (
 	VPNProviderExpressVPN = "expressvpn"
 	VPNProviderZoogVPN    = "zoogvpn"
 	VPNProviderSurfshark  = "surfshark"
+	VPNProviderWARP       = "warp"
+	VPNProviderMicroWARP  = "microwarp"
 )
 
 // VPN rotation strategies (per-port).
@@ -56,7 +58,6 @@ const (
 // Supported proxy protocols.
 const (
 	ProtoSOCKS5 = "socks5"
-	ProtoSOCKS4 = "socks4"
 	ProtoHTTP   = "http"
 	ProtoMixed  = "mixed"
 )

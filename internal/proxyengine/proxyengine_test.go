@@ -226,7 +226,7 @@ func dialSOCKS5(t *testing.T, proxyAddr, user, pass, dstHost string, dstPort int
 	return c
 }
 
-func TestProtocolsMixedSOCKS5SOCKS4HTTPConnectAndForward(t *testing.T) {
+func TestProtocolsMixedSOCKS5HTTPConnectAndForward(t *testing.T) {
 	echoHost, echoPort, stopEcho := startEchoServer(t)
 	defer stopEcho()
 
@@ -321,41 +321,21 @@ func TestProtocolsMixedSOCKS5SOCKS4HTTPConnectAndForward(t *testing.T) {
 	}
 	_ = gotConnHdr
 
-	// 2. SOCKS4a over mixed (no-password proxy)
-	portS4 := findFreePort(t)
-	if err := eng.UpsertProxy(model.Proxy{
-		Port:         portS4,
-		Protocol:     model.ProtoMixed,
-		Username:     "s4user",
-		Password:     "",
-		EgressFamily: model.FamilyIPv4,
-		IPv4Fallback: true,
-		Enabled:      true,
-		Generation:   1,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	s4c, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", portS4), 2*time.Second)
+	// 2. SOCKS4 must be rejected even on mixed ports (H1: SOCKS4 removed)
+	s4c, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", portAuth), 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// SOCKS4a request with DSTIP 0.0.0.1 + domain "localhost"
+	_ = s4c.SetDeadline(time.Now().Add(2 * time.Second))
 	s4req := []byte{0x04, 0x01}
 	s4req = binary.BigEndian.AppendUint16(s4req, uint16(echoPort))
-	s4req = append(s4req, 0, 0, 0, 1)
-	s4req = append(s4req, []byte("s4user")...)
-	s4req = append(s4req, 0x00)
-	s4req = append(s4req, []byte("127.0.0.1")...)
+	s4req = append(s4req, 127, 0, 0, 1)
+	s4req = append(s4req, []byte("alice")...)
 	s4req = append(s4req, 0x00)
 	_, _ = s4c.Write(s4req)
 	var s4rep [8]byte
-	if _, err := io.ReadFull(s4c, s4rep[:]); err != nil || s4rep[1] != 0x5A {
-		t.Fatalf("socks4a failed: rep=%v err=%v", s4rep, err)
-	}
-	_, _ = s4c.Write([]byte("ping-s4"))
-	buf3 := make([]byte, 7)
-	if _, err := io.ReadFull(s4c, buf3); err != nil || string(buf3) != "ping-s4" {
-		t.Fatalf("socks4a echo mismatch: %q err=%v", string(buf3), err)
+	if n, err := io.ReadFull(s4c, s4rep[:]); err == nil && n >= 2 && s4rep[0] == 0x00 && s4rep[1] == 0x5A {
+		t.Fatalf("expected SOCKS4 to be rejected, but got granted reply: %v", s4rep)
 	}
 	_ = s4c.Close()
 }
