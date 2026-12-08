@@ -56,13 +56,13 @@ Thay vì ép mọi VPS phải cài thêm Docker hoặc thay đổi mô hình b�
     ```bash
     docker run -d --name microwarp --restart unless-stopped \
       --cap-add NET_ADMIN --sysctl net.ipv4.conf.all.src_valid_mark=1 \
-      -p 127.0.0.1:1080:1080 -v microwarp-data:/var/lib/microwarp \
+      -p 127.0.0.1:1080:1080 -e ALLOW_NO_AUTH=1 -v microwarp-data:/var/lib/microwarp \
       ghcr.io/ccbkkb/microwarp:latest
     ```
   - **MASQUE HTTP/3 (`usque` — vượt chặn UDP, không cần `NET_ADMIN`)**:
     ```bash
     docker run -d --name microwarp --restart unless-stopped \
-      -p 127.0.0.1:1080:1080 -e TUNNEL_PROTOCOL=masque \
+      -p 127.0.0.1:1080:1080 -e TUNNEL_PROTOCOL=masque -e ALLOW_NO_AUTH=1 \
       -v microwarp-data:/var/lib/microwarp \
       ghcr.io/ccbkkb/microwarp:latest
     ```

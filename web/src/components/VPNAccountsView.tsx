@@ -31,7 +31,7 @@ export const VPNAccountsView: React.FC = () => {
   const [warpReserved, setWarpReserved] = useState('');
   const [warpAddressV4, setWarpAddressV4] = useState('');
   const [mwSocksAddr, setMwSocksAddr] = useState('127.0.0.1:1080');
-  const [mwProtocol, setMwProtocol] = useState<'wg' | 'masque'>('wg');
+  const [mwProtocol, setMwProtocol] = useState<'wg' | 'masque'>('masque');
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
   const [configContent, setConfigContent] = useState('');
   const [ovpnUser, setOvpnUser] = useState('');
@@ -137,7 +137,7 @@ export const VPNAccountsView: React.FC = () => {
       setWarpReserved('');
       setWarpAddressV4('');
       setMwSocksAddr('127.0.0.1:1080');
-      setMwProtocol('wg');
+      setMwProtocol('masque');
       setConfigContent('');
       setOvpnUser('');
       setOvpnPass('');
@@ -796,8 +796,8 @@ export const VPNAccountsView: React.FC = () => {
                         onChange={(e) => setMwProtocol(e.target.value as 'wg' | 'masque')}
                         className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
                       >
-                        <option value="wg">Kernel WireGuard (~800KB RAM, cực nhẹ)</option>
-                        <option value="masque">MASQUE HTTP/3 (usque — vượt chặn UDP)</option>
+                        <option value="masque">MASQUE HTTP/3 (khuyến nghị — vượt chặn UDP, không cần NET_ADMIN)</option>
+                        <option value="wg">Kernel WireGuard (~800KB RAM, yêu cầu mở UDP 2408)</option>
                       </select>
                     </div>
                   </div>
@@ -846,36 +846,43 @@ export const VPNAccountsView: React.FC = () => {
                       />
                     </div>
                   </div>
-                  <div className="rounded-lg border border-teal-500/30 bg-teal-500/10 p-3 space-y-2 text-[11px] text-teal-100">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold">
-                        Lệnh chạy ccbkkb/MicroWARP trên VPN Node ({mwProtocol === 'masque' ? 'MASQUE HTTP/3' : 'Kernel WireGuard ~800KB RAM'}):
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void copySnippet(
-                            'microwarp',
-                            mwProtocol === 'masque'
-                              ? 'docker run -d --name microwarp --restart unless-stopped -p 127.0.0.1:1080:1080 -e TUNNEL_PROTOCOL=masque -v microwarp-data:/var/lib/microwarp ghcr.io/ccbkkb/microwarp:latest'
-                              : 'docker run -d --name microwarp --restart unless-stopped --cap-add NET_ADMIN --sysctl net.ipv4.conf.all.src_valid_mark=1 -p 127.0.0.1:1080:1080 -v microwarp-data:/var/lib/microwarp ghcr.io/ccbkkb/microwarp:latest'
-                          )
-                        }
-                        className="inline-flex items-center gap-1 rounded border border-teal-400/40 bg-teal-950/60 px-2 py-0.5 text-[10px] text-teal-200 hover:bg-teal-900/70 cursor-pointer"
-                      >
-                        {copiedCmd === 'microwarp' ? <Check className="h-3 w-3 text-emerald-300" /> : <Copy className="h-3 w-3" />}
-                        {copiedCmd === 'microwarp' ? 'Đã copy' : 'Copy'}
-                      </button>
-                    </div>
-                    <pre className="rounded bg-slate-950/90 border border-slate-800 p-2 text-[10px] font-mono text-teal-300 overflow-x-auto whitespace-pre-wrap">
-                      {mwProtocol === 'masque'
-                        ? 'docker run -d --name microwarp --restart unless-stopped -p 127.0.0.1:1080:1080 -e TUNNEL_PROTOCOL=masque -v microwarp-data:/var/lib/microwarp ghcr.io/ccbkkb/microwarp:latest'
-                        : 'docker run -d --name microwarp --restart unless-stopped --cap-add NET_ADMIN --sysctl net.ipv4.conf.all.src_valid_mark=1 -p 127.0.0.1:1080:1080 -v microwarp-data:/var/lib/microwarp ghcr.io/ccbkkb/microwarp:latest'}
-                    </pre>
-                    <p className="text-teal-200/80">
-                      v6node-vpn nối thẳng <code>ChainDialer → 127.0.0.1</code> với <strong>0 tiến trình sing-box</strong> (~0MB RAM thêm mỗi port), giữ nguyên bảo vệ chống rò DNS (<code>ATYP=0x03</code>), chặn SSRF & port 25, auth & thống kê từng port.
-                    </p>
-                  </div>
+                  {(() => {
+                    const mwPort = mwSocksAddr.includes(':') ? mwSocksAddr.split(':').pop()?.trim() || '1080' : '1080';
+                    const mwName = mwPort === '1080' ? 'microwarp' : `microwarp-${mwPort}`;
+                    const mwVol = mwPort === '1080' ? 'microwarp-data' : `microwarp-data-${mwPort}`;
+                    const sq = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
+                    const authFlags =
+                      ovpnUser.trim() && ovpnPass
+                        ? `-e SOCKS_USER=${sq(ovpnUser.trim())} -e SOCKS_PASS=${sq(ovpnPass)}`
+                        : '-e ALLOW_NO_AUTH=1';
+                    const mwCmd =
+                      mwProtocol === 'masque'
+                        ? `docker run -d --name ${mwName} --restart unless-stopped -p 127.0.0.1:${mwPort}:1080 -e TUNNEL_PROTOCOL=masque ${authFlags} -v ${mwVol}:/var/lib/microwarp ghcr.io/ccbkkb/microwarp:latest`
+                        : `docker run -d --name ${mwName} --restart unless-stopped --cap-add NET_ADMIN --sysctl net.ipv4.conf.all.src_valid_mark=1 -p 127.0.0.1:${mwPort}:1080 ${authFlags} -v ${mwVol}:/var/lib/microwarp ghcr.io/ccbkkb/microwarp:latest`;
+                    return (
+                      <div className="rounded-lg border border-teal-500/30 bg-teal-500/10 p-3 space-y-2 text-[11px] text-teal-100">
+                        <div className="flex items-center justify-between">
+                          <span className="font-semibold">
+                            Lệnh chạy ccbkkb/MicroWARP trên VPN Node ({mwProtocol === 'masque' ? 'MASQUE HTTP/3' : 'Kernel WireGuard ~800KB RAM'}):
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void copySnippet('microwarp', mwCmd)}
+                            className="inline-flex items-center gap-1 rounded border border-teal-400/40 bg-teal-950/60 px-2 py-0.5 text-[10px] text-teal-200 hover:bg-teal-900/70 cursor-pointer"
+                          >
+                            {copiedCmd === 'microwarp' ? <Check className="h-3 w-3 text-emerald-300" /> : <Copy className="h-3 w-3" />}
+                            {copiedCmd === 'microwarp' ? 'Đã copy' : 'Copy'}
+                          </button>
+                        </div>
+                        <pre className="rounded bg-slate-950/90 border border-slate-800 p-2 text-[10px] font-mono text-teal-300 overflow-x-auto whitespace-pre-wrap">
+                          {mwCmd}
+                        </pre>
+                        <p className="text-teal-200/80">
+                          v6node-vpn nối thẳng <code>ChainDialer → 127.0.0.1</code> với <strong>0 tiến trình sing-box</strong> (~0MB RAM thêm mỗi port), giữ nguyên bảo vệ chống rò DNS (<code>ATYP=0x03</code>), chặn SSRF &amp; port 25, auth &amp; thống kê từng port. Nếu đổi giữa Kernel WG và MASQUE, xóa container &amp; volume cũ trước (<code>docker rm -f {mwName} &amp;&amp; docker volume rm {mwVol}</code>).
+                        </p>
+                      </div>
+                    );
+                  })()}
                 </div>
               ) : (
                 <>
