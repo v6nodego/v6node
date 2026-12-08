@@ -33,7 +33,7 @@ import (
 )
 
 // Version is stamped at build time via -ldflags "-X v6node/internal/agent.Version=v1.x.y".
-var Version = "1.3.1"
+var Version = "1.5.0"
 
 // Config configures the VPS Node daemon.
 type Config struct {
