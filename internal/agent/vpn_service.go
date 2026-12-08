@@ -1,0 +1,2468 @@
+package agent
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/rand/v2"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+
+	"v6node/internal/auth"
+	"v6node/internal/db"
+	"v6node/internal/model"
+	"v6node/internal/netmgr"
+	"v6node/internal/proxyengine"
+	"v6node/internal/tunnel"
+	"v6node/internal/vpnbackend"
+	fileprovider "v6node/internal/vpnbackend/providers/file"
+	"v6node/internal/vpnbackend/providers/nordvpn"
+)
+
+// DefaultVPNSocketPath returns the default local control socket path for v6node-vpn.service.
+func DefaultVPNSocketPath(dataDir string) string {
+	if env := os.Getenv("V6NODE_VPN_SOCKET"); env != "" {
+		return env
+	}
+	if runtime.GOOS == "linux" {
+		return "/run/v6node-vpn/agent.sock"
+	}
+	if dataDir == "" {
+		dataDir = filepath.Join(os.TempDir(), "v6node-vpn")
+	}
+	return filepath.Join(dataDir, "agent.sock")
+}
+
+// VPNConfig configures the standalone VPN Node daemon (`v6node vpn-agent`).
+// It has zero IPv6 / netlink dependencies and runs with zero Linux capabilities (H2).
+type VPNConfig struct {
+	DataDir            string
+	SocketPath         string
+	SingBoxBin         string
+	IPv4Public         string
+	ListenHost         string
+	PortStart          int
+	MaxProxies         int
+	HubURL             string
+	InsecureSkipVerify bool
+	ZeroCopy           bool
+	BlockPort25        bool
+	IdleTimeoutSec     int
+	GraceDrainSec      int
+	MaxConnsGlobal     int
+	MaxConnsPerPort    int
+	ClientAllowlist    []string
+	Logger             *slog.Logger
+
+	// Optional dependency overrides (mainly for tests & mock dev mode).
+	ProcessRunner     vpnbackend.ProcessRunner
+	Prober            *vpnbackend.Prober
+	NordCatalog       *nordvpn.Catalog
+	StartQueue        *vpnbackend.StartQueue
+	HealthInterval    time.Duration
+	StartupTimeout    time.Duration
+	MinBlueGreenMemMB int64
+	MemAvailFn        func() int64
+	SkipVersionCheck  bool
+}
+
+type runningVPNSlot struct {
+	id        string
+	port      int
+	accountID string
+	leaseID   string
+	serverIP  string
+	green     bool
+	proc      vpnbackend.TunnelProcess
+	upstream  *proxyengine.UpstreamTarget
+}
+
+type vpnPortRuntime struct {
+	port        int
+	cancel      context.CancelFunc
+	rotCancel   context.CancelFunc
+	slot        *runningVPNSlot
+	state       string
+	exitIP      string
+	exitCountry string
+	latencyMs   int64
+	lastError   string
+	retryAt     *time.Time
+	failures    int
+	rotating    bool
+	updatedAt   time.Time
+}
+
+// VPNService runs the independent VPN Geo-IPv4 proxy daemon (`v6node-vpn.service`).
+type VPNService struct {
+	cfg            VPNConfig
+	logger         *slog.Logger
+	repo           *db.NodeRepo
+	ssrf           *proxyengine.SSRFGuard
+	engine         *proxyengine.Engine
+	runner         vpnbackend.ProcessRunner
+	prober         *vpnbackend.Prober
+	nordCatalog    *nordvpn.Catalog
+	startQueue     *vpnbackend.StartQueue
+	singBoxVersion string
+	memAvailFn     func() int64
+
+	pubKey    ed25519.PublicKey
+	privKey   ed25519.PrivateKey
+	machineID string
+	bootID    string
+	startedAt time.Time
+
+	applyMu    sync.Mutex
+	ipv4Mu     sync.RWMutex
+	ipv4LAN    string
+	ipv4Public string
+	pendingV4  string
+	pendingHit int
+
+	rtMu          sync.Mutex
+	runtimes      map[int]*vpnPortRuntime
+	drainingSlots map[string]*runningVPNSlot // live old sing-box processes draining after Blue/Green swap
+
+	tunnelMu     sync.RWMutex
+	tunnelCli    *tunnel.AgentClient
+	tunnelCancel context.CancelFunc
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+// NewVPNService initializes a standalone VPN Node service without any IPv6/netlink requirements.
+func NewVPNService(ctx context.Context, cfg VPNConfig) (*VPNService, error) {
+	if cfg.DataDir == "" {
+		if runtime.GOOS == "linux" {
+			cfg.DataDir = "/var/lib/v6node-vpn"
+		} else {
+			cfg.DataDir = filepath.Join(".", ".v6node-vpn-data")
+		}
+	}
+	if cfg.SingBoxBin == "" {
+		cfg.SingBoxBin = "/usr/local/bin/sing-box"
+	}
+	if cfg.PortStart <= 0 {
+		cfg.PortStart = 61000
+	}
+	if cfg.MaxProxies <= 0 {
+		cfg.MaxProxies = 30
+	}
+	if cfg.ListenHost == "" {
+		cfg.ListenHost = "0.0.0.0"
+	}
+	if cfg.IdleTimeoutSec <= 0 {
+		cfg.IdleTimeoutSec = 300
+	}
+	if cfg.GraceDrainSec <= 0 {
+		cfg.GraceDrainSec = 10
+	}
+	if cfg.MaxConnsGlobal <= 0 {
+		cfg.MaxConnsGlobal = 5000
+	}
+	if cfg.MaxConnsPerPort <= 0 {
+		cfg.MaxConnsPerPort = 500
+	}
+	if cfg.HealthInterval <= 0 {
+		cfg.HealthInterval = 30 * time.Second
+	}
+	if cfg.StartupTimeout <= 0 {
+		cfg.StartupTimeout = 20 * time.Second
+	}
+	if cfg.MinBlueGreenMemMB <= 0 {
+		cfg.MinBlueGreenMemMB = 96
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create vpn data dir: %w", err)
+	}
+
+	// Verify pinned sing-box 1.14.x binary unless mocked/explicitly skipped (H2)
+	sbVer := "mock-1.14.2"
+	if cfg.ProcessRunner == nil && !cfg.SkipVersionCheck {
+		v, err := vpnbackend.VerifySingBoxVersion(ctx, cfg.SingBoxBin)
+		if err != nil {
+			return nil, err
+		}
+		sbVer = v
+	}
+
+	repo, err := db.OpenNodeRepo(filepath.Join(cfg.DataDir, "node.db"))
+	if err != nil {
+		return nil, err
+	}
+	cipherBox, err := auth.LoadOrCreateMasterKey(filepath.Join(cfg.DataDir, "node-master.key"))
+	if err != nil {
+		_ = repo.Close()
+		return nil, fmt.Errorf("vpn node master key: %w", err)
+	}
+	repo.SetCipher(cipherBox)
+
+	pub, priv, err := auth.LoadOrCreateEd25519Key(filepath.Join(cfg.DataDir, "identity.key"))
+	if err != nil {
+		_ = repo.Close()
+		return nil, fmt.Errorf("vpn identity key: %w", err)
+	}
+
+	if v, _ := repo.GetMeta(ctx, "port_start"); v == "" {
+		if err := netmgr.ValidatePortRange(cfg.PortStart, cfg.MaxProxies); err != nil {
+			_ = repo.Close()
+			return nil, err
+		}
+		_ = repo.SetMeta(ctx, "port_start", strconv.Itoa(cfg.PortStart))
+		_ = repo.SetMeta(ctx, "max_proxies", strconv.Itoa(cfg.MaxProxies))
+	}
+	if cfg.HubURL != "" {
+		_ = repo.SetMeta(ctx, "hub_url", strings.TrimRight(cfg.HubURL, "/"))
+	}
+
+	ssrf := proxyengine.NewSSRFGuard(cfg.BlockPort25)
+	// Engine created with dialer=nil => kill-switch guaranteed structurally (NEVER leaks VPS IP!)
+	eng := proxyengine.NewEngine(nil, proxyengine.EngineConfig{
+		ListenHost:       cfg.ListenHost,
+		HandshakeTimeout: 10 * time.Second,
+		IdleTimeout:      time.Duration(cfg.IdleTimeoutSec) * time.Second,
+		GraceDrain:       time.Duration(cfg.GraceDrainSec) * time.Second,
+		MaxConnsGlobal:   cfg.MaxConnsGlobal,
+		MaxConnsPerPort:  cfg.MaxConnsPerPort,
+		ZeroCopy:         cfg.ZeroCopy,
+		ClientAllowlist:  cfg.ClientAllowlist,
+		SSRF:             ssrf,
+	})
+
+	runner := cfg.ProcessRunner
+	if runner == nil {
+		runner = vpnbackend.NewSingBoxRunner(cfg.SingBoxBin)
+	}
+	prober := cfg.Prober
+	if prober == nil {
+		prober = vpnbackend.NewProber(ssrf)
+	}
+	catalog := cfg.NordCatalog
+	if catalog == nil {
+		catalog = nordvpn.NewCatalog(filepath.Join(cfg.DataDir, "nordvpn-servers.json"), nil)
+	}
+	sq := cfg.StartQueue
+	if sq == nil {
+		sq = vpnbackend.NewStartQueue(3, 2*time.Second, 5*time.Second)
+	}
+	memFn := cfg.MemAvailFn
+	if memFn == nil {
+		memFn = vpnbackend.MemAvailableMB
+	}
+
+	lanV4 := detectLocalIPv4()
+	pubV4 := cfg.IPv4Public
+	if pubV4 == "" {
+		pubV4, _ = repo.GetMeta(ctx, "ipv4_public")
+	}
+	if pubV4 == "" {
+		pubV4 = lanV4
+	}
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+
+	s := &VPNService{
+		cfg:            cfg,
+		logger:         cfg.Logger,
+		repo:           repo,
+		ssrf:           ssrf,
+		engine:         eng,
+		runner:         runner,
+		prober:         prober,
+		nordCatalog:    catalog,
+		startQueue:     sq,
+		singBoxVersion: sbVer,
+		memAvailFn:     memFn,
+		pubKey:         pub,
+		privKey:        priv,
+		machineID:      tunnel.ReadMachineID(cfg.DataDir),
+		bootID:         tunnel.ReadBootID(),
+		startedAt:      time.Now(),
+		ipv4LAN:        lanV4,
+		ipv4Public:     pubV4,
+		runtimes:       make(map[int]*vpnPortRuntime),
+		drainingSlots:  make(map[string]*runningVPNSlot),
+		ctx:            runCtx,
+		cancel:         runCancel,
+	}
+	s.refreshSSRFLocalIPs()
+	return s, nil
+}
+
+// Start restores persisted VPN proxies via StartQueue, starts scheduler, and connects to Hub if enrolled.
+func (s *VPNService) Start(ctx context.Context) error {
+	proxies, err := s.repo.ListProxies(ctx)
+	if err != nil {
+		return fmt.Errorf("load vpn proxies: %w", err)
+	}
+	for _, p := range proxies {
+		if !p.Enabled {
+			s.setRuntimeState(p.Port, model.VPNStateStopped, "", "", 0, "", nil)
+			continue
+		}
+		// Bind listener immediately with nil upstream (kill-switch refuses traffic until tunnel is verified)
+		if err := s.engine.UpsertProxyWithUpstream(p, nil); err != nil {
+			s.logger.Error("failed to bind vpn proxy listener on boot", "port", p.Port, "err", err)
+			continue
+		}
+		s.launchPortSupervisor(p)
+	}
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.runVPNScheduler(s.ctx)
+	}()
+
+	if err := s.StartTunnelIfEnrolled(ctx); err != nil {
+		s.logger.Warn("vpn hub tunnel start skipped", "err", err)
+	}
+	return nil
+}
+
+// Close terminates all sing-box child processes, listeners, Hub tunnel, and SQLite DB cleanly.
+func (s *VPNService) Close() error {
+	s.cancel()
+
+	s.tunnelMu.Lock()
+	if s.tunnelCancel != nil {
+		s.tunnelCancel()
+	}
+	s.tunnelMu.Unlock()
+
+	s.rtMu.Lock()
+	var procs []vpnbackend.TunnelProcess
+	for _, rt := range s.runtimes {
+		if rt.cancel != nil {
+			rt.cancel()
+		}
+		if rt.slot != nil && rt.slot.proc != nil {
+			procs = append(procs, rt.slot.proc)
+			rt.slot = nil
+		}
+	}
+	for id, ds := range s.drainingSlots {
+		if ds.proc != nil {
+			procs = append(procs, ds.proc)
+		}
+		delete(s.drainingSlots, id)
+	}
+	s.rtMu.Unlock()
+
+	for _, pr := range procs {
+		_ = pr.Stop()
+	}
+
+	_ = s.engine.Close()
+	s.wg.Wait()
+	return s.repo.Close()
+}
+
+func (s *VPNService) Repo() *db.NodeRepo          { return s.repo }
+func (s *VPNService) Engine() *proxyengine.Engine { return s.engine }
+func (s *VPNService) PublicKeyB64() string        { return base64.StdEncoding.EncodeToString(s.pubKey) }
+
+func (s *VPNService) isEnrolled(ctx context.Context) bool {
+	id, _ := s.repo.GetMeta(ctx, "node_id")
+	return id != ""
+}
+
+func (s *VPNService) getQuota(ctx context.Context) (int, int) {
+	psStr, _ := s.repo.GetMeta(ctx, "port_start")
+	mpStr, _ := s.repo.GetMeta(ctx, "max_proxies")
+	ps, _ := strconv.Atoi(psStr)
+	mp, _ := strconv.Atoi(mpStr)
+	if ps < 1024 {
+		ps = s.cfg.PortStart
+	}
+	if mp < 1 {
+		mp = s.cfg.MaxProxies
+	}
+	return ps, mp
+}
+
+func (s *VPNService) refreshSSRFLocalIPs() {
+	var ips []netip.Addr
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, ifc := range ifaces {
+			addrs, _ := ifc.Addrs()
+			for _, a := range addrs {
+				if ipn, ok := a.(*net.IPNet); ok {
+					if addr, ok := netip.AddrFromSlice(ipn.IP); ok {
+						ips = append(ips, addr.Unmap())
+					}
+				}
+			}
+		}
+	}
+	s.ipv4Mu.RLock()
+	pub := s.ipv4Public
+	s.ipv4Mu.RUnlock()
+	if pub != "" {
+		if a, err := netip.ParseAddr(pub); err == nil {
+			ips = append(ips, a.Unmap())
+		}
+	}
+	s.ssrf.SetLocalIPs(ips)
+}
+
+func (s *VPNService) notifyHubOutbox() {
+	s.tunnelMu.RLock()
+	cli := s.tunnelCli
+	s.tunnelMu.RUnlock()
+	if cli != nil {
+		cli.NotifyOutboxReady()
+	}
+}
+
+// StartTunnelIfEnrolled starts the outbound WSS+yamux tunnel to the Central Hub.
+func (s *VPNService) StartTunnelIfEnrolled(ctx context.Context) error {
+	nodeID, _ := s.repo.GetMeta(ctx, "node_id")
+	hubURL, _ := s.repo.GetMeta(ctx, "hub_url")
+	if nodeID == "" || hubURL == "" {
+		return nil
+	}
+	s.tunnelMu.Lock()
+	if s.tunnelCancel != nil {
+		s.tunnelCancel()
+	}
+	tCtx, cancel := context.WithCancel(s.ctx)
+	cli := tunnel.NewAgentClient(tunnel.AgentClientConfig{
+		HubURL:             hubURL,
+		NodeID:             nodeID,
+		PubKey:             s.pubKey,
+		PrivKey:            s.privKey,
+		MachineID:          s.machineID,
+		BootID:             s.bootID,
+		InsecureSkipVerify: s.cfg.InsecureSkipVerify,
+		StatusProvider: func(c context.Context) model.NodeStatus {
+			return s.Status(c)
+		},
+		RPCHandler: s.HubRPCHandler(),
+		OnConnected: func(c context.Context) {
+			// Immediately push full VPN state snapshot to Hub after reconnect (C2/H5)
+			time.Sleep(150 * time.Millisecond)
+			s.pushVPNStats(c, true)
+		},
+		Logger: s.logger,
+	})
+	s.tunnelCli = cli
+	s.tunnelCancel = cancel
+	s.tunnelMu.Unlock()
+
+	go cli.Run(tCtx)
+	return nil
+}
+
+// Status returns the NodeStatus with node_kind="vpn", host_id, singbox_version, and mem_avail_mb.
+func (s *VPNService) Status(ctx context.Context) model.NodeStatus {
+	ps, mp := s.getQuota(ctx)
+	rev, _ := s.repo.CurrentRev(ctx)
+	nodeID, _ := s.repo.GetMeta(ctx, "node_id")
+	name, _ := s.repo.GetMeta(ctx, "name")
+	proxies, _ := s.repo.ListProxies(ctx)
+
+	s.ipv4Mu.RLock()
+	ipv4Pub := s.ipv4Public
+	ipv4LAN := s.ipv4LAN
+	s.ipv4Mu.RUnlock()
+
+	s.tunnelMu.RLock()
+	hubConn := s.tunnelCli != nil && s.tunnelCli.IsConnected()
+	s.tunnelMu.RUnlock()
+
+	return model.NodeStatus{
+		NodeID:          nodeID,
+		NodeKind:        model.NodeKindVPN,
+		HostID:          s.machineID,
+		Name:            name,
+		Driver:          "sing-box",
+		SingBoxVersion:  s.singBoxVersion,
+		Iface:           "userspace",
+		IPv4LAN:         ipv4LAN,
+		IPv4Public:      ipv4Pub,
+		PortStart:       ps,
+		MaxProxies:      mp,
+		MaxVPNPorts:     mp,
+		MemAvailMB:      s.memAvailFn(),
+		ActiveProxies:   s.engine.ActivePorts(),
+		TotalProxies:    len(proxies),
+		DBEpoch:         s.repo.DBEpoch(),
+		Rev:             rev,
+		MachineID:       s.machineID,
+		BootID:          s.bootID,
+		Version:         Version,
+		UptimeSec:       int64(time.Since(s.startedAt).Seconds()),
+		HubConnected:    hubConn,
+		Enrolled:        nodeID != "",
+		BlockPort25:     s.cfg.BlockPort25,
+		ClientAllowlist: s.cfg.ClientAllowlist,
+		IdleTimeoutSec:  s.cfg.IdleTimeoutSec,
+		MaxConnsGlobal:  s.cfg.MaxConnsGlobal,
+		MaxConnsPerPort: s.cfg.MaxConnsPerPort,
+		ZeroCopy:        s.cfg.ZeroCopy,
+		ActiveConns:     s.engine.GlobalActiveConns(),
+	}
+}
+
+// UpdateQuota updates max_proxies (port_start remains locked from Hub).
+func (s *VPNService) UpdateQuota(ctx context.Context, portStart, maxProxies int, fromHub, forceLocal bool) error {
+	if err := netmgr.ValidatePortRange(portStart, maxProxies); err != nil {
+		return err
+	}
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	if s.isEnrolled(ctx) && !fromHub && !forceLocal {
+		return errors.New("node is enrolled with Central Hub; change quota from Hub or pass --force-local")
+	}
+	curStart, _ := s.getQuota(ctx)
+	if fromHub && portStart != curStart {
+		return fmt.Errorf("port_start cố định (%d) theo cấu hình lúc cài VPS — không thể đổi từ xa qua Hub", curStart)
+	}
+	existing, err := s.repo.ListProxies(ctx)
+	if err != nil {
+		return err
+	}
+	if maxProxies < len(existing) {
+		return fmt.Errorf("max_proxies (%d) không thể nhỏ hơn số proxy hiện có (%d)", maxProxies, len(existing))
+	}
+	portEnd := portStart + maxProxies - 1
+	for _, p := range existing {
+		if p.Port < portStart || p.Port > portEnd {
+			return fmt.Errorf("dải port mới %d-%d không bao phủ proxy đang chạy trên port %d", portStart, portEnd, p.Port)
+		}
+	}
+	if err := s.repo.SetMeta(ctx, "port_start", strconv.Itoa(portStart)); err != nil {
+		return err
+	}
+	if err := s.repo.SetMeta(ctx, "max_proxies", strconv.Itoa(maxProxies)); err != nil {
+		return err
+	}
+	if !fromHub && forceLocal {
+		_ = s.repo.RecordAudit(ctx, "cli-local", "quota.override", fmt.Sprintf("port_start=%d max_proxies=%d", portStart, maxProxies))
+	}
+	return nil
+}
+
+// SyncHubLeases applies a lease snapshot pushed from the Central Hub and enforces revoked/shrunk budgets (C2/C3).
+func (s *VPNService) SyncHubLeases(ctx context.Context, leases []model.VPNAccountLease) error {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	if err := s.repo.SyncHubVPNLeases(ctx, leases); err != nil {
+		return err
+	}
+
+	allLeases, err := s.repo.ListVPNLeases(ctx)
+	if err != nil {
+		return err
+	}
+	leaseByID := make(map[string]model.VPNAccountLease, len(allLeases))
+	for _, l := range allLeases {
+		leaseByID[l.ID] = l
+	}
+
+	// Enforce seat budgets and revoked leases across running VPN proxies
+	proxies, err := s.repo.ListProxies(ctx)
+	if err != nil {
+		return err
+	}
+	usedPerLease := make(map[string]int)
+	for _, p := range proxies {
+		if !p.Enabled || p.Backend != model.BackendVPN {
+			continue
+		}
+		l, ok := leaseByID[p.VPNLeaseID]
+		if !ok {
+			s.stopPortRuntime(p.Port, true, model.VPNStateFailed, "lease đã bị thu hồi từ Hub")
+			_ = s.engine.UpsertProxyWithUpstream(p, nil)
+			continue
+		}
+		usedPerLease[l.ID]++
+		if usedPerLease[l.ID] > l.SeatBudget {
+			s.stopPortRuntime(p.Port, true, model.VPNStateFailed, fmt.Sprintf("vượt giới hạn seat_budget (%d) của lease", l.SeatBudget))
+			_ = s.engine.UpsertProxyWithUpstream(p, nil)
+			continue
+		}
+		// If a previously failed/stopped port now has a valid lease (e.g. after restore), bring it up!
+		s.rtMu.Lock()
+		rt := s.runtimes[p.Port]
+		needsStart := rt == nil || (rt.slot == nil && (rt.state == model.VPNStateFailed || rt.state == model.VPNStateStopped))
+		s.rtMu.Unlock()
+		if needsStart {
+			_ = s.engine.UpsertProxyWithUpstream(p, nil)
+			s.launchPortSupervisor(p)
+		}
+	}
+	go s.pushVPNStats(context.Background(), true)
+	return nil
+}
+
+// ListLocationsForLease returns available locations for a given lease (or all leases if leaseID == "").
+func (s *VPNService) ListLocationsForLease(ctx context.Context, leaseID string) ([]model.VPNLocation, error) {
+	var leases []model.VPNAccountLease
+	if leaseID != "" {
+		l, err := s.repo.GetVPNLease(ctx, leaseID)
+		if err != nil {
+			return nil, err
+		}
+		if l == nil {
+			return nil, fmt.Errorf("vpn lease %q không tồn tại trên node", leaseID)
+		}
+		leases = []model.VPNAccountLease{*l}
+	} else {
+		var err error
+		leases, err = s.repo.ListVPNLeases(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var out []model.VPNLocation
+	for _, l := range leases {
+		switch l.Provider {
+		case model.VPNProviderFile:
+			sec, err := fileprovider.DecodeFileSecret(l.DerivedSecretJSON)
+			if err != nil {
+				continue
+			}
+			out = append(out, sec.Location(l.AccountID, fallback(l.AccountName, l.AccountID)))
+		case model.VPNProviderNordVPN:
+			locs, err := s.nordCatalog.ModelLocations(ctx)
+			if err != nil {
+				return nil, err
+			}
+			for _, loc := range locs {
+				var partServers []string
+				for _, ip := range loc.Servers {
+					if vpnbackend.ServerPartitionMatch(ip, l.PartitionIndex, l.PartitionTotal) {
+						partServers = append(partServers, ip)
+					}
+				}
+				if len(partServers) == 0 {
+					partServers = loc.Servers
+				}
+				loc.Servers = partServers
+				loc.ServerCount = len(partServers)
+				out = append(out, loc)
+			}
+		}
+	}
+	return out, nil
+}
+
+// CreateVPNProxies validates quota + lease seat_budget + server availability, persists ports,
+// and starts queued sing-box bring-up immediately.
+func (s *VPNService) CreateVPNProxies(ctx context.Context, req model.CreateVPNProxyRequest) (*model.MutationResponse, error) {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	if req.LeaseID == "" {
+		return nil, errors.New("lease_id là bắt buộc")
+	}
+	lease, err := s.repo.GetVPNLease(ctx, req.LeaseID)
+	if err != nil {
+		return nil, err
+	}
+	if lease == nil {
+		return nil, fmt.Errorf("không tìm thấy VPN lease %q trên node", req.LeaseID)
+	}
+
+	count := req.Count
+	if count <= 0 {
+		count = 1
+	}
+	if req.Port > 0 && count > 1 {
+		return nil, errors.New("không thể chỉ định port cố định khi count > 1")
+	}
+
+	proto, err := normalizeProtocol(req.Protocol)
+	if err != nil {
+		return nil, err
+	}
+
+	portStart, maxProxies := s.getQuota(ctx)
+	portEnd := portStart + maxProxies - 1
+	existing, err := s.repo.ListProxies(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(existing)+count > maxProxies {
+		return nil, fmt.Errorf("vượt quá quota node: đang có %d, yêu cầu thêm %d, tối đa %d", len(existing), count, maxProxies)
+	}
+
+	// Enforce per-lease seat_budget (C3)
+	usedSeats := 0
+	usedPorts := make(map[int]struct{}, len(existing))
+	usedServers := make(map[string]bool)
+	for _, p := range existing {
+		usedPorts[p.Port] = struct{}{}
+		if p.Enabled && p.VPNLeaseID == lease.ID {
+			usedSeats++
+		}
+		if p.Enabled && p.VPNLeaseID == lease.ID && p.VPNServerIP != "" {
+			usedServers[p.VPNServerIP] = true
+		}
+	}
+	if usedSeats+count > lease.SeatBudget {
+		return nil, fmt.Errorf("vượt quá seat_budget của lease (%d/%d slot đang dùng, yêu cầu thêm %d)", usedSeats, lease.SeatBudget, count)
+	}
+
+	// Resolve location default for file provider
+	locKey := strings.TrimSpace(req.LocationKey)
+	if lease.Provider == model.VPNProviderFile && locKey == "" {
+		locKey = fmt.Sprintf("file:%s", lease.AccountID)
+	}
+	if locKey == "" {
+		return nil, errors.New("location_key là bắt buộc")
+	}
+
+	// Allocate free ports
+	var ports []int
+	if req.Port > 0 {
+		if req.Port < portStart || req.Port > portEnd {
+			return nil, fmt.Errorf("port %d nằm ngoài quota %d-%d", req.Port, portStart, portEnd)
+		}
+		if _, ok := usedPorts[req.Port]; ok {
+			return nil, fmt.Errorf("port %d đã tồn tại", req.Port)
+		}
+		ports = []int{req.Port}
+	} else {
+		for p := portStart; p <= portEnd && len(ports) < count; p++ {
+			if _, ok := usedPorts[p]; !ok {
+				ports = append(ports, p)
+			}
+		}
+		if len(ports) < count {
+			return nil, fmt.Errorf("không đủ port trống trong dải %d-%d", portStart, portEnd)
+		}
+	}
+
+	// Pre-select disjoint servers so each port gets a distinct server IP (H1)
+	now := time.Now().UTC()
+	created := make([]model.Proxy, 0, len(ports))
+	for i, port := range ports {
+		var srvIP string
+		if i == 0 && req.ServerIP != "" {
+			srvIP = strings.TrimSpace(req.ServerIP)
+		} else {
+			picked, pickErr := s.pickServerForLease(ctx, *lease, locKey, usedServers)
+			if pickErr != nil {
+				return nil, pickErr
+			}
+			srvIP = picked
+		}
+		usedServers[srvIP] = true
+
+		user := req.Username
+		pass := req.Password
+		if user == "" {
+			user = fmt.Sprintf("vpn%d", port)
+		} else if count > 1 {
+			user = fmt.Sprintf("%s%d", user, port)
+		}
+		if pass == "" && proto != model.ProtoSOCKS4 {
+			pass, _ = auth.RandomAlnum(12)
+		}
+
+		p := model.Proxy{
+			Port:          port,
+			Backend:       model.BackendVPN,
+			Protocol:      proto,
+			Username:      user,
+			Password:      pass,
+			EgressIP:      "", // Populated when tunnel finishes verifying exit IP
+			EgressFamily:  model.FamilyIPv4,
+			IPv4Fallback:  false,
+			Enabled:       true,
+			AutoRotateMin: req.AutoRotateMin,
+			Generation:    1,
+			Note:          req.Note,
+			VPNLeaseID:    lease.ID,
+			VPNProvider:   lease.Provider,
+			VPNLocation:   locKey,
+			VPNServerIP:   srvIP,
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}
+		// Bind listener with nil upstream (kill-switch active until verified)
+		if err := s.engine.UpsertProxyWithUpstream(p, nil); err != nil {
+			for _, prev := range created {
+				s.engine.RemoveProxy(prev.Port, true)
+			}
+			return nil, fmt.Errorf("bind port %d failed: %w", port, err)
+		}
+		created = append(created, p)
+	}
+
+	rev, err := s.repo.UpsertProxiesBatch(ctx, created)
+	if err != nil {
+		for _, p := range created {
+			s.engine.RemoveProxy(p.Port, true)
+		}
+		return nil, err
+	}
+
+	for _, p := range created {
+		s.launchPortSupervisor(p)
+	}
+	s.notifyHubOutbox()
+	go s.pushVPNStats(context.Background(), true)
+
+	resp := &model.MutationResponse{
+		Rev:     rev,
+		DBEpoch: s.repo.DBEpoch(),
+	}
+	if len(created) == 1 {
+		cp := created[0]
+		resp.Proxy = &cp
+	} else {
+		ptrs := make([]*model.Proxy, len(created))
+		for i := range created {
+			cp := created[i]
+			ptrs[i] = &cp
+		}
+		resp.Proxies = ptrs
+	}
+	return resp, nil
+}
+
+// EditProxy updates mutable settings (protocol, credentials, enabled, auto_rotate_min, note).
+func (s *VPNService) EditProxy(ctx context.Context, port int, req model.EditProxyRequest) (*model.MutationResponse, error) {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	p, err := s.repo.GetProxy(ctx, port)
+	if err != nil {
+		return nil, err
+	}
+	if p == nil {
+		return nil, fmt.Errorf("proxy on port %d not found", port)
+	}
+	wasEnabled := p.Enabled
+
+	if req.Protocol != nil {
+		proto, err := normalizeProtocol(*req.Protocol)
+		if err != nil {
+			return nil, err
+		}
+		p.Protocol = proto
+	}
+	if req.Username != nil {
+		p.Username = *req.Username
+	}
+	if req.Password != nil {
+		p.Password = *req.Password
+	}
+	if req.Enabled != nil {
+		p.Enabled = *req.Enabled
+	}
+	if req.AutoRotateMin != nil {
+		p.AutoRotateMin = *req.AutoRotateMin
+	}
+	if req.Note != nil {
+		p.Note = *req.Note
+	}
+
+	rev, err := s.repo.UpsertProxy(ctx, *p)
+	if err != nil {
+		return nil, err
+	}
+
+	if !p.Enabled {
+		s.stopPortRuntime(p.Port, true, model.VPNStateStopped, "")
+		s.engine.RemoveProxy(p.Port, false)
+	} else if !wasEnabled {
+		if err := s.engine.UpsertProxyWithUpstream(*p, nil); err != nil {
+			return nil, err
+		}
+		s.launchPortSupervisor(*p)
+	} else {
+		// Keep existing live upstream intact while updating auth/protocol in O(1)
+		s.rtMu.Lock()
+		var up *proxyengine.UpstreamTarget
+		if rt := s.runtimes[p.Port]; rt != nil && rt.slot != nil {
+			up = rt.slot.upstream
+		}
+		s.rtMu.Unlock()
+		if err := s.engine.UpsertProxyWithUpstream(*p, up); err != nil {
+			return nil, err
+		}
+	}
+
+	s.notifyHubOutbox()
+	go s.pushVPNStats(context.Background(), true)
+	return &model.MutationResponse{
+		Rev:     rev,
+		DBEpoch: s.repo.DBEpoch(),
+		Proxy:   p,
+	}, nil
+}
+
+// DeleteProxies stops sing-box children, removes listeners, and deletes DB rows cleanly.
+func (s *VPNService) DeleteProxies(ctx context.Context, ports []int, force bool) (*model.MutationResponse, error) {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	var deleted []int
+	var lastRev int64
+	for _, port := range ports {
+		p, err := s.repo.GetProxy(ctx, port)
+		if err != nil || p == nil {
+			continue
+		}
+		s.stopPortRuntime(port, true, model.VPNStateStopped, "")
+		s.engine.RemoveProxy(port, force)
+		rev, err := s.repo.DeleteProxy(ctx, port)
+		if err != nil {
+			return nil, err
+		}
+		s.rtMu.Lock()
+		delete(s.runtimes, port)
+		s.rtMu.Unlock()
+		lastRev = rev
+		deleted = append(deleted, port)
+	}
+	if lastRev == 0 {
+		lastRev, _ = s.repo.CurrentRev(ctx)
+	}
+	if len(deleted) > 0 {
+		s.notifyHubOutbox()
+		go s.pushVPNStats(context.Background(), true)
+	}
+	return &model.MutationResponse{
+		Rev:     lastRev,
+		DBEpoch: s.repo.DBEpoch(),
+		Deleted: deleted,
+	}, nil
+}
+
+// RotateVPNProxiesAsync schedules asynchronous VPN rotation and returns immediately (HTTP 202 — H3).
+func (s *VPNService) RotateVPNProxiesAsync(ctx context.Context, req model.RotateRequest) (*model.AsyncRotateResponse, error) {
+	var targets []model.Proxy
+	if req.All {
+		all, err := s.repo.ListProxies(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range all {
+			if p.Enabled && p.Backend == model.BackendVPN {
+				targets = append(targets, p)
+			}
+		}
+	} else {
+		for _, port := range req.Ports {
+			p, err := s.repo.GetProxy(ctx, port)
+			if err != nil {
+				return nil, err
+			}
+			if p != nil && p.Enabled {
+				targets = append(targets, *p)
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return nil, errors.New("không tìm thấy VPN proxy hợp lệ để xoay")
+	}
+
+	reason := req.Reason
+	if reason == "" {
+		reason = "manual"
+	}
+	jobID := "rot-" + uuid.NewString()[:8]
+	targetPorts := make([]int, 0, len(targets))
+	for _, p := range targets {
+		targetPorts = append(targetPorts, p.Port)
+		cp := p
+		s.wg.Add(1)
+		go func(proxy model.Proxy) {
+			defer s.wg.Done()
+			s.rotateOnePort(s.ctx, proxy.Port, req.Force, reason)
+		}(cp)
+	}
+
+	return &model.AsyncRotateResponse{
+		Accepted: true,
+		Status:   "rotating",
+		JobID:    jobID,
+		Ports:    targetPorts,
+		Message:  fmt.Sprintf("Đã nhận lệnh xoay %d cổng VPN (chạy nền, tự động cập nhật trạng thái)", len(targetPorts)),
+	}, nil
+}
+
+// CheckProxy probes the port's live sing-box upstream via ChainDialer (ATYP=0x03).
+func (s *VPNService) CheckProxy(ctx context.Context, port int, echoURL string) (*model.ProxyCheckResult, error) {
+	p, err := s.repo.GetProxy(ctx, port)
+	if err != nil {
+		return nil, err
+	}
+	if p == nil {
+		return nil, fmt.Errorf("port %d not found", port)
+	}
+
+	s.rtMu.Lock()
+	var up *proxyengine.UpstreamTarget
+	var state, lastErr string
+	if rt := s.runtimes[port]; rt != nil {
+		state = rt.state
+		lastErr = rt.lastError
+		if rt.slot != nil {
+			up = rt.slot.upstream
+		}
+	}
+	s.rtMu.Unlock()
+
+	res := &model.ProxyCheckResult{
+		Port:             port,
+		ExpectedEgressIP: p.EgressIP,
+	}
+	if up == nil {
+		res.EgressOK = false
+		res.EgressError = fmt.Sprintf("tunnel chưa sẵn sàng (state=%s %s)", fallback(state, "stopped"), lastErr)
+		return res, nil
+	}
+
+	hubEcho := echoURL
+	if hubEcho == "" {
+		hubEcho = s.hubEchoURL(ctx)
+	}
+	pr := s.prober.ProbeExitIP(ctx, up, hubEcho)
+	res.EgressLatencyMs = pr.LatencyMs
+	if !pr.OK {
+		res.EgressOK = false
+		if pr.Err != nil {
+			res.EgressError = pr.Err.Error()
+		}
+		return res, nil
+	}
+	res.ObservedEgressIP = pr.ExitIP
+	res.EgressOK = true
+	return res, nil
+}
+
+// --- Tunnel Supervisor, Blue/Green Rotate & Server Selection ---
+
+func (s *VPNService) launchPortSupervisor(p model.Proxy) {
+	s.rtMu.Lock()
+	if prev, ok := s.runtimes[p.Port]; ok && prev.cancel != nil {
+		prev.cancel()
+	}
+	pCtx, pCancel := context.WithCancel(s.ctx)
+	rt := &vpnPortRuntime{
+		port:      p.Port,
+		cancel:    pCancel,
+		state:     model.VPNStateQueued,
+		updatedAt: time.Now().UTC(),
+	}
+	s.runtimes[p.Port] = rt
+	s.rtMu.Unlock()
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.portSupervisorLoop(pCtx, p.Port)
+	}()
+}
+
+func (s *VPNService) stopPortRuntime(port int, killProc bool, finalState, errMsg string) {
+	s.rtMu.Lock()
+	rt := s.runtimes[port]
+	var procs []vpnbackend.TunnelProcess
+	if rt != nil {
+		if rt.cancel != nil {
+			rt.cancel()
+			rt.cancel = nil
+		}
+		if rt.rotCancel != nil {
+			rt.rotCancel()
+			rt.rotCancel = nil
+		}
+		if killProc && rt.slot != nil {
+			procs = append(procs, rt.slot.proc)
+			rt.slot = nil
+		}
+		rt.state = finalState
+		rt.lastError = errMsg
+		rt.retryAt = nil
+		rt.updatedAt = time.Now().UTC()
+	}
+	if killProc {
+		for id, ds := range s.drainingSlots {
+			if ds.port == port {
+				if ds.proc != nil {
+					procs = append(procs, ds.proc)
+				}
+				delete(s.drainingSlots, id)
+			}
+		}
+	}
+	s.rtMu.Unlock()
+	for _, proc := range procs {
+		if proc != nil {
+			_ = proc.Stop()
+		}
+	}
+}
+
+func (s *VPNService) setRuntimeState(port int, state, exitIP, country string, latencyMs int64, lastErr string, retryAt *time.Time) {
+	s.rtMu.Lock()
+	rt := s.runtimes[port]
+	if rt == nil {
+		rt = &vpnPortRuntime{port: port}
+		s.runtimes[port] = rt
+	}
+	rt.state = state
+	if exitIP != "" {
+		rt.exitIP = exitIP
+	}
+	if country != "" {
+		rt.exitCountry = country
+	}
+	if latencyMs > 0 {
+		rt.latencyMs = latencyMs
+	}
+	rt.lastError = lastErr
+	rt.retryAt = retryAt
+	rt.updatedAt = time.Now().UTC()
+	s.rtMu.Unlock()
+}
+
+func (s *VPNService) portSupervisorLoop(ctx context.Context, port int) {
+	failures := 0
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		p, err := s.repo.GetProxy(ctx, port)
+		if err != nil || p == nil || !p.Enabled {
+			return
+		}
+		lease, err := s.repo.GetVPNLease(ctx, p.VPNLeaseID)
+		if err != nil || lease == nil {
+			s.setRuntimeState(port, model.VPNStateFailed, "", "", 0, "không tìm thấy lease VPN trên node", nil)
+			go s.pushVPNStats(context.Background(), true)
+			return
+		}
+
+		// Queue bring-up through StartQueue (max 3 concurrent + 2-5s stagger — H6)
+		s.setRuntimeState(port, model.VPNStateQueued, "", "", 0, "", nil)
+		release, err := s.startQueue.Acquire(ctx)
+		if err != nil {
+			return
+		}
+
+		// Pick server (use persisted serverIP first if not blocked/taken; else pick fresh)
+		srvIP := p.VPNServerIP
+		if srvIP == "" {
+			picked, pickErr := s.pickServerForLease(ctx, *lease, p.VPNLocation, s.activeServersForAccount(lease.AccountID, port))
+			if pickErr != nil {
+				release()
+				failures++
+				if !s.sleepRetryBackoff(ctx, port, failures, pickErr.Error()) {
+					return
+				}
+				continue
+			}
+			srvIP = picked
+		}
+
+		slot, probeRes, authFail, startErr := s.startAndVerifySlot(ctx, *p, *lease, srvIP, false)
+		release()
+
+		if startErr != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if authFail {
+				// Terminal auth failure — stop retrying to avoid provider bans (H6)
+				s.setRuntimeState(port, model.VPNStateFailed, "", "", 0, "xác thực VPN thất bại: "+startErr.Error(), nil)
+				go s.pushVPNStats(context.Background(), true)
+				return
+			}
+			// Mark server cooldown and rotate to another server on next attempt
+			_ = s.repo.MarkVPNServerHealth(ctx, lease.AccountID, srvIP, "cooldown", startErr.Error(), 10*time.Minute)
+			if lease.Provider == model.VPNProviderNordVPN {
+				if alt, err := s.pickServerForLease(ctx, *lease, p.VPNLocation, s.activeServersForAccount(lease.AccountID, port)); err == nil {
+					p.VPNServerIP = alt
+					_, _ = s.repo.UpsertProxy(ctx, *p)
+				}
+			}
+			failures++
+			if !s.sleepRetryBackoff(ctx, port, failures, startErr.Error()) {
+				return
+			}
+			continue
+		}
+
+		// Tunnel verified online!
+		failures = 0
+		s.rtMu.Lock()
+		rt := s.runtimes[port]
+		if rt == nil {
+			s.rtMu.Unlock()
+			_ = slot.proc.Stop()
+			return
+		}
+		if rt.slot != nil && rt.slot.proc != nil {
+			_ = rt.slot.proc.Stop()
+		}
+		rt.slot = slot
+		rt.state = model.VPNStateOnline
+		rt.exitIP = probeRes.ExitIP
+		rt.exitCountry = fallback(probeRes.Country, locationCountryCode(p.VPNLocation))
+		rt.latencyMs = probeRes.LatencyMs
+		rt.lastError = ""
+		rt.retryAt = nil
+		rt.failures = 0
+		rt.updatedAt = time.Now().UTC()
+		s.rtMu.Unlock()
+
+		// Persist observed exit IP / server IP if changed so Hub Mirror reflects it
+		if p.EgressIP != probeRes.ExitIP || p.VPNServerIP != srvIP {
+			p.EgressIP = probeRes.ExitIP
+			p.VPNServerIP = srvIP
+			_, _ = s.repo.UpsertProxy(ctx, *p)
+			s.notifyHubOutbox()
+		}
+		_ = s.engine.UpsertProxyWithUpstream(*p, slot.upstream)
+		go s.pushVPNStats(context.Background(), true)
+
+		// Watch live slot health until process exits, health probe fails twice, or slot is replaced by rotation
+		if !s.monitorSlotUntilUnhealthy(ctx, port, slot, *lease) {
+			return
+		}
+		// Unhealthy: clear slot & detach upstream (kill-switch active), then loop to recover
+		s.detachSlotIfCurrent(port, slot, *p)
+		failures++
+		if !s.sleepRetryBackoff(ctx, port, failures, "tunnel mất kết nối, đang thử nối lại") {
+			return
+		}
+	}
+}
+
+func (s *VPNService) monitorSlotUntilUnhealthy(ctx context.Context, port int, slot *runningVPNSlot, lease model.VPNAccountLease) bool {
+	ticker := time.NewTicker(s.cfg.HealthInterval)
+	defer ticker.Stop()
+
+	consecFail := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case err := <-slot.proc.Wait():
+			// Ignore exit if slot was already swapped out by Blue/Green rotation!
+			if !s.isCurrentSlot(port, slot.id) {
+				return false
+			}
+			s.logger.Warn("sing-box tunnel exited unexpectedly", "port", port, "server", slot.serverIP, "err", err)
+			_ = s.repo.MarkVPNServerHealth(ctx, lease.AccountID, slot.serverIP, "cooldown", "process exited", 10*time.Minute)
+			return true
+		case <-ticker.C:
+			if !s.isCurrentSlot(port, slot.id) {
+				return false
+			}
+			lat, err := s.prober.ProbeConnectivity(ctx, slot.upstream)
+			if err == nil {
+				consecFail = 0
+				s.rtMu.Lock()
+				if rt := s.runtimes[port]; rt != nil && rt.slot == slot {
+					rt.latencyMs = lat
+					rt.state = model.VPNStateOnline
+					rt.lastError = ""
+					rt.updatedAt = time.Now().UTC()
+				}
+				s.rtMu.Unlock()
+				continue
+			}
+			consecFail++
+			s.logger.Warn("vpn health probe failed", "port", port, "attempt", consecFail, "err", err)
+			if consecFail >= 2 {
+				_ = s.repo.MarkVPNServerHealth(ctx, lease.AccountID, slot.serverIP, "cooldown", err.Error(), 10*time.Minute)
+				_ = slot.proc.Stop()
+				return true
+			}
+		}
+	}
+}
+
+func (s *VPNService) isCurrentSlot(port int, slotID string) bool {
+	s.rtMu.Lock()
+	defer s.rtMu.Unlock()
+	rt := s.runtimes[port]
+	return rt != nil && rt.slot != nil && rt.slot.id == slotID
+}
+
+func (s *VPNService) detachSlotIfCurrent(port int, slot *runningVPNSlot, p model.Proxy) {
+	s.rtMu.Lock()
+	rt := s.runtimes[port]
+	matched := rt != nil && rt.slot == slot
+	if matched {
+		rt.slot = nil
+	}
+	s.rtMu.Unlock()
+	if matched {
+		_ = s.engine.UpsertProxyWithUpstream(p, nil) // kill-switch
+		_ = slot.proc.Stop()
+	}
+}
+
+func (s *VPNService) sleepRetryBackoff(ctx context.Context, port, failures int, reason string) bool {
+	delay := vpnbackend.BackoffDuration(failures)
+	retryAt := time.Now().UTC().Add(delay)
+	s.setRuntimeState(port, model.VPNStateRetrying, "", "", 0, reason, &retryAt)
+	go s.pushVPNStats(context.Background(), true)
+
+	t := time.NewTimer(delay)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (s *VPNService) startAndVerifySlot(ctx context.Context, p model.Proxy, lease model.VPNAccountLease, serverIP string, green bool) (*runningVPNSlot, vpnbackend.ProbeResult, bool, error) {
+	s.setRuntimeState(p.Port, model.VPNStateConnecting, "", "", 0, "", nil)
+
+	host, lport, err := vpnbackend.LoopbackForSlot(p.Port, green)
+	if err != nil {
+		return nil, vpnbackend.ProbeResult{}, false, err
+	}
+	authUser, err := auth.RandomAlnum(16)
+	if err != nil {
+		return nil, vpnbackend.ProbeResult{}, false, err
+	}
+	authPass, err := auth.RandomAlnum(16)
+	if err != nil {
+		return nil, vpnbackend.ProbeResult{}, false, err
+	}
+
+	ep, err := s.buildEndpointForLease(ctx, lease, serverIP)
+	if err != nil {
+		return nil, vpnbackend.ProbeResult{}, false, err
+	}
+	cfgJSON, err := vpnbackend.RenderSingBoxConfig(vpnbackend.RenderInput{
+		ListenHost: host,
+		ListenPort: lport,
+		AuthUser:   authUser,
+		AuthPass:   authPass,
+		Endpoint:   ep,
+	})
+	if err != nil {
+		return nil, vpnbackend.ProbeResult{}, false, err
+	}
+
+	proc, err := s.runner.Start(ctx, cfgJSON)
+	if err != nil {
+		return nil, vpnbackend.ProbeResult{}, false, err
+	}
+
+	upstream := &proxyengine.UpstreamTarget{
+		Addr:     fmt.Sprintf("%s:%d", host, lport),
+		Username: authUser,
+		Password: authPass,
+	}
+
+	s.setRuntimeState(p.Port, model.VPNStateVerifying, "", "", 0, "", nil)
+	deadline := time.Now().Add(s.cfg.StartupTimeout)
+	hubEcho := s.hubEchoURL(ctx)
+
+	var lastProbe vpnbackend.ProbeResult
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			_ = proc.Stop()
+			return nil, lastProbe, false, ctx.Err()
+		case exitErr := <-proc.Wait():
+			logs := proc.Logs()
+			isAuth := vpnbackend.IsAuthFailureLog(logs)
+			if exitErr == nil {
+				exitErr = vpnbackend.ErrProcessExitedEarly
+			}
+			return nil, lastProbe, isAuth, fmt.Errorf("sing-box thoát sớm: %w", exitErr)
+		default:
+		}
+
+		pCtx, pCancel := context.WithTimeout(ctx, 5*time.Second)
+		pr := s.prober.ProbeExitIP(pCtx, upstream, hubEcho)
+		pCancel()
+		if pr.OK {
+			slot := &runningVPNSlot{
+				id:        uuid.NewString(),
+				port:      p.Port,
+				accountID: lease.AccountID,
+				leaseID:   lease.ID,
+				serverIP:  serverIP,
+				green:     green,
+				proc:      proc,
+				upstream:  upstream,
+			}
+			return slot, pr, false, nil
+		}
+		lastProbe = pr
+
+		select {
+		case <-ctx.Done():
+			_ = proc.Stop()
+			return nil, lastProbe, false, ctx.Err()
+		case exitErr := <-proc.Wait():
+			logs := proc.Logs()
+			isAuth := vpnbackend.IsAuthFailureLog(logs)
+			if exitErr == nil {
+				exitErr = vpnbackend.ErrProcessExitedEarly
+			}
+			return nil, lastProbe, isAuth, fmt.Errorf("sing-box thoát sớm: %w", exitErr)
+		case <-time.After(350 * time.Millisecond):
+		}
+	}
+
+	logs := proc.Logs()
+	isAuth := vpnbackend.IsAuthFailureLog(logs)
+	_ = proc.Stop()
+	errMsg := "quá thời gian xác minh tunnel VPN"
+	if lastProbe.Err != nil {
+		errMsg = lastProbe.Err.Error()
+	}
+	return nil, lastProbe, isAuth, errors.New(errMsg)
+}
+
+func (s *VPNService) rotateOnePort(ctx context.Context, port int, force bool, reason string) {
+	// Prevent overlapping rotations on the same port; tie to a cancellable context so lease revocation/delete aborts cleanly.
+	rotCtx, rotCancel := context.WithCancel(ctx)
+	s.rtMu.Lock()
+	rt := s.runtimes[port]
+	if rt == nil {
+		rt = &vpnPortRuntime{port: port}
+		s.runtimes[port] = rt
+	}
+	if rt.rotating {
+		s.rtMu.Unlock()
+		rotCancel()
+		return
+	}
+	rt.rotating = true
+	rt.rotCancel = rotCancel
+	oldSlot := rt.slot
+	s.rtMu.Unlock()
+
+	defer func() {
+		rotCancel()
+		s.rtMu.Lock()
+		if cur := s.runtimes[port]; cur != nil {
+			cur.rotating = false
+			cur.rotCancel = nil
+		}
+		s.rtMu.Unlock()
+		go s.pushVPNStats(context.Background(), true)
+	}()
+
+	p, err := s.repo.GetProxy(rotCtx, port)
+	if err != nil || p == nil || !p.Enabled {
+		return
+	}
+	lease, err := s.repo.GetVPNLease(rotCtx, p.VPNLeaseID)
+	if err != nil || lease == nil {
+		s.setRuntimeState(port, model.VPNStateFailed, "", "", 0, "không tìm thấy lease VPN khi xoay", nil)
+		return
+	}
+
+	// Exclude other ports' servers + current server to prefer a fresh server on rotate (H1/H3)
+	excl := s.activeServersForAccount(lease.AccountID, port)
+	if p.VPNServerIP != "" {
+		excl[p.VPNServerIP] = true
+	}
+	newServerIP, err := s.pickServerForLease(rotCtx, *lease, p.VPNLocation, excl)
+	if err != nil {
+		// Single-server fallback (e.g. .conf file with 1 endpoint): reconnect same server
+		if p.VPNServerIP != "" && lease.Provider == model.VPNProviderFile {
+			newServerIP = p.VPNServerIP
+		} else {
+			s.setRuntimeState(port, rt.state, "", "", 0, "xoay thất bại: "+err.Error(), nil)
+			return
+		}
+	}
+
+	// C3 + M4: Decide Blue/Green vs Stop-Then-Start based on spare seat budget & MemAvailable >= 96 MiB
+	activeForAcc := s.countActiveProcessesForAccount(lease.AccountID)
+	spareSeats := lease.SeatBudget - activeForAcc
+	memAvail := s.memAvailFn()
+	memOK := memAvail < 0 || memAvail >= s.cfg.MinBlueGreenMemMB
+	useBlueGreen := oldSlot != nil && spareSeats >= 1 && memOK
+
+	release, err := s.startQueue.Acquire(rotCtx)
+	if err != nil {
+		return
+	}
+
+	nextGreen := false
+	if oldSlot != nil {
+		nextGreen = !oldSlot.green
+	}
+
+	if !useBlueGreen && oldSlot != nil {
+		// Stop-then-Start: free seat & RAM first, engage kill-switch so zero VPS IP leaks!
+		s.rtMu.Lock()
+		if cur := s.runtimes[port]; cur != nil && cur.slot == oldSlot {
+			cur.slot = nil
+		}
+		s.rtMu.Unlock()
+		_ = s.engine.UpsertProxyWithUpstream(*p, nil)
+		_ = oldSlot.proc.Stop()
+		oldSlot = nil
+	}
+
+	newSlot, probeRes, authFail, startErr := s.startAndVerifySlot(rotCtx, *p, *lease, newServerIP, nextGreen)
+	release()
+
+	if startErr != nil {
+		if rotCtx.Err() != nil {
+			return
+		}
+		if authFail {
+			s.setRuntimeState(port, model.VPNStateFailed, "", "", 0, "xác thực VPN thất bại: "+startErr.Error(), nil)
+			return
+		}
+		_ = s.repo.MarkVPNServerHealth(ctx, lease.AccountID, newServerIP, "cooldown", startErr.Error(), 10*time.Minute)
+		if useBlueGreen && oldSlot != nil {
+			// Blue/Green failed before swap: old blue tunnel is still live & serving! Restore status.
+			s.rtMu.Lock()
+			if cur := s.runtimes[port]; cur != nil && cur.slot == oldSlot {
+				cur.state = model.VPNStateOnline
+				cur.lastError = "xoay thất bại (giữ kết nối cũ): " + startErr.Error()
+				cur.updatedAt = time.Now().UTC()
+			}
+			s.rtMu.Unlock()
+			return
+		}
+		// Stop-then-Start failed: restart supervisor loop to recover with backoff
+		s.launchPortSupervisor(*p)
+		return
+	}
+
+	// Re-verify port was not deleted/stopped or lease revoked while newSlot was starting!
+	if rotCtx.Err() != nil {
+		_ = newSlot.proc.Stop()
+		return
+	}
+	if curLease, lerr := s.repo.GetVPNLease(rotCtx, p.VPNLeaseID); lerr != nil || curLease == nil {
+		_ = newSlot.proc.Stop()
+		return
+	}
+
+	// Update proxy record + rotation log + outbox
+	oldIP := p.EgressIP
+	oldGen := p.Generation
+	if oldGen <= 0 {
+		oldGen = 1
+	}
+	p.EgressIP = probeRes.ExitIP
+	p.VPNServerIP = newServerIP
+	p.Generation = oldGen + 1
+	if _, err := s.repo.RecordRotation(rotCtx, *p, oldIP, reason); err != nil {
+		_ = newSlot.proc.Stop()
+		return
+	}
+
+	grace := time.Duration(s.cfg.GraceDrainSec) * time.Second
+	if force {
+		grace = 0
+	}
+
+	// Cancel old supervisor goroutine, install new slot, and spawn fresh monitor for newSlot
+	s.rtMu.Lock()
+	if rotCtx.Err() != nil {
+		s.rtMu.Unlock()
+		_ = newSlot.proc.Stop()
+		return
+	}
+	cur := s.runtimes[port]
+	if cur == nil {
+		s.rtMu.Unlock()
+		_ = newSlot.proc.Stop()
+		return
+	}
+	if cur.cancel != nil {
+		cur.cancel()
+	}
+	monCtx, monCancel := context.WithCancel(s.ctx)
+	cur.cancel = monCancel
+	cur.slot = newSlot
+	cur.state = model.VPNStateOnline
+	cur.exitIP = probeRes.ExitIP
+	cur.exitCountry = fallback(probeRes.Country, locationCountryCode(p.VPNLocation))
+	cur.latencyMs = probeRes.LatencyMs
+	cur.lastError = ""
+	cur.retryAt = nil
+	cur.failures = 0
+	cur.updatedAt = time.Now().UTC()
+	if oldSlot != nil {
+		s.drainingSlots[oldSlot.id] = oldSlot
+	}
+	s.rtMu.Unlock()
+
+	if oldSlot != nil {
+		ds := oldSlot
+		_ = s.engine.RotatePortWithUpstream(*p, newSlot.upstream, oldGen, grace, func() {
+			_ = ds.proc.Stop()
+			s.rtMu.Lock()
+			delete(s.drainingSlots, ds.id)
+			s.rtMu.Unlock()
+		})
+	} else {
+		_ = s.engine.UpsertProxyWithUpstream(*p, newSlot.upstream)
+	}
+
+	s.notifyHubOutbox()
+	// Start monitoring the newly rotated slot
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		if s.monitorSlotUntilUnhealthy(monCtx, port, newSlot, *lease) {
+			s.detachSlotIfCurrent(port, newSlot, *p)
+			s.launchPortSupervisor(*p)
+		}
+	}()
+}
+
+func (s *VPNService) countActiveProcessesForAccount(accountID string) int {
+	s.rtMu.Lock()
+	defer s.rtMu.Unlock()
+	n := 0
+	for _, rt := range s.runtimes {
+		if rt.slot != nil && rt.slot.accountID == accountID {
+			n++
+		}
+	}
+	for _, ds := range s.drainingSlots {
+		if ds.accountID == accountID {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *VPNService) activeServersForAccount(accountID string, exceptPort int) map[string]bool {
+	s.rtMu.Lock()
+	defer s.rtMu.Unlock()
+	used := make(map[string]bool)
+	for port, rt := range s.runtimes {
+		if port == exceptPort {
+			continue
+		}
+		if rt.slot != nil && rt.slot.accountID == accountID && rt.slot.serverIP != "" {
+			used[rt.slot.serverIP] = true
+		}
+	}
+	for _, ds := range s.drainingSlots {
+		if ds.accountID == accountID && ds.serverIP != "" {
+			used[ds.serverIP] = true
+		}
+	}
+	return used
+}
+
+func (s *VPNService) pickServerForLease(ctx context.Context, lease model.VPNAccountLease, locKey string, exclude map[string]bool) (string, error) {
+	blocked, _ := s.repo.ListBlockedVPNServers(ctx, lease.AccountID)
+
+	switch lease.Provider {
+	case model.VPNProviderFile:
+		sec, err := fileprovider.DecodeFileSecret(lease.DerivedSecretJSON)
+		if err != nil {
+			return "", err
+		}
+		var candidates []string
+		if sec.Kind == "wireguard" && sec.WG != nil {
+			candidates = []string{sec.WG.EndpointHost}
+		} else if sec.Kind == "openvpn" && sec.OVPN != nil {
+			candidates = sec.OVPN.Servers
+		}
+		if len(candidates) == 0 {
+			return "", errors.New("file config không có server endpoint")
+		}
+		for _, c := range candidates {
+			if !exclude[c] && !blocked[c] && vpnbackend.ServerPartitionMatch(c, lease.PartitionIndex, lease.PartitionTotal) {
+				return c, nil
+			}
+		}
+		for _, c := range candidates {
+			if !exclude[c] && !blocked[c] {
+				return c, nil
+			}
+		}
+		return candidates[0], nil
+
+	case model.VPNProviderNordVPN:
+		loc, err := s.nordCatalog.LookupLocation(ctx, locKey)
+		if err != nil {
+			return "", err
+		}
+		var inPart, fallbackPool []nordvpn.NordServer
+		for _, srv := range loc.Servers {
+			if blocked[srv.IP] || exclude[srv.IP] {
+				continue
+			}
+			if vpnbackend.ServerPartitionMatch(srv.IP, lease.PartitionIndex, lease.PartitionTotal) {
+				inPart = append(inPart, srv)
+			} else {
+				fallbackPool = append(fallbackPool, srv)
+			}
+		}
+		pool := inPart
+		if len(pool) == 0 && lease.PartitionTotal <= 1 {
+			pool = fallbackPool
+		}
+		if len(pool) == 0 {
+			return "", fmt.Errorf("hết server khả dụng cho %s trong phân vùng node (%d/%d)", locKey, lease.PartitionIndex, lease.PartitionTotal)
+		}
+		// Pick randomly among top-3 lowest-load servers to distribute load cleanly
+		topN := min(3, len(pool))
+		return pool[rand.IntN(topN)].IP, nil
+
+	default:
+		return "", fmt.Errorf("provider VPN không hỗ trợ: %s", lease.Provider)
+	}
+}
+
+func (s *VPNService) buildEndpointForLease(ctx context.Context, lease model.VPNAccountLease, serverIP string) (map[string]any, error) {
+	switch lease.Provider {
+	case model.VPNProviderFile:
+		sec, err := fileprovider.DecodeFileSecret(lease.DerivedSecretJSON)
+		if err != nil {
+			return nil, err
+		}
+		return sec.BuildEndpoint(serverIP)
+	case model.VPNProviderNordVPN:
+		sec, err := nordvpn.DecodeNordSecret(lease.DerivedSecretJSON)
+		if err != nil {
+			return nil, err
+		}
+		return s.nordCatalog.BuildEndpoint(ctx, sec.PrivateKey, serverIP)
+	default:
+		return nil, fmt.Errorf("provider không hỗ trợ: %s", lease.Provider)
+	}
+}
+
+func (s *VPNService) hubEchoURL(ctx context.Context) string {
+	hubURL, _ := s.repo.GetMeta(ctx, "hub_url")
+	if hubURL == "" {
+		return ""
+	}
+	return strings.TrimRight(hubURL, "/") + "/api/v1/echo"
+}
+
+// --- Scheduler, Stats Push & IPv4 Watchdog ---
+
+func (s *VPNService) runVPNScheduler(ctx context.Context) {
+	autoRotTicker := time.NewTicker(30 * time.Second)
+	statsTicker := time.NewTicker(15 * time.Second)
+	watchdogTicker := time.NewTicker(60 * time.Second)
+	retentionTicker := time.NewTicker(6 * time.Hour)
+	defer autoRotTicker.Stop()
+	defer statsTicker.Stop()
+	defer watchdogTicker.Stop()
+	defer retentionTicker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-autoRotTicker.C:
+			s.runVPNAutoRotatePass(ctx)
+		case <-statsTicker.C:
+			s.pushVPNStats(ctx, true)
+		case <-watchdogTicker.C:
+			s.checkIPv4Watchdog(ctx)
+		case <-retentionTicker.C:
+			_ = s.repo.PruneRotationLogs(ctx)
+		}
+	}
+}
+
+func (s *VPNService) runVPNAutoRotatePass(ctx context.Context) {
+	proxies, err := s.repo.ListProxies(ctx)
+	if err != nil {
+		return
+	}
+	now := time.Now().UTC()
+	var due []int
+	for _, p := range proxies {
+		if !p.Enabled || p.AutoRotateMin <= 0 {
+			continue
+		}
+		last := p.CreatedAt
+		if p.LastRotatedAt != nil {
+			last = *p.LastRotatedAt
+		}
+		if now.Sub(last) >= time.Duration(p.AutoRotateMin)*time.Minute {
+			due = append(due, p.Port)
+		}
+	}
+	if len(due) > 0 {
+		_, _ = s.RotateVPNProxiesAsync(ctx, model.RotateRequest{
+			Ports:  due,
+			Reason: "auto-rotate",
+		})
+	}
+}
+
+// CollectVPNStats merges proxyengine traffic counters with live VPN runtime health states.
+func (s *VPNService) CollectVPNStats(all bool) []model.ProxyStats {
+	base := s.engine.CollectStats(all)
+	byPort := make(map[int]model.ProxyStats, len(base))
+	for _, st := range base {
+		byPort[st.Port] = st
+	}
+
+	s.rtMu.Lock()
+	for port, rt := range s.runtimes {
+		st, ok := byPort[port]
+		if !ok {
+			st = model.ProxyStats{Port: port, UpdatedAt: rt.updatedAt}
+		}
+		st.VPNState = rt.state
+		st.ExitIP = rt.exitIP
+		st.ExitCountry = rt.exitCountry
+		st.LatencyMs = rt.latencyMs
+		st.LastError = rt.lastError
+		st.RetryAt = rt.retryAt
+		if !rt.updatedAt.IsZero() {
+			st.UpdatedAt = rt.updatedAt
+		}
+		byPort[port] = st
+	}
+	s.rtMu.Unlock()
+
+	out := make([]model.ProxyStats, 0, len(byPort))
+	for _, st := range byPort {
+		out = append(out, st)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Port < out[j].Port })
+	return out
+}
+
+func (s *VPNService) pushVPNStats(ctx context.Context, all bool) {
+	s.tunnelMu.RLock()
+	cli := s.tunnelCli
+	s.tunnelMu.RUnlock()
+	if cli == nil || !cli.IsConnected() {
+		return
+	}
+	nodeID, _ := s.repo.GetMeta(ctx, "node_id")
+	s.ipv4Mu.RLock()
+	ipv4 := s.ipv4Public
+	s.ipv4Mu.RUnlock()
+
+	_ = cli.PushToHub(ctx, "/_tunnel/stats", model.StatsPushMessage{
+		NodeID:      nodeID,
+		ActiveConns: s.engine.GlobalActiveConns(),
+		IPv4Public:  ipv4,
+		Stats:       s.CollectVPNStats(all),
+	})
+}
+
+func (s *VPNService) checkIPv4Watchdog(ctx context.Context) {
+	hubURL, _ := s.repo.GetMeta(ctx, "hub_url")
+	if hubURL == "" {
+		return
+	}
+	httpCli := tunnel.NewTCP4HTTPClient(8*time.Second, s.cfg.InsecureSkipVerify)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(hubURL, "/")+"/api/v1/echo", nil)
+	if err != nil {
+		return
+	}
+	resp, err := httpCli.Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2048))
+	if err != nil {
+		return
+	}
+	var payload struct {
+		IP string `json:"ip"`
+	}
+	if json.Unmarshal(body, &payload) != nil || payload.IP == "" {
+		return
+	}
+	parsed, err := netip.ParseAddr(strings.TrimSpace(payload.IP))
+	if err != nil || !parsed.Unmap().Is4() {
+		return
+	}
+	observed := parsed.Unmap().String()
+
+	s.ipv4Mu.Lock()
+	if observed == s.ipv4Public {
+		s.pendingV4 = ""
+		s.pendingHit = 0
+		s.ipv4Mu.Unlock()
+		return
+	}
+	if observed == s.pendingV4 {
+		s.pendingHit++
+	} else {
+		s.pendingV4 = observed
+		s.pendingHit = 1
+	}
+	confirmed := s.pendingHit >= 2
+	if confirmed {
+		s.ipv4Public = observed
+		s.pendingV4 = ""
+		s.pendingHit = 0
+	}
+	s.ipv4Mu.Unlock()
+
+	if confirmed {
+		_ = s.repo.SetMeta(ctx, "ipv4_public", observed)
+		s.refreshSSRFLocalIPs()
+		s.tunnelMu.RLock()
+		cli := s.tunnelCli
+		s.tunnelMu.RUnlock()
+		if cli != nil && cli.IsConnected() {
+			nodeID, _ := s.repo.GetMeta(ctx, "node_id")
+			_ = cli.PushToHub(ctx, "/_tunnel/ipv4", map[string]string{
+				"node_id":     nodeID,
+				"ipv4_public": observed,
+			})
+		}
+	}
+}
+
+// --- Enrollment, Restore, Snapshot & Export ---
+
+// Enroll registers this VPN Node with the Central Hub with node_kind="vpn".
+func (s *VPNService) Enroll(ctx context.Context, hubURL, token string) (*model.EnrollResponse, error) {
+	hubURL = strings.TrimRight(strings.TrimSpace(hubURL), "/")
+	if hubURL == "" || token == "" {
+		return nil, errors.New("hub_url and enroll token are required")
+	}
+	st := s.Status(ctx)
+	reqBody := model.EnrollRequest{
+		Token:          token,
+		NodeKind:       model.NodeKindVPN,
+		PublicKeyB64:   s.PublicKeyB64(),
+		MachineID:      s.machineID,
+		BootID:         s.bootID,
+		IPv4Public:     st.IPv4Public,
+		IPv4LAN:        st.IPv4LAN,
+		Driver:         st.Driver,
+		SingBoxVersion: s.singBoxVersion,
+		Iface:          st.Iface,
+		PortStart:      st.PortStart,
+		MaxProxies:     st.MaxProxies,
+		Version:        Version,
+	}
+	b, _ := json.Marshal(reqBody)
+	cli := tunnel.NewTCP4HTTPClient(15*time.Second, s.cfg.InsecureSkipVerify)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, hubURL+"/api/v1/agent/enroll", bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := cli.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("vpn enroll request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("hub enroll failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var out model.EnrollResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, err
+	}
+	_ = s.repo.SetMeta(ctx, "node_id", out.NodeID)
+	_ = s.repo.SetMeta(ctx, "name", out.Name)
+	_ = s.repo.SetMeta(ctx, "hub_url", hubURL)
+	if out.PortStart >= 1024 && out.MaxProxies >= 1 {
+		_ = s.repo.SetMeta(ctx, "port_start", strconv.Itoa(out.PortStart))
+		_ = s.repo.SetMeta(ctx, "max_proxies", strconv.Itoa(out.MaxProxies))
+	}
+	_ = s.StartTunnelIfEnrolled(context.Background())
+	return &out, nil
+}
+
+// WriteSnapshotGzip streams a consistent WAL read-TX snapshot of all VPN proxies.
+func (s *VPNService) WriteSnapshotGzip(ctx context.Context, w io.Writer) error {
+	epoch, rev, proxies, err := s.repo.SnapshotAllProxies(ctx)
+	if err != nil {
+		return err
+	}
+	status := s.Status(ctx)
+	status.DBEpoch = epoch
+	status.Rev = rev
+
+	gz := gzip.NewWriter(w)
+	defer gz.Close()
+
+	const pageSize = 500
+	totalPages := (len(proxies) + pageSize - 1) / pageSize
+	if totalPages == 0 {
+		totalPages = 1
+	}
+
+	enc := json.NewEncoder(gz)
+	for page := 0; page < totalPages; page++ {
+		start := page * pageSize
+		end := min(start+pageSize, len(proxies))
+		var chunk []model.Proxy
+		if start < len(proxies) {
+			chunk = proxies[start:end]
+		}
+		sp := model.SnapshotPage{
+			DBEpoch:    epoch,
+			Rev:        rev,
+			Page:       page + 1,
+			TotalPages: totalPages,
+			Proxies:    chunk,
+		}
+		if page == 0 {
+			sp.Node = status
+		}
+		if err := enc.Encode(sp); err != nil {
+			return err
+		}
+	}
+	return gz.Close()
+}
+
+// ExportProxies renders local VPN proxies in standard proxy list formats.
+func (s *VPNService) ExportProxies(ctx context.Context, format, hostOverride string) (string, error) {
+	proxies, err := s.repo.ListProxies(ctx)
+	if err != nil {
+		return "", err
+	}
+	host := hostOverride
+	if host == "" {
+		s.ipv4Mu.RLock()
+		host = s.ipv4Public
+		s.ipv4Mu.RUnlock()
+	}
+	if format == "json" {
+		b, err := json.MarshalIndent(proxies, "", "  ")
+		return string(b), err
+	}
+	var sb strings.Builder
+	for _, p := range proxies {
+		if !p.Enabled {
+			continue
+		}
+		scheme := "socks5"
+		if p.Protocol == model.ProtoHTTP {
+			scheme = "http"
+		} else if p.Protocol == model.ProtoSOCKS4 {
+			scheme = "socks4"
+		}
+		switch format {
+		case "host:port:user:pass":
+			fmt.Fprintf(&sb, "%s:%d:%s:%s\n", host, p.Port, p.Username, p.Password)
+		case "url":
+			fmt.Fprintf(&sb, "%s://%s:%s@%s:%d\n", scheme, p.Username, p.Password, host, p.Port)
+		default:
+			fmt.Fprintf(&sb, "%s:%s@%s:%d\n", p.Username, p.Password, host, p.Port)
+		}
+	}
+	return sb.String(), nil
+}
+
+// --- HTTP / Unix Socket Control Server & Hub RPC Handler ---
+
+func (s *VPNService) HubRPCHandler() http.Handler {
+	mux := s.buildMux()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Set("X-V6Node-Source", "hub")
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func (s *VPNService) LocalCLIHandler() http.Handler {
+	mux := s.buildMux()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Del("X-V6Node-Source")
+		mux.ServeHTTP(w, r)
+	})
+}
+
+// ServeLocalSocket exposes local CLI HTTP API on Unix socket (0600 + SO_PEERCRED) or tcp://127.0.0.1:port.
+func (s *VPNService) ServeLocalSocket(ctx context.Context, socketPath string) (net.Listener, error) {
+	if socketPath == "" {
+		socketPath = DefaultVPNSocketPath(s.cfg.DataDir)
+	}
+	var (
+		ln  net.Listener
+		err error
+	)
+	if strings.HasPrefix(socketPath, "tcp://") {
+		ln, err = net.Listen("tcp4", strings.TrimPrefix(socketPath, "tcp://"))
+	} else {
+		if err := os.MkdirAll(filepath.Dir(socketPath), 0o750); err != nil {
+			return nil, fmt.Errorf("create vpn socket dir: %w", err)
+		}
+		_ = os.Remove(socketPath)
+		ln, err = net.Listen("unix", socketPath)
+		if err == nil {
+			_ = os.Chmod(socketPath, 0o600)
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("listen vpn socket %s: %w", socketPath, err)
+	}
+	wrappedLn := &peerCredListener{Listener: ln}
+	srv := &http.Server{
+		Handler:           s.LocalCLIHandler(),
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		if !strings.HasPrefix(socketPath, "tcp://") {
+			_ = os.Remove(socketPath)
+		}
+	}()
+	go func() {
+		if err := srv.Serve(wrappedLn); err != nil && err != http.ErrServerClosed {
+			s.logger.Warn("vpn local socket stopped", "err", err)
+		}
+	}()
+	return wrappedLn, nil
+}
+
+func (s *VPNService) buildMux() *http.ServeMux {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /agent/v1/status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.Status(r.Context()))
+	})
+
+	mux.HandleFunc("GET /agent/v1/quota", func(w http.ResponseWriter, r *http.Request) {
+		ps, mp := s.getQuota(r.Context())
+		writeJSON(w, http.StatusOK, model.QuotaConfig{PortStart: ps, MaxProxies: mp})
+	})
+
+	mux.HandleFunc("PUT /agent/v1/quota", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			PortStart  int  `json:"port_start"`
+			MaxProxies int  `json:"max_proxies"`
+			ForceLocal bool `json:"force_local"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		fromHub := r.Header.Get("X-V6Node-Source") == "hub"
+		if err := s.UpdateQuota(r.Context(), body.PortStart, body.MaxProxies, fromHub, body.ForceLocal); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, model.QuotaConfig{PortStart: body.PortStart, MaxProxies: body.MaxProxies})
+	})
+
+	mux.HandleFunc("GET /agent/v1/proxies", func(w http.ResponseWriter, r *http.Request) {
+		list, err := s.repo.ListProxies(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if list == nil {
+			list = []model.Proxy{}
+		}
+		writeJSON(w, http.StatusOK, list)
+	})
+
+	mux.HandleFunc("GET /agent/v1/vpn/leases", func(w http.ResponseWriter, r *http.Request) {
+		list, err := s.repo.ListVPNLeases(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		// Never leak derived secrets on read endpoints
+		for i := range list {
+			list[i].DerivedSecretJSON = ""
+		}
+		if list == nil {
+			list = []model.VPNAccountLease{}
+		}
+		writeJSON(w, http.StatusOK, list)
+	})
+
+	mux.HandleFunc("PUT /agent/v1/vpn/leases/sync", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Leases []model.VPNAccountLease `json:"leases"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := s.SyncHubLeases(r.Context(), body.Leases); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"synced": len(body.Leases)})
+	})
+
+	mux.HandleFunc("GET /agent/v1/vpn/locations", func(w http.ResponseWriter, r *http.Request) {
+		locs, err := s.ListLocationsForLease(r.Context(), r.URL.Query().Get("lease_id"))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if locs == nil {
+			locs = []model.VPNLocation{}
+		}
+		writeJSON(w, http.StatusOK, locs)
+	})
+
+	mux.HandleFunc("POST /agent/v1/vpn/proxies", func(w http.ResponseWriter, r *http.Request) {
+		var req model.CreateVPNProxyRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		res, err := s.CreateVPNProxies(r.Context(), req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, res)
+	})
+
+	// H3: VPN rotate is asynchronous and always returns HTTP 202 Accepted immediately!
+	mux.HandleFunc("POST /agent/v1/proxies/rotate", func(w http.ResponseWriter, r *http.Request) {
+		var req model.RotateRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		res, err := s.RotateVPNProxiesAsync(r.Context(), req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, res)
+	})
+
+	mux.HandleFunc("POST /agent/v1/proxies/delete", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Ports []int `json:"ports"`
+			Force bool  `json:"force"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		res, err := s.DeleteProxies(r.Context(), req.Ports, req.Force)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("PATCH /agent/v1/proxies/{port}", func(w http.ResponseWriter, r *http.Request) {
+		port, err := strconv.Atoi(r.PathValue("port"))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid port")
+			return
+		}
+		var req model.EditProxyRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		res, err := s.EditProxy(r.Context(), port, req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("POST /agent/v1/proxies/{port}/check", func(w http.ResponseWriter, r *http.Request) {
+		port, err := strconv.Atoi(r.PathValue("port"))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid port")
+			return
+		}
+		var req struct {
+			EchoURL string `json:"echo_url"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		res, err := s.CheckProxy(r.Context(), port, req.EchoURL)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("GET /agent/v1/export", func(w http.ResponseWriter, r *http.Request) {
+		format := r.URL.Query().Get("format")
+		host := r.URL.Query().Get("host")
+		out, err := s.ExportProxies(r.Context(), format, host)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if format == "json" {
+			w.Header().Set("Content-Type", "application/json")
+		} else {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(out))
+	})
+
+	mux.HandleFunc("GET /agent/v1/creds", func(w http.ResponseWriter, r *http.Request) {
+		list, err := s.repo.ListCredentialHistory(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if list == nil {
+			list = []model.CredentialHistory{}
+		}
+		writeJSON(w, http.StatusOK, list)
+	})
+
+	mux.HandleFunc("GET /agent/v1/logs", func(w http.ResponseWriter, r *http.Request) {
+		port, _ := strconv.Atoi(r.URL.Query().Get("port"))
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		list, err := s.repo.ListRotationLogs(r.Context(), port, limit)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if list == nil {
+			list = []model.RotationLog{}
+		}
+		writeJSON(w, http.StatusOK, list)
+	})
+
+	mux.HandleFunc("GET /agent/v1/sync/outbox", func(w http.ResponseWriter, r *http.Request) {
+		sinceRev, _ := strconv.ParseInt(r.URL.Query().Get("since_rev"), 10, 64)
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		events, needSnap, err := s.repo.FetchOutboxSince(r.Context(), sinceRev, limit)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		curRev, _ := s.repo.CurrentRev(r.Context())
+		st := s.Status(r.Context())
+		writeJSON(w, http.StatusOK, model.SyncOutboxResponse{
+			DBEpoch:      s.repo.DBEpoch(),
+			CurrentRev:   curRev,
+			NeedSnapshot: needSnap,
+			Events:       events,
+			Node:         &st,
+		})
+	})
+
+	mux.HandleFunc("GET /agent/v1/sync/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusOK)
+		_ = s.WriteSnapshotGzip(r.Context(), w)
+	})
+
+	mux.HandleFunc("POST /agent/v1/sync/ack", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Rev int64 `json:"rev"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := s.repo.PruneOutbox(r.Context(), body.Rev); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"acked_rev": body.Rev})
+	})
+
+	mux.HandleFunc("POST /agent/v1/enroll", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-V6Node-Source") == "hub" {
+			writeErr(w, http.StatusForbidden, "enroll is local only")
+			return
+		}
+		var body struct {
+			HubURL string `json:"hub_url"`
+			Token  string `json:"token"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		res, err := s.Enroll(r.Context(), body.HubURL, body.Token)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
+	return mux
+}
+
+func detectLocalIPv4() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return "127.0.0.1"
+	}
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			if ipn, ok := a.(*net.IPNet); ok {
+				if ip4 := ipn.IP.To4(); ip4 != nil && !ip4.IsLoopback() {
+					return ip4.String()
+				}
+			}
+		}
+	}
+	return "127.0.0.1"
+}
+
+func locationCountryCode(locKey string) string {
+	// nordvpn:US-NEW-YORK -> US
+	if strings.HasPrefix(locKey, "nordvpn:") {
+		rest := strings.TrimPrefix(locKey, "nordvpn:")
+		if idx := strings.IndexByte(rest, '-'); idx == 2 {
+			return strings.ToUpper(rest[:2])
+		}
+	}
+	return ""
+}

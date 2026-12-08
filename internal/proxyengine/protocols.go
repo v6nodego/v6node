@@ -210,7 +210,7 @@ func (e *Engine) serveSOCKS5(ctx context.Context, slot *portSlot, cfg *portConfi
 		return
 	}
 
-	upstream, err := e.dialer.DialTarget(ctx, host, port, cfg.EgressFamily, cfg.EgressIP, cfg.IPv4Fallback)
+	upstream, err := e.dialForPort(ctx, cfg, host, port)
 	if err != nil {
 		rep := byte(0x05) // connection refused
 		if errors.Is(err, ErrSSRFBlocked) || errors.Is(err, ErrPort25Blocked) {
@@ -309,7 +309,7 @@ func (e *Engine) serveSOCKS4(ctx context.Context, slot *portSlot, cfg *portConfi
 		host = netip.AddrFrom4([4]byte{dstIP[0], dstIP[1], dstIP[2], dstIP[3]}).String()
 	}
 
-	upstream, err := e.dialer.DialTarget(ctx, host, port, cfg.EgressFamily, cfg.EgressIP, cfg.IPv4Fallback)
+	upstream, err := e.dialForPort(ctx, cfg, host, port)
 	if err != nil {
 		_, _ = c.Write([]byte{0x00, 0x5B, 0, 0, 0, 0, 0, 0})
 		return
@@ -366,7 +366,7 @@ func (e *Engine) serveHTTP(ctx context.Context, slot *portSlot, cfg *portConfig,
 			_, _ = io.WriteString(c, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
 			return
 		}
-		upstream, err := e.dialer.DialTarget(ctx, host, port, cfg.EgressFamily, cfg.EgressIP, cfg.IPv4Fallback)
+		upstream, err := e.dialForPort(ctx, cfg, host, port)
 		if err != nil {
 			status := "502 Bad Gateway"
 			if errors.Is(err, ErrSSRFBlocked) || errors.Is(err, ErrPort25Blocked) {
@@ -404,7 +404,7 @@ func (e *Engine) serveHTTP(ctx context.Context, slot *portSlot, cfg *portConfig,
 		return
 	}
 
-	upstream, err := e.dialer.DialTarget(ctx, host, port, cfg.EgressFamily, cfg.EgressIP, cfg.IPv4Fallback)
+	upstream, err := e.dialForPort(ctx, cfg, host, port)
 	if err != nil {
 		status := "502 Bad Gateway"
 		if errors.Is(err, ErrSSRFBlocked) || errors.Is(err, ErrPort25Blocked) {

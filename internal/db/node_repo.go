@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"v6node/internal/auth"
 	"v6node/internal/model"
 )
 
@@ -22,6 +23,7 @@ CREATE TABLE IF NOT EXISTS node_meta (
 
 CREATE TABLE IF NOT EXISTS proxies (
 	port INTEGER PRIMARY KEY,
+	backend TEXT NOT NULL DEFAULT 'native',
 	protocol TEXT NOT NULL DEFAULT 'socks5',
 	username TEXT NOT NULL DEFAULT '',
 	password TEXT NOT NULL DEFAULT '',
@@ -33,9 +35,38 @@ CREATE TABLE IF NOT EXISTS proxies (
 	auto_rotate_min INTEGER NOT NULL DEFAULT 0,
 	generation INTEGER NOT NULL DEFAULT 1,
 	note TEXT NOT NULL DEFAULT '',
+	vpn_lease_id TEXT NOT NULL DEFAULT '',
+	vpn_provider TEXT NOT NULL DEFAULT '',
+	vpn_location TEXT NOT NULL DEFAULT '',
+	vpn_server_ip TEXT NOT NULL DEFAULT '',
 	last_rotated_at TEXT,
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS vpn_leases (
+	id TEXT PRIMARY KEY,
+	account_id TEXT NOT NULL,
+	account_name TEXT NOT NULL DEFAULT '',
+	provider TEXT NOT NULL,
+	seat_budget INTEGER NOT NULL DEFAULT 1,
+	partition_index INTEGER NOT NULL DEFAULT 0,
+	partition_total INTEGER NOT NULL DEFAULT 1,
+	rev INTEGER NOT NULL DEFAULT 1,
+	owner TEXT NOT NULL DEFAULT 'hub',
+	meta_json TEXT NOT NULL DEFAULT '{}',
+	derived_secret_enc TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS vpn_server_health (
+	account_id TEXT NOT NULL,
+	server_ip TEXT NOT NULL,
+	status TEXT NOT NULL,
+	reason TEXT NOT NULL DEFAULT '',
+	expires_at TEXT NOT NULL,
+	PRIMARY KEY (account_id, server_ip)
 );
 
 CREATE TABLE IF NOT EXISTS managed_addrs (
@@ -86,6 +117,7 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 type NodeRepo struct {
 	db      *sql.DB
 	dbEpoch string
+	cipher  *auth.CipherBox
 }
 
 // OpenNodeRepo opens and migrates the Node SQLite database.
@@ -97,6 +129,16 @@ func OpenNodeRepo(path string) (*NodeRepo, error) {
 	if _, err := sqldb.Exec(nodeInitSQL); err != nil {
 		_ = sqldb.Close()
 		return nil, fmt.Errorf("migrate node db: %w", err)
+	}
+	if err := EnsureColumns(sqldb, "proxies", []struct{ Name, Def string }{
+		{"backend", "TEXT NOT NULL DEFAULT 'native'"},
+		{"vpn_lease_id", "TEXT NOT NULL DEFAULT ''"},
+		{"vpn_provider", "TEXT NOT NULL DEFAULT ''"},
+		{"vpn_location", "TEXT NOT NULL DEFAULT ''"},
+		{"vpn_server_ip", "TEXT NOT NULL DEFAULT ''"},
+	}); err != nil {
+		_ = sqldb.Close()
+		return nil, fmt.Errorf("migrate node proxies columns: %w", err)
 	}
 	r := &NodeRepo{db: sqldb}
 	epoch, err := r.ensureMeta(context.Background(), "db_epoch", uuid.NewString())
@@ -111,6 +153,9 @@ func OpenNodeRepo(path string) (*NodeRepo, error) {
 	}
 	return r, nil
 }
+
+// SetCipher configures AES-256-GCM encryption for stored VPN lease derived secrets.
+func (r *NodeRepo) SetCipher(box *auth.CipherBox) { r.cipher = box }
 
 func (r *NodeRepo) DB() *sql.DB     { return r.db }
 func (r *NodeRepo) DBEpoch() string { return r.dbEpoch }
@@ -258,13 +303,19 @@ func upsertProxyTx(ctx context.Context, tx *sql.Tx, p model.Proxy) error {
 	if p.LastRotatedAt != nil {
 		lastRot = p.LastRotatedAt.UTC().Format(time.RFC3339Nano)
 	}
+	backend := p.Backend
+	if backend == "" {
+		backend = model.BackendNative
+	}
 	_, err := tx.ExecContext(ctx, `
 		INSERT INTO proxies(
-			port, protocol, username, password, egress_ip, egress_family,
+			port, backend, protocol, username, password, egress_ip, egress_family,
 			ipv4_fallback, shared_base, enabled, auto_rotate_min, generation,
-			note, last_rotated_at, created_at, updated_at
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
+			last_rotated_at, created_at, updated_at
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(port) DO UPDATE SET
+			backend=excluded.backend,
 			protocol=excluded.protocol,
 			username=excluded.username,
 			password=excluded.password,
@@ -276,12 +327,18 @@ func upsertProxyTx(ctx context.Context, tx *sql.Tx, p model.Proxy) error {
 			auto_rotate_min=excluded.auto_rotate_min,
 			generation=excluded.generation,
 			note=excluded.note,
+			vpn_lease_id=excluded.vpn_lease_id,
+			vpn_provider=excluded.vpn_provider,
+			vpn_location=excluded.vpn_location,
+			vpn_server_ip=excluded.vpn_server_ip,
 			last_rotated_at=excluded.last_rotated_at,
 			updated_at=excluded.updated_at
 	`,
-		p.Port, p.Protocol, p.Username, p.Password, p.EgressIP, p.EgressFamily,
+		p.Port, backend, p.Protocol, p.Username, p.Password, p.EgressIP, p.EgressFamily,
 		boolInt(p.IPv4Fallback), boolInt(p.SharedBase), boolInt(p.Enabled),
-		p.AutoRotateMin, p.Generation, p.Note, lastRot,
+		p.AutoRotateMin, p.Generation, p.Note,
+		p.VPNLeaseID, p.VPNProvider, p.VPNLocation, p.VPNServerIP,
+		lastRot,
 		p.CreatedAt.UTC().Format(time.RFC3339Nano),
 		p.UpdatedAt.UTC().Format(time.RFC3339Nano),
 	)
@@ -334,9 +391,10 @@ func (r *NodeRepo) DeleteProxy(ctx context.Context, port int) (int64, error) {
 // GetProxy returns a single proxy by port.
 func (r *NodeRepo) GetProxy(ctx context.Context, port int) (*model.Proxy, error) {
 	row := r.db.QueryRowContext(ctx, `
-		SELECT port, protocol, username, password, egress_ip, egress_family,
+		SELECT port, backend, protocol, username, password, egress_ip, egress_family,
 		       ipv4_fallback, shared_base, enabled, auto_rotate_min, generation,
-		       note, last_rotated_at, created_at, updated_at
+		       note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
+		       last_rotated_at, created_at, updated_at
 		FROM proxies WHERE port = ?
 	`, port)
 	p, err := scanProxy(row)
@@ -352,9 +410,10 @@ func (r *NodeRepo) GetProxy(ctx context.Context, port int) (*model.Proxy, error)
 // ListProxies returns all proxies ordered by port ascending.
 func (r *NodeRepo) ListProxies(ctx context.Context) ([]model.Proxy, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT port, protocol, username, password, egress_ip, egress_family,
+		SELECT port, backend, protocol, username, password, egress_ip, egress_family,
 		       ipv4_fallback, shared_base, enabled, auto_rotate_min, generation,
-		       note, last_rotated_at, created_at, updated_at
+		       note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
+		       last_rotated_at, created_at, updated_at
 		FROM proxies ORDER BY port ASC
 	`)
 	if err != nil {
@@ -387,9 +446,10 @@ func (r *NodeRepo) SnapshotAllProxies(ctx context.Context) (string, int64, []mod
 	rev, _ := strconv.ParseInt(revStr, 10, 64)
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT port, protocol, username, password, egress_ip, egress_family,
+		SELECT port, backend, protocol, username, password, egress_ip, egress_family,
 		       ipv4_fallback, shared_base, enabled, auto_rotate_min, generation,
-		       note, last_rotated_at, created_at, updated_at
+		       note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
+		       last_rotated_at, created_at, updated_at
 		FROM proxies ORDER BY port ASC
 	`)
 	if err != nil {
@@ -659,12 +719,16 @@ func scanProxy(s rowScanner) (model.Proxy, error) {
 	var lastRot sql.NullString
 	var created, updated string
 	err := s.Scan(
-		&p.Port, &p.Protocol, &p.Username, &p.Password, &p.EgressIP, &p.EgressFamily,
+		&p.Port, &p.Backend, &p.Protocol, &p.Username, &p.Password, &p.EgressIP, &p.EgressFamily,
 		&v4fb, &shared, &enabled, &p.AutoRotateMin, &p.Generation,
-		&p.Note, &lastRot, &created, &updated,
+		&p.Note, &p.VPNLeaseID, &p.VPNProvider, &p.VPNLocation, &p.VPNServerIP,
+		&lastRot, &created, &updated,
 	)
 	if err != nil {
 		return p, err
+	}
+	if p.Backend == "" {
+		p.Backend = model.BackendNative
 	}
 	p.IPv4Fallback = v4fb != 0
 	p.SharedBase = shared != 0
@@ -677,6 +741,219 @@ func scanProxy(s rowScanner) (model.Proxy, error) {
 	p.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
 	p.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
 	return p, nil
+}
+
+// --- VPN Lease & Server Health persistence (C2 / H1) ---
+
+func (r *NodeRepo) encryptSecret(plain string) (string, error) {
+	if r.cipher == nil || plain == "" {
+		return plain, nil
+	}
+	return r.cipher.Encrypt(plain)
+}
+
+func (r *NodeRepo) decryptSecret(enc string) (string, error) {
+	if r.cipher == nil || enc == "" {
+		return enc, nil
+	}
+	return r.cipher.Decrypt(enc)
+}
+
+// SyncHubVPNLeases atomically replaces all Hub-owned leases (owner='hub') while preserving standalone owner='node' leases (C2).
+func (r *NodeRepo) SyncHubVPNLeases(ctx context.Context, leases []model.VPNAccountLease) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM vpn_leases WHERE owner = 'hub'`); err != nil {
+		return err
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, l := range leases {
+		metaBytes, _ := json.Marshal(l.Meta)
+		if len(metaBytes) == 0 || string(metaBytes) == "null" {
+			metaBytes = []byte("{}")
+		}
+		secEnc, err := r.encryptSecret(l.DerivedSecretJSON)
+		if err != nil {
+			return fmt.Errorf("encrypt lease %s secret: %w", l.ID, err)
+		}
+		created := now
+		if !l.CreatedAt.IsZero() {
+			created = l.CreatedAt.UTC().Format(time.RFC3339Nano)
+		}
+		partTotal := l.PartitionTotal
+		if partTotal <= 0 {
+			partTotal = 1
+		}
+		seatBudget := l.SeatBudget
+		if seatBudget <= 0 {
+			seatBudget = 1
+		}
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO vpn_leases(
+				id, account_id, account_name, provider, seat_budget,
+				partition_index, partition_total, rev, owner, meta_json,
+				derived_secret_enc, created_at, updated_at
+			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'hub', ?, ?, ?, ?)
+			ON CONFLICT(id) DO UPDATE SET
+				account_id=excluded.account_id,
+				account_name=excluded.account_name,
+				provider=excluded.provider,
+				seat_budget=excluded.seat_budget,
+				partition_index=excluded.partition_index,
+				partition_total=excluded.partition_total,
+				rev=excluded.rev,
+				owner='hub',
+				meta_json=excluded.meta_json,
+				derived_secret_enc=excluded.derived_secret_enc,
+				updated_at=excluded.updated_at
+		`, l.ID, l.AccountID, l.AccountName, l.Provider, seatBudget,
+			l.PartitionIndex, partTotal, l.Rev, string(metaBytes),
+			secEnc, created, now,
+		)
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// UpsertLocalVPNLease saves a standalone node-owned lease (owner='node').
+func (r *NodeRepo) UpsertLocalVPNLease(ctx context.Context, l model.VPNAccountLease) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	metaBytes, _ := json.Marshal(l.Meta)
+	if len(metaBytes) == 0 || string(metaBytes) == "null" {
+		metaBytes = []byte("{}")
+	}
+	secEnc, err := r.encryptSecret(l.DerivedSecretJSON)
+	if err != nil {
+		return err
+	}
+	if l.PartitionTotal <= 0 {
+		l.PartitionTotal = 1
+	}
+	if l.SeatBudget <= 0 {
+		l.SeatBudget = 1
+	}
+	_, err = r.db.ExecContext(ctx, `
+		INSERT INTO vpn_leases(
+			id, account_id, account_name, provider, seat_budget,
+			partition_index, partition_total, rev, owner, meta_json,
+			derived_secret_enc, created_at, updated_at
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'node', ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			account_name=excluded.account_name,
+			seat_budget=excluded.seat_budget,
+			meta_json=excluded.meta_json,
+			derived_secret_enc=excluded.derived_secret_enc,
+			updated_at=excluded.updated_at
+	`, l.ID, l.AccountID, l.AccountName, l.Provider, l.SeatBudget,
+		l.PartitionIndex, l.PartitionTotal, l.Rev, string(metaBytes),
+		secEnc, now, now,
+	)
+	return err
+}
+
+// ListVPNLeases returns all persisted VPN leases on this node (with decrypted DerivedSecretJSON when cipher is set).
+func (r *NodeRepo) ListVPNLeases(ctx context.Context) ([]model.VPNAccountLease, error) {
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT id, account_id, account_name, provider, seat_budget,
+		       partition_index, partition_total, rev, owner, meta_json,
+		       derived_secret_enc, created_at, updated_at
+		FROM vpn_leases ORDER BY created_at ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.VPNAccountLease
+	for rows.Next() {
+		l, err := r.scanVPNLease(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+// GetVPNLease fetches a single VPN lease by ID.
+func (r *NodeRepo) GetVPNLease(ctx context.Context, id string) (*model.VPNAccountLease, error) {
+	row := r.db.QueryRowContext(ctx, `
+		SELECT id, account_id, account_name, provider, seat_budget,
+		       partition_index, partition_total, rev, owner, meta_json,
+		       derived_secret_enc, created_at, updated_at
+		FROM vpn_leases WHERE id = ?
+	`, id)
+	l, err := r.scanVPNLease(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &l, nil
+}
+
+func (r *NodeRepo) scanVPNLease(s rowScanner) (model.VPNAccountLease, error) {
+	var l model.VPNAccountLease
+	var metaStr, secEnc, created, updated string
+	if err := s.Scan(
+		&l.ID, &l.AccountID, &l.AccountName, &l.Provider, &l.SeatBudget,
+		&l.PartitionIndex, &l.PartitionTotal, &l.Rev, &l.Owner, &metaStr,
+		&secEnc, &created, &updated,
+	); err != nil {
+		return l, err
+	}
+	if metaStr != "" {
+		_ = json.Unmarshal([]byte(metaStr), &l.Meta)
+	}
+	if sec, err := r.decryptSecret(secEnc); err == nil {
+		l.DerivedSecretJSON = sec
+	}
+	l.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
+	l.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
+	return l, nil
+}
+
+// MarkVPNServerHealth marks a VPN server as cooldown/bad for ttl so server selection avoids it.
+func (r *NodeRepo) MarkVPNServerHealth(ctx context.Context, accountID, serverIP, status, reason string, ttl time.Duration) error {
+	exp := time.Now().UTC().Add(ttl).Format(time.RFC3339Nano)
+	_, err := r.db.ExecContext(ctx, `
+		INSERT INTO vpn_server_health(account_id, server_ip, status, reason, expires_at)
+		VALUES(?, ?, ?, ?, ?)
+		ON CONFLICT(account_id, server_ip) DO UPDATE SET
+			status=excluded.status,
+			reason=excluded.reason,
+			expires_at=excluded.expires_at
+	`, accountID, serverIP, status, reason, exp)
+	return err
+}
+
+// ListBlockedVPNServers returns all server IPs currently in cooldown/bad state for accountID.
+func (r *NodeRepo) ListBlockedVPNServers(ctx context.Context, accountID string) (map[string]bool, error) {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, _ = r.db.ExecContext(ctx, `DELETE FROM vpn_server_health WHERE expires_at <= ?`, now)
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT server_ip FROM vpn_server_health
+		WHERE account_id = ? AND status IN ('bad', 'cooldown') AND expires_at > ?
+	`, accountID, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	blocked := make(map[string]bool)
+	for rows.Next() {
+		var ip string
+		if err := rows.Scan(&ip); err == nil {
+			blocked[ip] = true
+		}
+	}
+	return blocked, rows.Err()
 }
 
 func boolInt(b bool) int {

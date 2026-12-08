@@ -2,7 +2,12 @@
 # =============================================================================
 # v6node — Headless VPS Node 1-Liner Installer (https://github.com/v6nodego/v6node)
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo HUB_URL=https://api.domain.com ENROLL_TOKEN=<tok> bash
+#   IPv6 Node:
+#     curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo HUB_URL=https://api.domain.com ENROLL_TOKEN=<tok> bash
+#   VPN Geo-IPv4 Node (độc lập, hỗ trợ cả VPS chỉ có IPv4):
+#     curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo VPN_ONLY=1 HUB_URL=https://api.domain.com VPN_ENROLL_TOKEN=<tok> bash
+#   Cả IPv6 + VPN (2 systemd service tách biệt trên cùng VPS):
+#     curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo WITH_VPN=1 HUB_URL=https://api.domain.com ENROLL_TOKEN=<v6tok> VPN_ENROLL_TOKEN=<vpntok> bash
 # =============================================================================
 set -euo pipefail
 
@@ -23,26 +28,43 @@ ZERO_COPY="${ZERO_COPY:-false}"
 NON_INTERACTIVE="${NON_INTERACTIVE:-false}"
 UPGRADE_MODE=false
 
+# VPN Geo-IPv4 service options (v6node-vpn.service, isolated user & 0 capabilities)
+WITH_VPN="${WITH_VPN:-0}"
+VPN_ONLY="${VPN_ONLY:-0}"
+VPN_ENROLL_TOKEN="${VPN_ENROLL_TOKEN:-}"
+VPN_PORT_START="${VPN_PORT_START:-}"
+VPN_MAX_PROXIES="${VPN_MAX_PROXIES:-}"
+VPN_MEMORY_MAX="${VPN_MEMORY_MAX:-}"
+SINGBOX_VERSION="1.14.2"
+SINGBOX_SHA256_AMD64="a684484d7477d1437282ee411f4d131d0340aaad60a7868841ebd5d87dd8a0c6"
+SINGBOX_SHA256_ARM64="b43a1fb1bda131c6653576741ce527eb2bdeab7c9308ca90ee8b972abb7e4a7f"
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --non-interactive) NON_INTERACTIVE=true; shift ;;
     --upgrade) UPGRADE_MODE=true; NON_INTERACTIVE=true; shift ;;
+    --with-vpn) WITH_VPN=1; shift ;;
+    --vpn-only) VPN_ONLY=1; shift ;;
     --repo) GITHUB_REPO="${2:-$GITHUB_REPO}"; shift 2 ;;
     --version) VERSION="${2:-latest}"; shift 2 ;;
     --bin) BIN_LOCAL="${2:-}"; shift 2 ;;
     --bin-url) BIN_URL="${2:-}"; shift 2 ;;
     --hub-url) HUB_URL="${2:-}"; shift 2 ;;
     --enroll-token) ENROLL_TOKEN="${2:-}"; shift 2 ;;
+    --vpn-enroll-token) VPN_ENROLL_TOKEN="${2:-}"; shift 2 ;;
     --restore-from-hub) RESTORE_FROM_HUB="${2:-}"; shift 2 ;;
     --restore-token) RESTORE_TOKEN="${2:-}"; shift 2 ;;
     --port-start) PORT_START="${2:-60000}"; shift 2 ;;
     --max-proxies) MAX_PROXIES="${2:-1000}"; shift 2 ;;
+    --vpn-port-start) VPN_PORT_START="${2:-61000}"; shift 2 ;;
+    --vpn-max-proxies) VPN_MAX_PROXIES="${2:-30}"; shift 2 ;;
     --driver) DRIVER="${2:-auto}"; shift 2 ;;
     --iface) IFACE="${2:-}"; shift 2 ;;
     --subnet) SUBNET="${2:-}"; shift 2 ;;
     --zero-copy) ZERO_COPY=true; shift ;;
     -h|--help)
-      echo "Cài nhanh: curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo HUB_URL=https://api.domain.com ENROLL_TOKEN=<tok> bash"
+      echo "IPv6 Node: curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo HUB_URL=https://api.domain.com ENROLL_TOKEN=<tok> bash"
+      echo "VPN Node : curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo VPN_ONLY=1 HUB_URL=https://api.domain.com VPN_ENROLL_TOKEN=<tok> bash"
       exit 0
       ;;
     *) echo "❌ Tham số không hợp lệ: $1" >&2; exit 1 ;;
@@ -51,94 +73,40 @@ done
 
 [[ "${EUID:-$(id -u)}" -eq 0 ]] || { echo "❌ Vui lòng chạy bằng quyền root (sudo)." >&2; exit 1; }
 
-# Tự động bật non-interactive nếu chạy từ 1-liner có sẵn ENROLL_TOKEN hoặc RESTORE_TOKEN
-if [[ -n "$ENROLL_TOKEN" || -n "$RESTORE_TOKEN" ]]; then
+INSTALL_IPV6=true
+INSTALL_VPN=false
+if [[ "$VPN_ONLY" == "1" || "$VPN_ONLY" == "true" ]]; then
+  INSTALL_IPV6=false
+  INSTALL_VPN=true
+elif [[ "$WITH_VPN" == "1" || "$WITH_VPN" == "true" ]]; then
+  INSTALL_VPN=true
+fi
+
+# Tự động bật non-interactive nếu chạy từ 1-liner có sẵn token
+if [[ -n "$ENROLL_TOKEN" || -n "$VPN_ENROLL_TOKEN" || -n "$RESTORE_TOKEN" ]]; then
   NON_INTERACTIVE=true
 fi
 
-# Nếu VPS đã cài v6node trước đó và không truyền đè PORT_START/MAX_PROXIES/DRIVER,
-# tự đọc giữ nguyên cấu hình đang chạy của Node này để tránh ghi đè sai sysctl/UFW!
-if command -v v6node >/dev/null 2>&1 && [[ -S /run/v6node/agent.sock ]]; then
-  EXISTING_JSON=$(v6node status --json 2>/dev/null || true)
-  if [[ -n "$EXISTING_JSON" ]]; then
-    read -r EX_PS EX_MP EX_DRV < <(python3 - "$EXISTING_JSON" <<'PY'
-import json, sys
-try:
-    d = json.loads(sys.argv[1])
-    print(d.get("port_start", ""), d.get("max_proxies", ""), d.get("driver", ""))
-except Exception:
-    print("", "", "")
-PY
-    )
-    [[ -z "$PORT_START" && -n "$EX_PS" ]] && PORT_START="$EX_PS"
-    [[ -z "$MAX_PROXIES" && -n "$EX_MP" ]] && MAX_PROXIES="$EX_MP"
-    [[ -z "$DRIVER" && -n "$EX_DRV" && "$EX_DRV" != "mock" ]] && DRIVER="$EX_DRV"
-    if [[ "$UPGRADE_MODE" == true ]]; then
-      echo "🔄 Chế độ nâng cấp: giữ nguyên PORT_START=${PORT_START}, MAX_PROXIES=${MAX_PROXIES}, DRIVER=${DRIVER}"
-    fi
-  fi
-fi
-
-PORT_START="${PORT_START:-60000}"
-MAX_PROXIES="${MAX_PROXIES:-1000}"
-DRIVER="${DRIVER:-auto}"
-
-echo "======================================================================"
-echo "  v6node — Headless VPS Node Installer (${GITHUB_REPO} @ ${VERSION})"
-echo "======================================================================"
-
-if (( PORT_START < 1024 || MAX_PROXIES < 1 || PORT_START + MAX_PROXIES - 1 > 65535 )); then
-  echo "❌ Dải port không hợp lệ: PORT_START=${PORT_START}, MAX_PROXIES=${MAX_PROXIES} (vượt 65535)." >&2
-  exit 1
-fi
-PORT_END=$((PORT_START + MAX_PROXIES - 1))
-
-# Cảnh báo sớm nếu port đang bị chiếm (vd: 3proxy cũ)
-if command -v ss >/dev/null 2>&1 && ! systemctl is-active --quiet v6node.service 2>/dev/null; then
-  OCCUPIED=$(ss -tlnH | awk '{print $4}' | awk -F: '{print $NF}' | awk -v s="$PORT_START" -v e="$PORT_END" '$1>=s && $1<=e {print $1}' | sort -nu | head -n 5 || true)
-  if [[ -n "$OCCUPIED" ]]; then
-    echo "⚠️  Port đang có tiến trình lắng nghe trong dải ${PORT_START}-${PORT_END}: $(tr '\n' ' ' <<< "$OCCUPIED")"
-    echo "   Nếu đang dùng 3proxy cũ, chạy 'sudo v6node import-3proxy' sau khi cài."
-  fi
-fi
-
-# 1. System user & directories
-id -u v6node >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin v6node
-mkdir -p /var/lib/v6node /etc/v6node /run/v6node
-chown -R v6node:v6node /var/lib/v6node /run/v6node
-chmod 700 /var/lib/v6node
-
-# 2. Download or install v6node binary (idempotent upgrade)
 case "$(uname -m)" in
   x86_64|amd64) GOARCH="amd64" ;;
   aarch64|arm64) GOARCH="arm64" ;;
   *) echo "❌ Kiến trúc chưa hỗ trợ: $(uname -m)" >&2; exit 1 ;;
 esac
 
-TARGET_BIN="/usr/local/bin/v6node"
-if [[ -n "$BIN_LOCAL" && -f "$BIN_LOCAL" ]]; then
-  install -m 0755 "$BIN_LOCAL" "$TARGET_BIN"
-elif [[ -f "./bin/v6node-linux-${GOARCH}" ]]; then
-  install -m 0755 "./bin/v6node-linux-${GOARCH}" "$TARGET_BIN"
-else
-  if [[ -z "$BIN_URL" ]]; then
-    if [[ "$VERSION" == "latest" ]]; then
-      BIN_URL="https://github.com/${GITHUB_REPO}/releases/latest/download/v6node-linux-${GOARCH}"
-    else
-      BIN_URL="https://github.com/${GITHUB_REPO}/releases/download/${VERSION}/v6node-linux-${GOARCH}"
-    fi
-  fi
-  echo "📥 Đang tải v6node (${GOARCH}) từ ${BIN_URL}..."
-  curl -fsSL "$BIN_URL" -o "${TARGET_BIN}.tmp"
-  install -m 0755 "${TARGET_BIN}.tmp" "$TARGET_BIN"
-  rm -f "${TARGET_BIN}.tmp"
-fi
-echo "✅ Đã cài binary: $TARGET_BIN"
+echo "======================================================================"
+echo "  v6node — Headless VPS Node Installer (${GITHUB_REPO} @ ${VERSION})"
+echo "  Modes: IPv6=${INSTALL_IPV6} | VPN=${INSTALL_VPN} | Arch=${GOARCH}"
+echo "======================================================================"
 
-# 3. Merge dải port vào net.ipv4.ip_local_reserved_ports (không ghi đè cấu hình cũ)
-SYSCTL_CONF="/etc/sysctl.d/90-v6node.conf"
-CURRENT_RESERVED=$(cat /proc/sys/net/ipv4/ip_local_reserved_ports 2>/dev/null || true)
-MERGED_RESERVED=$(python3 - "$CURRENT_RESERVED" "$PORT_START" "$PORT_END" <<'PY'
+# Helper: merge port range into net.ipv4.ip_local_reserved_ports
+merge_reserved_ports() {
+  local conf_file="$1"
+  local ps="$2"
+  local pe="$3"
+  local current_reserved
+  current_reserved=$(cat /proc/sys/net/ipv4/ip_local_reserved_ports 2>/dev/null || true)
+  local merged
+  merged=$(python3 - "$current_reserved" "$ps" "$pe" <<'PY'
 import sys
 raw, s_new, e_new = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 ivs = []
@@ -164,28 +132,98 @@ for a, b in ivs[1:]:
         merged.append((a, b))
 print(",".join(f"{a}" if a == b else f"{a}-{b}" for a, b in merged))
 PY
-)
-
-cat > "$SYSCTL_CONF" <<EOF
+  )
+  cat > "$conf_file" <<EOF
 # Managed by v6node — reserve proxy listening ports from Linux ephemeral range
-net.ipv4.ip_local_reserved_ports = ${MERGED_RESERVED}
+net.ipv4.ip_local_reserved_ports = ${merged}
 net.core.somaxconn = 4096
 EOF
-sysctl -p "$SYSCTL_CONF" >/dev/null 2>&1 || true
+  sysctl -p "$conf_file" >/dev/null 2>&1 || true
+}
 
-# 4. Mở firewall nếu UFW đang bật
-if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
-  ufw allow "${PORT_START}:${PORT_END}/tcp" comment "v6node proxies" >/dev/null 2>&1 || true
+# 1. Download or install v6node binary (shared by v6node.service and v6node-vpn.service)
+TARGET_BIN="/usr/local/bin/v6node"
+if [[ -n "$BIN_LOCAL" && -f "$BIN_LOCAL" ]]; then
+  install -m 0755 "$BIN_LOCAL" "$TARGET_BIN"
+elif [[ -f "./bin/v6node-linux-${GOARCH}" ]]; then
+  install -m 0755 "./bin/v6node-linux-${GOARCH}" "$TARGET_BIN"
+else
+  if [[ -z "$BIN_URL" ]]; then
+    if [[ "$VERSION" == "latest" ]]; then
+      BIN_URL="https://github.com/${GITHUB_REPO}/releases/latest/download/v6node-linux-${GOARCH}"
+    else
+      BIN_URL="https://github.com/${GITHUB_REPO}/releases/download/${VERSION}/v6node-linux-${GOARCH}"
+    fi
+  fi
+  echo "📥 Đang tải v6node (${GOARCH}) từ ${BIN_URL}..."
+  curl -fsSL "$BIN_URL" -o "${TARGET_BIN}.tmp"
+  install -m 0755 "${TARGET_BIN}.tmp" "$TARGET_BIN"
+  rm -f "${TARGET_BIN}.tmp"
 fi
+echo "✅ Đã cài binary: $TARGET_BIN"
 
-# 5. Systemd service (user v6node + AmbientCapabilities=CAP_NET_ADMIN + ExecStartPre=+)
-EXTRA_FLAGS=""
-[[ -n "$IFACE" ]] && EXTRA_FLAGS="${EXTRA_FLAGS} -iface ${IFACE}"
-[[ -n "$SUBNET" ]] && EXTRA_FLAGS="${EXTRA_FLAGS} -subnet ${SUBNET}"
-[[ -n "$HUB_URL" ]] && EXTRA_FLAGS="${EXTRA_FLAGS} -hub-url ${HUB_URL}"
-[[ "$ZERO_COPY" == true ]] && EXTRA_FLAGS="${EXTRA_FLAGS} -zero-copy"
+# -----------------------------------------------------------------------------
+# PART A: IPv6 Node Service (v6node.service, user v6node, CAP_NET_ADMIN)
+# -----------------------------------------------------------------------------
+if [[ "$INSTALL_IPV6" == true ]]; then
+  # Giữ nguyên cấu hình cũ nếu đang nâng cấp
+  if command -v v6node >/dev/null 2>&1 && [[ -S /run/v6node/agent.sock ]]; then
+    EXISTING_JSON=$(v6node status --json 2>/dev/null || true)
+    if [[ -n "$EXISTING_JSON" ]]; then
+      read -r EX_PS EX_MP EX_DRV < <(python3 - "$EXISTING_JSON" <<'PY'
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+    print(d.get("port_start", ""), d.get("max_proxies", ""), d.get("driver", ""))
+except Exception:
+    print("", "", "")
+PY
+      )
+      [[ -z "$PORT_START" && -n "$EX_PS" ]] && PORT_START="$EX_PS"
+      [[ -z "$MAX_PROXIES" && -n "$EX_MP" ]] && MAX_PROXIES="$EX_MP"
+      [[ -z "$DRIVER" && -n "$EX_DRV" && "$EX_DRV" != "mock" ]] && DRIVER="$EX_DRV"
+      if [[ "$UPGRADE_MODE" == true ]]; then
+        echo "🔄 Chế độ nâng cấp IPv6: giữ nguyên PORT_START=${PORT_START}, MAX_PROXIES=${MAX_PROXIES}, DRIVER=${DRIVER}"
+      fi
+    fi
+  fi
 
-cat > /etc/systemd/system/v6node.service <<EOF
+  PORT_START="${PORT_START:-60000}"
+  MAX_PROXIES="${MAX_PROXIES:-1000}"
+  DRIVER="${DRIVER:-auto}"
+
+  if (( PORT_START < 1024 || MAX_PROXIES < 1 || PORT_START + MAX_PROXIES - 1 > 65535 )); then
+    echo "❌ Dải port IPv6 không hợp lệ: PORT_START=${PORT_START}, MAX_PROXIES=${MAX_PROXIES} (vượt 65535)." >&2
+    exit 1
+  fi
+  PORT_END=$((PORT_START + MAX_PROXIES - 1))
+
+  if command -v ss >/dev/null 2>&1 && ! systemctl is-active --quiet v6node.service 2>/dev/null; then
+    OCCUPIED=$(ss -tlnH | awk '{print $4}' | awk -F: '{print $NF}' | awk -v s="$PORT_START" -v e="$PORT_END" '$1>=s && $1<=e {print $1}' | sort -nu | head -n 5 || true)
+    if [[ -n "$OCCUPIED" ]]; then
+      echo "⚠️  Port đang có tiến trình lắng nghe trong dải ${PORT_START}-${PORT_END}: $(tr '\n' ' ' <<< "$OCCUPIED")"
+      echo "   Nếu đang dùng 3proxy cũ, chạy 'sudo v6node import-3proxy' sau khi cài."
+    fi
+  fi
+
+  id -u v6node >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin v6node
+  mkdir -p /var/lib/v6node /etc/v6node /run/v6node
+  chown -R v6node:v6node /var/lib/v6node /run/v6node
+  chmod 700 /var/lib/v6node
+
+  merge_reserved_ports /etc/sysctl.d/90-v6node.conf "$PORT_START" "$PORT_END"
+
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+    ufw allow "${PORT_START}:${PORT_END}/tcp" comment "v6node ipv6 proxies" >/dev/null 2>&1 || true
+  fi
+
+  EXTRA_FLAGS=""
+  [[ -n "$IFACE" ]] && EXTRA_FLAGS="${EXTRA_FLAGS} -iface ${IFACE}"
+  [[ -n "$SUBNET" ]] && EXTRA_FLAGS="${EXTRA_FLAGS} -subnet ${SUBNET}"
+  [[ -n "$HUB_URL" ]] && EXTRA_FLAGS="${EXTRA_FLAGS} -hub-url ${HUB_URL}"
+  [[ "$ZERO_COPY" == true ]] && EXTRA_FLAGS="${EXTRA_FLAGS} -zero-copy"
+
+  cat > /etc/systemd/system/v6node.service <<EOF
 [Unit]
 Description=v6node Headless IPv6 Proxy Daemon
 After=network-online.target
@@ -220,34 +258,168 @@ ReadWritePaths=/var/lib/v6node /run/v6node
 WantedBy=multi-user.target
 EOF
 
-systemctl daemon-reload
-systemctl enable --now v6node.service
-systemctl restart v6node.service
+  systemctl daemon-reload
+  systemctl enable --now v6node.service
+  systemctl restart v6node.service
 
-for _ in $(seq 1 30); do
-  [[ -S /run/v6node/agent.sock ]] && break
-  sleep 0.2
-done
+  for _ in $(seq 1 30); do
+    [[ -S /run/v6node/agent.sock ]] && break
+    sleep 0.2
+  done
 
-# 6. Restore hoặc Enroll (idempotent: không enroll lại khi upgrade)
-if [[ -n "$RESTORE_FROM_HUB" && -n "$RESTORE_TOKEN" && -n "$HUB_URL" ]]; then
-  echo "♻️  Đang khôi phục Node ${RESTORE_FROM_HUB} từ Hub..."
-  v6node restore --hub-url "$HUB_URL" --node-id "$RESTORE_FROM_HUB" --restore-token "$RESTORE_TOKEN"
-elif [[ -n "$ENROLL_TOKEN" && -n "$HUB_URL" ]]; then
-  if v6node status --json 2>/dev/null | grep -q '"enrolled":true'; then
-    echo "ℹ️  Node đã enroll trước đó — giữ nguyên danh tính (idempotent upgrade)."
-  else
-    echo "🔗 Đang ghi danh Node vào Central Hub (${HUB_URL})..."
-    v6node enroll --hub-url "$HUB_URL" --token "$ENROLL_TOKEN"
+  if [[ -n "$RESTORE_FROM_HUB" && -n "$RESTORE_TOKEN" && -n "$HUB_URL" ]]; then
+    echo "♻️  Đang khôi phục Node ${RESTORE_FROM_HUB} từ Hub..."
+    v6node restore --hub-url "$HUB_URL" --node-id "$RESTORE_FROM_HUB" --restore-token "$RESTORE_TOKEN"
+  elif [[ -n "$ENROLL_TOKEN" && -n "$HUB_URL" ]]; then
+    if v6node status --json 2>/dev/null | grep -q '"enrolled":true'; then
+      echo "ℹ️  IPv6 Node đã enroll trước đó — giữ nguyên danh tính."
+    else
+      echo "🔗 Đang ghi danh IPv6 Node vào Central Hub (${HUB_URL})..."
+      v6node enroll --hub-url "$HUB_URL" --token "$ENROLL_TOKEN"
+    fi
+  fi
+
+  if [[ "$NON_INTERACTIVE" != true && -r /dev/tty ]]; then
+    CREATE_NOW="N"
+    read -rp "Tạo ngay 5 proxy IPv6 thử nghiệm trên node này? (y/N) [N]: " CREATE_NOW </dev/tty || true
+    if [[ "$CREATE_NOW" == "y" || "$CREATE_NOW" == "Y" ]]; then
+      v6node bulk --count 5 --proto mixed
+    fi
   fi
 fi
 
-# 7. Mặc định KHÔNG tạo sẵn proxy lúc cài (chỉ hỏi khi cài standalone interactive)
-if [[ "$NON_INTERACTIVE" != true && -r /dev/tty ]]; then
-  CREATE_NOW="N"
-  read -rp "Tạo ngay 5 proxy thử nghiệm trên node này? (y/N) [N]: " CREATE_NOW </dev/tty || true
-  if [[ "$CREATE_NOW" == "y" || "$CREATE_NOW" == "Y" ]]; then
-    v6node bulk --count 5 --proto mixed
+# -----------------------------------------------------------------------------
+# PART B: Independent VPN Geo-IPv4 Service (v6node-vpn.service, 0 capabilities)
+# -----------------------------------------------------------------------------
+if [[ "$INSTALL_VPN" == true ]]; then
+  if command -v v6node >/dev/null 2>&1 && [[ -S /run/v6node-vpn/agent.sock ]]; then
+    EX_VPN_JSON=$(V6NODE_SOCKET=/run/v6node-vpn/agent.sock v6node status --json 2>/dev/null || true)
+    if [[ -n "$EX_VPN_JSON" ]]; then
+      read -r EX_VPS EX_VMP < <(python3 - "$EX_VPN_JSON" <<'PY'
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+    print(d.get("port_start", ""), d.get("max_proxies", ""))
+except Exception:
+    print("", "")
+PY
+      )
+      [[ -z "$VPN_PORT_START" && -n "$EX_VPS" ]] && VPN_PORT_START="$EX_VPS"
+      [[ -z "$VPN_MAX_PROXIES" && -n "$EX_VMP" ]] && VPN_MAX_PROXIES="$EX_VMP"
+    fi
+  fi
+
+  VPN_PORT_START="${VPN_PORT_START:-61000}"
+  VPN_MAX_PROXIES="${VPN_MAX_PROXIES:-30}"
+  if (( VPN_PORT_START < 1024 || VPN_MAX_PROXIES < 1 || VPN_PORT_START + VPN_MAX_PROXIES - 1 > 65535 )); then
+    echo "❌ Dải port VPN không hợp lệ: VPN_PORT_START=${VPN_PORT_START}, VPN_MAX_PROXIES=${VPN_MAX_PROXIES}." >&2
+    exit 1
+  fi
+  VPN_PORT_END=$((VPN_PORT_START + VPN_MAX_PROXIES - 1))
+
+  # Download & SHA-256 verify official unmodified sing-box 1.14.2 binary (M5/H2)
+  SB_BIN="/usr/local/bin/sing-box"
+  NEED_SB=true
+  if [[ -x "$SB_BIN" ]] && "$SB_BIN" version 2>/dev/null | grep -q "sing-box version ${SINGBOX_VERSION}"; then
+    echo "✅ sing-box ${SINGBOX_VERSION} đã có sẵn tại ${SB_BIN}"
+    NEED_SB=false
+  fi
+  if [[ "$NEED_SB" == true ]]; then
+    SB_ASSET="sing-box-${SINGBOX_VERSION}-linux-${GOARCH}.tar.gz"
+    SB_URL="https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/${SB_ASSET}"
+    SB_SHA="$SINGBOX_SHA256_AMD64"
+    [[ "$GOARCH" == "arm64" ]] && SB_SHA="$SINGBOX_SHA256_ARM64"
+    SB_TMP=$(mktemp -d)
+    echo "📥 Đang tải sing-box ${SINGBOX_VERSION} (${GOARCH}) từ SagerNet GitHub Releases..."
+    curl -fsSL "$SB_URL" -o "${SB_TMP}/${SB_ASSET}"
+    echo "${SB_SHA}  ${SB_TMP}/${SB_ASSET}" | sha256sum -c -
+    tar -xzf "${SB_TMP}/${SB_ASSET}" -C "$SB_TMP"
+    install -o root -g root -m 0755 "${SB_TMP}/sing-box-${SINGBOX_VERSION}-linux-${GOARCH}/sing-box" "$SB_BIN"
+    rm -rf "$SB_TMP"
+    echo "✅ Đã cài & verify SHA-256 sing-box: $("$SB_BIN" version | head -n 1)"
+  fi
+
+  # Compute safe MemoryMax cgroup limit (~60% host RAM, clamped 512M..2048M) if not overridden
+  if [[ -z "$VPN_MEMORY_MAX" ]]; then
+    MEM_KB=$(awk '/MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 2097152)
+    MEM_MB=$(( MEM_KB / 1024 ))
+    CAP_MB=$(( MEM_MB * 60 / 100 ))
+    (( CAP_MB < 512 )) && CAP_MB=512
+    (( CAP_MB > 2048 )) && CAP_MB=2048
+    VPN_MEMORY_MAX="${CAP_MB}M"
+  fi
+
+  id -u v6node-vpn >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin v6node-vpn
+  mkdir -p /var/lib/v6node-vpn /run/v6node-vpn
+  chown -R v6node-vpn:v6node-vpn /var/lib/v6node-vpn /run/v6node-vpn
+  chmod 700 /var/lib/v6node-vpn
+
+  merge_reserved_ports /etc/sysctl.d/90-v6node-vpn.conf "$VPN_PORT_START" "$VPN_PORT_END"
+
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+    ufw allow "${VPN_PORT_START}:${VPN_PORT_END}/tcp" comment "v6node vpn proxies" >/dev/null 2>&1 || true
+  fi
+
+  VPN_EXTRA_FLAGS=""
+  [[ -n "$HUB_URL" ]] && VPN_EXTRA_FLAGS="${VPN_EXTRA_FLAGS} -hub-url ${HUB_URL}"
+  [[ "$ZERO_COPY" == true ]] && VPN_EXTRA_FLAGS="${VPN_EXTRA_FLAGS} -zero-copy"
+
+  # H2: 0 capabilities, isolated cgroup MemoryMax, OOMPolicy=continue, KillMode=control-group
+  cat > /etc/systemd/system/v6node-vpn.service <<EOF
+[Unit]
+Description=v6node Independent Geo-IPv4 VPN Proxy Daemon (sing-box userspace)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=v6node-vpn
+Group=v6node-vpn
+RuntimeDirectory=v6node-vpn
+RuntimeDirectoryMode=0750
+AmbientCapabilities=
+CapabilityBoundingSet=
+ExecStartPre=+/sbin/sysctl -p /etc/sysctl.d/90-v6node-vpn.conf
+ExecStart=/usr/local/bin/v6node vpn-agent \\
+  -data-dir /var/lib/v6node-vpn \\
+  -socket /run/v6node-vpn/agent.sock \\
+  -singbox-bin /usr/local/bin/sing-box \\
+  -port-start ${VPN_PORT_START} \\
+  -max-proxies ${VPN_MAX_PROXIES} ${VPN_EXTRA_FLAGS}
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+MemoryMax=${VPN_MEMORY_MAX}
+TasksMax=512
+OOMPolicy=continue
+KillMode=control-group
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/v6node-vpn /run/v6node-vpn
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  systemctl daemon-reload
+  systemctl enable --now v6node-vpn.service
+  systemctl restart v6node-vpn.service
+
+  for _ in $(seq 1 30); do
+    [[ -S /run/v6node-vpn/agent.sock ]] && break
+    sleep 0.2
+  done
+
+  if [[ -n "$VPN_ENROLL_TOKEN" && -n "$HUB_URL" ]]; then
+    if V6NODE_SOCKET=/run/v6node-vpn/agent.sock v6node status --json 2>/dev/null | grep -q '"enrolled":true'; then
+      echo "ℹ️  VPN Node đã enroll trước đó — giữ nguyên danh tính."
+    else
+      echo "🔗 Đang ghi danh VPN Node vào Central Hub (${HUB_URL})..."
+      V6NODE_SOCKET=/run/v6node-vpn/agent.sock v6node enroll --hub-url "$HUB_URL" --token "$VPN_ENROLL_TOKEN"
+    fi
   fi
 fi
 
@@ -255,7 +427,14 @@ echo ""
 echo "======================================================================"
 echo "  ✅ CÀI ĐẶT v6node HOÀN TẤT!"
 echo "======================================================================"
-v6node status || true
+if [[ "$INSTALL_IPV6" == true ]]; then
+  echo "--- [IPv6 Node: v6node.service] ---"
+  v6node status || true
+fi
+if [[ "$INSTALL_VPN" == true ]]; then
+  echo "--- [VPN Node: v6node-vpn.service] ---"
+  V6NODE_SOCKET=/run/v6node-vpn/agent.sock v6node status || true
+fi
 echo ""
-echo "Lệnh hữu ích: v6node --help | v6node status | sudo v6node import-3proxy"
+echo "Lệnh hữu ích: v6node --help | v6node status | V6NODE_SOCKET=/run/v6node-vpn/agent.sock v6node status"
 echo "======================================================================"

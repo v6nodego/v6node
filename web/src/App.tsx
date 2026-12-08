@@ -1,14 +1,15 @@
 import React, { useEffect, useState } from 'react';
-import { LayoutDashboard, Network, Globe, Settings, LogOut, Shield } from 'lucide-react';
+import { LayoutDashboard, Network, Globe, Settings, LogOut, Shield, ShieldCheck } from 'lucide-react';
 import { apiFetch, setCSRFToken } from './api';
 import { LoginView } from './components/LoginView';
 import { DashboardView } from './components/DashboardView';
 import { NodeDetailView } from './components/NodeDetailView';
 import { FleetProxiesView } from './components/FleetProxiesView';
+import { VPNAccountsView } from './components/VPNAccountsView';
 import { DomainsView } from './components/DomainsView';
 import { SettingsView } from './components/SettingsView';
 
-type Tab = 'dashboard' | 'node' | 'fleet' | 'domains' | 'settings';
+type Tab = 'dashboard' | 'node' | 'fleet' | 'vpn' | 'domains' | 'settings';
 
 export function App() {
   const [authChecked, setAuthChecked] = useState(false);
@@ -53,6 +54,7 @@ export function App() {
   const navItems: { id: Tab; label: string; icon: React.ReactNode }[] = [
     { id: 'dashboard', label: 'Tổng quan Fleet', icon: <LayoutDashboard className="h-4 w-4" /> },
     { id: 'fleet', label: 'Tất cả Proxy', icon: <Network className="h-4 w-4" /> },
+    { id: 'vpn', label: 'Tài khoản VPN', icon: <ShieldCheck className="h-4 w-4" /> },
     { id: 'domains', label: 'Tên miền & DDNS', icon: <Globe className="h-4 w-4" /> },
     { id: 'settings', label: 'Cài đặt & API Keys', icon: <Settings className="h-4 w-4" /> },
   ];
@@ -67,7 +69,7 @@ export function App() {
           </div>
           <div>
             <div className="font-bold text-white tracking-tight">v6node Hub</div>
-            <div className="text-[11px] text-slate-400">IPv6 Proxy Control Plane</div>
+            <div className="text-[11px] text-slate-400">IPv6 & VPN Control Plane</div>
           </div>
         </div>
 
@@ -126,6 +128,7 @@ export function App() {
           />
         )}
         {tab === 'fleet' && <FleetProxiesView />}
+        {tab === 'vpn' && <VPNAccountsView />}
         {tab === 'domains' && <DomainsView />}
         {tab === 'settings' && <SettingsView />}
       </main>

@@ -2,19 +2,22 @@
 
 Repo chính thức: **https://github.com/v6nodego/v6node**
 
-`v6node` gồm 2 binary Go tĩnh thuần (`CGO_ENABLED=0`, SQLite pure-Go `modernc.org/sqlite`):
+`v6node` gồm 2 binary Go tĩnh thuần (`CGO_ENABLED=0`, SQLite pure-Go `modernc.org/sqlite`) — hỗ trợ đồng thời **IPv6 Proxy** (`v6node.service`) và **VPN Geo-IPv4 Proxy** (`v6node-vpn.service`, userspace `sing-box 1.14.2`):
 
 1. **`v6node` (VPS Node Daemon + Native Go Proxy Engine + CLI, Headless)**:
    - Không Web UI, không mở port quản trị. Data plane chạy độc lập 100% ngay cả khi Central Hub bảo trì hoặc mất mạng.
    - Hỗ trợ **SOCKS5** (TCP-only v1), **SOCKS4 / SOCKS4a**, **HTTP CONNECT & Forward** (`Connection: close`, strip `Proxy-Authorization`, không thêm `X-Forwarded-For`/`Via`), và chế độ **`mixed`**.
-   - Quản trị IPv6 chuẩn Linux (`vishvananda/netlink` + Desired-State Reconciler + write-ahead `managed_addrs`): hỗ trợ **`onlink`** (`ValidLft=0xFFFFFFFF, PreferedLft=0, nodad, noprefixroute` chống lỗi RFC 6724) và **`routed`** (AnyIP + per-socket `IPV6_FREEBIND`, từ chối an toàn nếu default gateway nằm trong prefix).
-   - Xoay IPv6 delta theo từng port (`<5ms`, 0ms ảnh hưởng các port khác) kèm **Generation-Tracked Grace Drain 10s** (`--force` = deadline `0`).
+   - **IPv6 Service (`v6node.service`, user `v6node`, `CAP_NET_ADMIN`)**: quản trị IPv6 chuẩn Linux (`vishvananda/netlink` + Desired-State Reconciler + write-ahead `managed_addrs`), tự phục hồi khi NIC reset hoặc ISP đổi IPv6 prefix động, xoay IPv6 `<5ms` với Generation-Tracked Grace Drain 10s.
+   - **VPN Geo-IPv4 Service (`v6node-vpn.service`, user `v6node-vpn`, 0 capabilities, `MemoryMax` + `OOMPolicy=continue`)**: chạy hoàn toàn độc lập với IPv6 (chạy được cả trên VPS chỉ có IPv4), hỗ trợ **NordVPN (NordLynx)** và **File `.conf`/`.ovpn`**, chống rò DNS (`ATYP=0x03`), chặn SSRF/port 25 cả trước & trong tunnel, Blue/Green make-before-break theo `seat_budget` & RAM, async rotate `202 Accepted`. *(Lưu ý v1: VPN proxy hỗ trợ TCP-only).*
    - Bảo vệ SSRF toàn diện (`net.Dialer.Control` + `Addr.Unmap()` + kiểm tra IPv4 nhúng trong NAT64 `64:ff9b::/96` & 6to4 `2002::/16` + chặn mặc định SMTP port 25).
 2. **`v6node-hub` (Central Hub, `127.0.0.1:8038` + Embedded React/Tailwind v4 Web UI)**:
    - Kết nối tới các VPS Node qua kênh outbound **`tcp4` WSS + yamux** xác thực **Ed25519** + pin `machine_id`/`boot_id` chống clone VPS.
+   - Kho **Tài khoản VPN & Phân bổ Lease** (mã hóa AES-256-GCM bằng `master.key`, tự đổi Nord Access Token 1 lần lấy private key rồi hủy token, tự chia phân vùng server không trùng lặp giữa các VPN Node).
    - Mirror DB mã hóa mật khẩu bằng **AES-256-GCM** (`/etc/v6node-hub/master.key`, `0600`), đồng bộ theo `(db_epoch, rev)` outbox + `ack(rev)` + WAL Snapshot Staging Swap + read-your-writes.
    - **Verified Auto-DDNS** (Cloudflare DNS A, Gray Cloud, TTL `60s`, đối chiếu `CF-Connecting-IP` + ổn định 2 lần liên tiếp).
-   - Fleet Search, Fleet Export (IPv4 hoặc Subdomain FQDN), Fleet Allocate, Dual Check, Telegram Bot, **Quick Rotate Link** (`/api/v1/r/{token}`), và khôi phục Node sau rebuild VPS (**`--restore-from-hub`**).
+   - Fleet Search, Fleet Export (IPv4 hoặc Subdomain FQDN), Fleet Allocate, Dual Check, Telegram Bot, **Quick Rotate Link** (`/api/v1/r/{token}` — cooldown 15s IPv6 / 45s VPN), và khôi phục Node sau rebuild VPS (**`--restore-from-hub`**).
+
+> Tài liệu thiết kế & kế hoạch triển khai được lưu tại [docs/plans/README.md](docs/plans/README.md).
 
 ---
 
@@ -42,9 +45,16 @@ curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/instal
 ### Bước 2 — Cài VPS Node & Tự động Enroll vào Hub (hỗ trợ chạy chung ngay trên VPS Hub!)
 > **Chỉ có 1 VPS?** Bạn hoàn toàn có thể cài `v6node` (Node) **ngay trên chính VPS đang chạy `v6node-hub`** (tổng RAM cả Hub + Node + `cloudflared` chỉ ~40–60 MB, tách biệt user & port nên không xung đột).
 
-Mở Web UI → nhấn **Thêm VPS Node** → copy lệnh 1-liner và chạy trên VPS (kể cả chính VPS Hub):
+Mở Web UI → nhấn **Thêm VPS Node** → chọn loại **IPv6** hoặc **VPN Geo-IPv4** → copy lệnh 1-liner và chạy trên VPS (kể cả chính VPS Hub):
 ```bash
+# Cài IPv6 Node (v6node.service):
 curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo HUB_URL=https://hub.domain.com ENROLL_TOKEN=<ENROLL_TOKEN> PORT_START=60000 MAX_PROXIES=1000 bash
+
+# Hoặc cài VPN Geo-IPv4 Node độc lập (v6node-vpn.service, chạy được cả trên VPS chỉ có IPv4):
+curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo VPN_ONLY=1 HUB_URL=https://hub.domain.com VPN_ENROLL_TOKEN=<VPN_TOKEN> VPN_PORT_START=61000 VPN_MAX_PROXIES=30 bash
+
+# Hoặc cài CẢ HAI (v6node.service + v6node-vpn.service tách biệt trên cùng 1 VPS):
+curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo WITH_VPN=1 HUB_URL=https://hub.domain.com ENROLL_TOKEN=<V6_TOKEN> VPN_ENROLL_TOKEN=<VPN_TOKEN> bash
 ```
 *(Để nâng cấp `v6node` sau này trên bất kỳ VPS nào mà giữ nguyên 100% port, quota & cấu hình mạng: chỉ cần chạy `sudo v6node update`.)*
 

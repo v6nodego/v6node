@@ -25,6 +25,7 @@ export const DashboardView: React.FC<Props> = ({ onSelectNode }) => {
 
   // Enroll form state
   const [newName, setNewName] = useState('');
+  const [newKind, setNewKind] = useState<'ipv6' | 'vpn'>('ipv6');
   const [newTags, setNewTags] = useState('');
   const [newPortStart, setNewPortStart] = useState(60000);
   const [newMaxProxies, setNewMaxProxies] = useState(1000);
@@ -60,6 +61,7 @@ export const DashboardView: React.FC<Props> = ({ onSelectNode }) => {
         method: 'POST',
         body: {
           name: newName.trim(),
+          node_kind: newKind,
           tags: newTags.split(',').map((s) => s.trim()).filter(Boolean),
           port_start: Number(newPortStart),
           max_proxies: Number(newMaxProxies),
@@ -188,7 +190,18 @@ export const DashboardView: React.FC<Props> = ({ onSelectNode }) => {
                       className="hover:bg-slate-800/40 cursor-pointer transition"
                     >
                       <td className="px-4 py-3">
-                        <div className="font-medium text-white">{n.name}</div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-medium text-white">{n.name}</span>
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                              n.node_kind === 'vpn'
+                                ? 'bg-violet-500/15 text-violet-300 border border-violet-500/30'
+                                : 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
+                            }`}
+                          >
+                            {n.node_kind === 'vpn' ? 'VPN' : 'IPv6'}
+                          </span>
+                        </div>
                         <div className="text-xs text-slate-500 font-mono">{n.id}</div>
                         {n.tags?.length > 0 && (
                           <div className="flex flex-wrap gap-1 mt-1">
@@ -222,10 +235,21 @@ export const DashboardView: React.FC<Props> = ({ onSelectNode }) => {
                         {n.fqdn && <div className="text-emerald-400">{n.fqdn}</div>}
                       </td>
                       <td className="px-4 py-3 font-mono text-xs">
-                        <div className="text-slate-200">{n.ipv6_subnet || '—'}</div>
-                        <span className="inline-block mt-0.5 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-sky-300 uppercase">
-                          {n.driver || 'unknown'}
-                        </span>
+                        {n.node_kind === 'vpn' ? (
+                          <>
+                            <div className="text-violet-300">Geo-IPv4 (userspace)</div>
+                            <span className="inline-block mt-0.5 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-violet-300">
+                              sing-box {n.singbox_version || '1.14.x'}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <div className="text-slate-200">{n.ipv6_subnet || '—'}</div>
+                            <span className="inline-block mt-0.5 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-sky-300 uppercase">
+                              {n.driver || 'unknown'}
+                            </span>
+                          </>
+                        )}
                       </td>
                       <td className="px-4 py-3">
                         <div className="text-xs text-slate-200 font-medium">
@@ -293,10 +317,45 @@ export const DashboardView: React.FC<Props> = ({ onSelectNode }) => {
             {!enrollResult ? (
               <form onSubmit={handleCreateEnroll} className="space-y-4">
                 <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1">Loại dịch vụ Node</label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNewKind('ipv6');
+                        setNewPortStart(60000);
+                        setNewMaxProxies(1000);
+                      }}
+                      className={`rounded-lg border px-3 py-2 text-xs font-semibold cursor-pointer ${
+                        newKind === 'ipv6'
+                          ? 'border-sky-500 bg-sky-500/15 text-sky-200'
+                          : 'border-slate-700 bg-slate-950 text-slate-400'
+                      }`}
+                    >
+                      IPv6 Node (v6node.service)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNewKind('vpn');
+                        setNewPortStart(61000);
+                        setNewMaxProxies(30);
+                      }}
+                      className={`rounded-lg border px-3 py-2 text-xs font-semibold cursor-pointer ${
+                        newKind === 'vpn'
+                          ? 'border-violet-500 bg-violet-500/15 text-violet-200'
+                          : 'border-slate-700 bg-slate-950 text-slate-400'
+                      }`}
+                    >
+                      VPN Geo-IPv4 (v6node-vpn)
+                    </button>
+                  </div>
+                </div>
+                <div>
                   <label className="block text-xs font-medium text-slate-300 mb-1">Tên Node *</label>
                   <input
                     type="text"
-                    placeholder="vd: vps-sg-01"
+                    placeholder={newKind === 'vpn' ? 'vd: vps-us-vpn-01' : 'vd: vps-sg-01'}
                     value={newName}
                     onChange={(e) => setNewName(e.target.value)}
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"

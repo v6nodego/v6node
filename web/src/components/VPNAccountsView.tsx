@@ -1,0 +1,580 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Plus, Trash2, KeyRound, Server, Upload, ShieldCheck, RefreshCw } from 'lucide-react';
+import { apiFetch } from '../api';
+import { HubNode, VPNAccount, VPNAccountLease } from '../types';
+import { Toast } from './Toast';
+
+export const VPNAccountsView: React.FC = () => {
+  const [accounts, setAccounts] = useState<VPNAccount[]>([]);
+  const [leases, setLeases] = useState<VPNAccountLease[]>([]);
+  const [vpnNodes, setVpnNodes] = useState<HubNode[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  // Add account modal
+  const [showAdd, setShowAdd] = useState(false);
+  const [provider, setProvider] = useState<'nordvpn' | 'file'>('nordvpn');
+  const [name, setName] = useState('');
+  const [label, setLabel] = useState('');
+  const [maxConcurrent, setMaxConcurrent] = useState(6);
+  const [nordCred, setNordCred] = useState('');
+  const [configContent, setConfigContent] = useState('');
+  const [ovpnUser, setOvpnUser] = useState('');
+  const [ovpnPass, setOvpnPass] = useState('');
+  const [country, setCountry] = useState('');
+  const [city, setCity] = useState('');
+
+  // Assign lease modal
+  const [leaseAccount, setLeaseAccount] = useState<VPNAccount | null>(null);
+  const [leaseNodeId, setLeaseNodeId] = useState('');
+  const [seatBudget, setSeatBudget] = useState(1);
+
+  const notify = (type: 'ok' | 'err', text: string) => {
+    setMsg({ type, text });
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setMsg(null), 4000);
+  };
+
+  const loadAll = async () => {
+    setLoading(true);
+    try {
+      const [accs, ls, nodes] = await Promise.all([
+        apiFetch<VPNAccount[]>('/api/v1/vpn/accounts'),
+        apiFetch<VPNAccountLease[]>('/api/v1/vpn/leases'),
+        apiFetch<HubNode[]>('/api/v1/nodes'),
+      ]);
+      setAccounts(accs);
+      setLeases(ls);
+      setVpnNodes(nodes.filter((n) => n.node_kind === 'vpn'));
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Lỗi tải danh sách VPN');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadAll();
+  }, []);
+
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    if (!name.trim()) {
+      setName(f.name.replace(/\.(conf|ovpn|txt)$/i, ''));
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setConfigContent(reader.result);
+      }
+    };
+    reader.readAsText(f);
+  };
+
+  const handleCreateAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      await apiFetch('/api/v1/vpn/accounts', {
+        method: 'POST',
+        body: {
+          name: name.trim(),
+          provider,
+          label: label.trim(),
+          max_concurrent: Number(maxConcurrent),
+          nord_credential: provider === 'nordvpn' ? nordCred.trim() : undefined,
+          config_content: provider === 'file' ? configContent : undefined,
+          username: provider === 'file' ? ovpnUser.trim() : undefined,
+          password: provider === 'file' ? ovpnPass : undefined,
+          country: provider === 'file' ? country.trim().toUpperCase() : undefined,
+          city: provider === 'file' ? city.trim() : undefined,
+        },
+      });
+      setShowAdd(false);
+      setName('');
+      setLabel('');
+      setNordCred('');
+      setConfigContent('');
+      setOvpnUser('');
+      setOvpnPass('');
+      setCountry('');
+      setCity('');
+      notify('ok', 'Đã lưu tài khoản VPN (mã hóa AES-256-GCM tại Hub)!');
+      await loadAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Thêm tài khoản VPN thất bại');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteAccount = async (acc: VPNAccount) => {
+    if (!confirm(`Xóa tài khoản VPN "${acc.name}" và thu hồi toàn bộ lease trên các VPN Node?`)) return;
+    setBusy(true);
+    try {
+      await apiFetch(`/api/v1/vpn/accounts/${acc.id}`, { method: 'DELETE' });
+      notify('ok', `Đã xóa tài khoản "${acc.name}"`);
+      await loadAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Xóa thất bại');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openAssignLease = (acc: VPNAccount) => {
+    setLeaseAccount(acc);
+    const avail = Math.max(1, acc.max_concurrent - acc.allocated_seats);
+    setSeatBudget(Math.min(avail, acc.provider === 'nordvpn' ? 2 : 1));
+    setLeaseNodeId(vpnNodes[0]?.id || '');
+  };
+
+  const handleAssignLease = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!leaseAccount || !leaseNodeId) return;
+    setBusy(true);
+    try {
+      await apiFetch(`/api/v1/vpn/accounts/${leaseAccount.id}/leases`, {
+        method: 'POST',
+        body: {
+          node_id: leaseNodeId,
+          seat_budget: Number(seatBudget),
+        },
+      });
+      setLeaseAccount(null);
+      notify('ok', 'Đã cấp VPN Lease và tự động đồng bộ xuống VPN Node!');
+      await loadAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Cấp lease thất bại');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteLease = async (lease: VPNAccountLease) => {
+    if (!confirm(`Thu hồi lease "${lease.account_name}" khỏi node "${lease.node_name}"?`)) return;
+    setBusy(true);
+    try {
+      await apiFetch(`/api/v1/vpn/leases/${lease.id}`, { method: 'DELETE' });
+      notify('ok', 'Đã thu hồi lease và đồng bộ lại phân vùng server');
+      await loadAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Thu hồi lease thất bại');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="text-2xl font-bold text-white">Tài khoản VPN & Phân bổ Lease</h2>
+          <p className="text-sm text-slate-400">
+            Quản lý tài khoản NordVPN (NordLynx) hoặc file WireGuard/OpenVPN (.conf/.ovpn) và cấp seat budget độc lập cho từng VPN Node.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => void loadAll()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 px-3 py-2 text-xs text-slate-200 cursor-pointer"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} /> Làm mới
+          </button>
+          <button
+            onClick={() => {
+              setProvider('nordvpn');
+              setMaxConcurrent(6);
+              setShowAdd(true);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+          >
+            <Plus className="h-4 w-4" /> Thêm Tài khoản VPN
+          </button>
+        </div>
+      </div>
+
+      <Toast message={msg} onClose={() => setMsg(null)} />
+
+      {/* Accounts List */}
+      <div className="rounded-xl border border-slate-800 bg-slate-900/70 overflow-hidden">
+        <div className="border-b border-slate-800 px-5 py-3.5 flex items-center justify-between">
+          <div className="flex items-center gap-2 font-semibold text-white">
+            <ShieldCheck className="h-4 w-4 text-violet-400" />
+            <span>Kho Tài khoản VPN (mã hóa AES-256-GCM)</span>
+          </div>
+          <span className="text-xs text-slate-400">{accounts.length} tài khoản</span>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-slate-950/60 uppercase text-slate-400">
+              <tr>
+                <th className="px-4 py-3">Tên / Nhãn</th>
+                <th className="px-4 py-3">Provider</th>
+                <th className="px-4 py-3">Seats đã cấp / Giới hạn</th>
+                <th className="px-4 py-3">Chi tiết</th>
+                <th className="px-4 py-3 text-right">Thao tác</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/80">
+              {accounts.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="px-4 py-8 text-center text-slate-400">
+                    Chưa có tài khoản VPN nào. Nhấn <strong>Thêm Tài khoản VPN</strong> để nhập NordVPN hoặc file <code>.conf/.ovpn</code>.
+                  </td>
+                </tr>
+              ) : (
+                accounts.map((a) => {
+                  const pct = a.max_concurrent > 0 ? Math.min(100, Math.round((a.allocated_seats / a.max_concurrent) * 100)) : 0;
+                  return (
+                    <tr key={a.id} className="hover:bg-slate-800/30">
+                      <td className="px-4 py-3">
+                        <div className="font-semibold text-white">{a.name}</div>
+                        <div className="text-[11px] text-slate-500 font-mono">{a.id}{a.label ? ` · ${a.label}` : ''}</div>
+                      </td>
+                      <td className="px-4 py-3">
+                        <span
+                          className={`rounded px-2 py-0.5 text-[11px] font-semibold uppercase ${
+                            a.provider === 'nordvpn'
+                              ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
+                              : 'bg-violet-500/15 text-violet-300 border border-violet-500/30'
+                          }`}
+                        >
+                          {a.provider === 'file' ? `FILE (${a.meta?.kind || 'vpn'})` : a.provider}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="text-slate-200 font-mono">
+                          {a.allocated_seats} / {a.max_concurrent} seats
+                        </div>
+                        <div className="mt-1 h-1.5 w-24 rounded-full bg-slate-800 overflow-hidden">
+                          <div className="h-full bg-violet-500" style={{ width: `${pct}%` }} />
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-slate-400 font-mono">
+                        {a.meta?.country ? `${a.meta.country}${a.meta.city ? ' · ' + a.meta.city : ''}` : a.meta?.protocol || '—'}
+                      </td>
+                      <td className="px-4 py-3 text-right space-x-2">
+                        <button
+                          onClick={() => openAssignLease(a)}
+                          disabled={vpnNodes.length === 0}
+                          title={vpnNodes.length === 0 ? 'Cần có ít nhất 1 VPN Node (v6node-vpn)' : 'Cấp seat budget cho VPN Node'}
+                          className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 disabled:opacity-40 px-2.5 py-1.5 text-emerald-300 cursor-pointer"
+                        >
+                          <Server className="h-3.5 w-3.5" /> Cấp Lease
+                        </button>
+                        <button
+                          onClick={() => void handleDeleteAccount(a)}
+                          disabled={busy}
+                          className="rounded-lg border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 p-1.5 text-rose-300 cursor-pointer"
+                          title="Xóa tài khoản"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Leases Table */}
+      <div className="rounded-xl border border-slate-800 bg-slate-900/70 overflow-hidden">
+        <div className="border-b border-slate-800 px-5 py-3.5 flex items-center justify-between">
+          <div className="flex items-center gap-2 font-semibold text-white">
+            <KeyRound className="h-4 w-4 text-emerald-400" />
+            <span>Lease đã phân bổ xuống VPN Node (tự động chia phân vùng server không trùng lặp)</span>
+          </div>
+          <span className="text-xs text-slate-400">{leases.length} lease</span>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-slate-950/60 uppercase text-slate-400">
+              <tr>
+                <th className="px-4 py-3">Tài khoản VPN</th>
+                <th className="px-4 py-3">VPN Node</th>
+                <th className="px-4 py-3">Seat Budget</th>
+                <th className="px-4 py-3">Phân vùng Server (H1)</th>
+                <th className="px-4 py-3">Rev</th>
+                <th className="px-4 py-3 text-right">Thao tác</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/80">
+              {leases.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-4 py-8 text-center text-slate-400">
+                    Chưa có lease nào được cấp. Hãy cài 1 VPN Node (<code>VPN_ONLY=1</code>) rồi bấm <strong>Cấp Lease</strong>.
+                  </td>
+                </tr>
+              ) : (
+                leases.map((l) => (
+                  <tr key={l.id} className="hover:bg-slate-800/30">
+                    <td className="px-4 py-3 font-medium text-white">
+                      {l.account_name} <span className="text-[10px] text-slate-400 uppercase ml-1">({l.provider})</span>
+                    </td>
+                    <td className="px-4 py-3 text-emerald-300 font-medium">{l.node_name || l.node_id}</td>
+                    <td className="px-4 py-3 font-mono text-white">{l.seat_budget} slots</td>
+                    <td className="px-4 py-3 font-mono text-slate-300">
+                      Partition #{l.partition_index + 1} / {l.partition_total}
+                    </td>
+                    <td className="px-4 py-3 font-mono text-slate-400">v{l.rev}</td>
+                    <td className="px-4 py-3 text-right">
+                      <button
+                        onClick={() => void handleDeleteLease(l)}
+                        disabled={busy}
+                        className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 px-2 py-1 text-rose-300 cursor-pointer"
+                      >
+                        <Trash2 className="h-3 w-3" /> Thu hồi
+                      </button>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Add Account Modal */}
+      {showAdd && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 overflow-y-auto">
+          <div className="w-full max-w-xl rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl space-y-4">
+            <h3 className="text-lg font-bold text-white">Thêm Tài khoản VPN mới</h3>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setProvider('nordvpn');
+                  setMaxConcurrent(6);
+                }}
+                className={`rounded-lg border px-3 py-2 text-xs font-semibold cursor-pointer ${
+                  provider === 'nordvpn'
+                    ? 'border-sky-500 bg-sky-500/15 text-sky-200'
+                    : 'border-slate-700 bg-slate-950 text-slate-400'
+                }`}
+              >
+                NordVPN (NordLynx / WireGuard)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setProvider('file');
+                  setMaxConcurrent(1);
+                }}
+                className={`rounded-lg border px-3 py-2 text-xs font-semibold cursor-pointer ${
+                  provider === 'file'
+                    ? 'border-violet-500 bg-violet-500/15 text-violet-200'
+                    : 'border-slate-700 bg-slate-950 text-slate-400'
+                }`}
+              >
+                Import File (.conf / .ovpn)
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateAccount} className="space-y-3">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">Tên tài khoản *</label>
+                  <input
+                    type="text"
+                    required
+                    placeholder={provider === 'nordvpn' ? 'vd: nord-team-01' : 'vd: mullvad-us-01'}
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">Max Concurrent Seats</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    value={maxConcurrent}
+                    onChange={(e) => setMaxConcurrent(Number(e.target.value))}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">Ghi chú / Nhãn</label>
+                <input
+                  type="text"
+                  placeholder="vd: Gói 10 thiết bị, giữ 2 slot dự phòng Blue/Green"
+                  value={label}
+                  onChange={(e) => setLabel(e.target.value)}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                />
+              </div>
+
+              {provider === 'nordvpn' ? (
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">
+                    Nord Access Token (64 ký tự hex) hoặc NordLynx Private Key (44 ký tự base64) *
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    placeholder="Dán access token (chỉ đổi 1 lần lấy private key rồi hủy) hoặc private key..."
+                    value={nordCred}
+                    onChange={(e) => setNordCred(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white"
+                  />
+                  <p className="text-[11px] text-slate-400 mt-1">
+                    Nếu dán Access Token, Hub chỉ gọi API NordVPN 1 lần duy nhất để lấy static WireGuard private key và <strong>không lưu</strong> Access Token.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-xs text-slate-300">Nội dung file .conf (WireGuard) hoặc .ovpn (OpenVPN) *</label>
+                      <label className="inline-flex items-center gap-1 text-xs text-emerald-400 hover:text-emerald-300 cursor-pointer">
+                        <Upload className="h-3.5 w-3.5" /> Chọn file
+                        <input type="file" accept=".conf,.ovpn,.txt" onChange={handleFileUpload} className="hidden" />
+                      </label>
+                    </div>
+                    <textarea
+                      required
+                      rows={6}
+                      placeholder="[Interface]&#10;PrivateKey = ...&#10;Address = ...&#10;[Peer]&#10;PublicKey = ...&#10;Endpoint = ..."
+                      value={configContent}
+                      onChange={(e) => setConfigContent(e.target.value)}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 p-2.5 text-xs font-mono text-emerald-300"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">Username OpenVPN (nếu có)</label>
+                      <input
+                        type="text"
+                        value={ovpnUser}
+                        onChange={(e) => setOvpnUser(e.target.value)}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">Password OpenVPN (nếu có)</label>
+                      <input
+                        type="password"
+                        value={ovpnPass}
+                        onChange={(e) => setOvpnPass(e.target.value)}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">Mã quốc gia (vd: US, SG, JP)</label>
+                      <input
+                        type="text"
+                        maxLength={2}
+                        placeholder="US"
+                        value={country}
+                        onChange={(e) => setCountry(e.target.value)}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white uppercase"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">Thành phố / Mô tả</label>
+                      <input
+                        type="text"
+                        placeholder="New York"
+                        value={city}
+                        onChange={(e) => setCity(e.target.value)}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAdd(false)}
+                  className="rounded-lg border border-slate-700 px-4 py-2 text-xs text-slate-300 cursor-pointer"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+                >
+                  {busy ? 'Đang kiểm tra...' : 'Lưu tài khoản'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Assign Lease Modal */}
+      {leaseAccount && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl space-y-4">
+            <h3 className="text-lg font-bold text-white">Cấp Lease — {leaseAccount.name}</h3>
+            <p className="text-xs text-slate-400">
+              Còn lại <strong>{Math.max(0, leaseAccount.max_concurrent - leaseAccount.allocated_seats)}</strong> / {leaseAccount.max_concurrent} seats. Hub sẽ tự chia phân vùng server không trùng lặp giữa các VPN Node.
+            </p>
+            <form onSubmit={handleAssignLease} className="space-y-3">
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">Chọn VPN Node *</label>
+                <select
+                  required
+                  value={leaseNodeId}
+                  onChange={(e) => setLeaseNodeId(e.target.value)}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                >
+                  {vpnNodes.map((n) => (
+                    <option key={n.id} value={n.id}>
+                      {n.name} ({n.online ? 'Online' : 'Offline'} · {n.ipv4_public || n.id})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">Seat Budget cấp cho Node này</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={leaseAccount.max_concurrent}
+                  value={seatBudget}
+                  onChange={(e) => setSeatBudget(Number(e.target.value))}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                />
+                <p className="text-[11px] text-slate-400 mt-1">
+                  Gợi ý: Nếu muốn xoay Blue/Green không rớt kết nối, hãy cấp dư ít nhất 1 seat so với số cổng VPN đang chạy.
+                </p>
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setLeaseAccount(null)}
+                  className="rounded-lg border border-slate-700 px-4 py-2 text-xs text-slate-300 cursor-pointer"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy || !leaseNodeId}
+                  className="rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+                >
+                  {busy ? 'Đang đồng bộ...' : 'Cấp Lease ngay'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

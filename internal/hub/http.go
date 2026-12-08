@@ -260,6 +260,7 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/nodes/enroll-token", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
 		var body struct {
 			Name       string   `json:"name"`
+			NodeKind   string   `json:"node_kind"`
 			Tags       []string `json:"tags"`
 			PortStart  int      `json:"port_start"`
 			MaxProxies int      `json:"max_proxies"`
@@ -268,7 +269,27 @@ func (s *Service) Handler() http.Handler {
 			writeErr(w, http.StatusBadRequest, "tên node không được để trống")
 			return
 		}
-		tok, exp, err := s.repo.CreateEnrollToken(r.Context(), strings.TrimSpace(body.Name), body.Tags, body.PortStart, body.MaxProxies, time.Hour)
+		nodeKind := strings.ToLower(strings.TrimSpace(body.NodeKind))
+		if nodeKind != model.NodeKindVPN {
+			nodeKind = model.NodeKindIPv6
+		}
+		ps := body.PortStart
+		if ps < 1024 {
+			if nodeKind == model.NodeKindVPN {
+				ps = 61000
+			} else {
+				ps = 60000
+			}
+		}
+		mp := body.MaxProxies
+		if mp < 1 {
+			if nodeKind == model.NodeKindVPN {
+				mp = 30
+			} else {
+				mp = 1000
+			}
+		}
+		tok, exp, err := s.repo.CreateEnrollTokenWithKind(r.Context(), strings.TrimSpace(body.Name), nodeKind, body.Tags, ps, mp, time.Hour)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
@@ -277,18 +298,17 @@ func (s *Service) Handler() http.Handler {
 		if apiURL == "" {
 			apiURL = "https://api.domain.com"
 		}
-		ps := body.PortStart
-		if ps < 1024 {
-			ps = 60000
+		var oneLiner string
+		if nodeKind == model.NodeKindVPN {
+			oneLiner = fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo VPN_ONLY=1 HUB_URL=%s VPN_ENROLL_TOKEN=%s VPN_PORT_START=%d VPN_MAX_PROXIES=%d bash",
+				apiURL, tok, ps, mp)
+		} else {
+			oneLiner = fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo HUB_URL=%s ENROLL_TOKEN=%s PORT_START=%d MAX_PROXIES=%d bash",
+				apiURL, tok, ps, mp)
 		}
-		mp := body.MaxProxies
-		if mp < 1 {
-			mp = 1000
-		}
-		oneLiner := fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo HUB_URL=%s ENROLL_TOKEN=%s PORT_START=%d MAX_PROXIES=%d bash",
-			apiURL, tok, ps, mp)
 		writeJSON(w, http.StatusCreated, map[string]any{
 			"token":      tok,
+			"node_kind":  nodeKind,
 			"expires_at": exp,
 			"one_liner":  oneLiner,
 		})
@@ -506,6 +526,17 @@ func (s *Service) Handler() http.Handler {
 		if req.Reason == "" {
 			req.Reason = "hub"
 		}
+		// H3: VPN nodes rotate asynchronously and return HTTP 202 Accepted immediately!
+		if node.NodeKind == model.NodeKindVPN {
+			var asyncRes model.AsyncRotateResponse
+			code, err := s.CallNodeJSON(r.Context(), node.ID, http.MethodPost, "/agent/v1/proxies/rotate", req, &asyncRes)
+			if err != nil {
+				writeErr(w, code, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusAccepted, asyncRes)
+			return
+		}
 		var res model.RotateResponse
 		code, err := s.CallNodeJSON(r.Context(), node.ID, http.MethodPost, "/agent/v1/proxies/rotate", req, &res)
 		if err != nil {
@@ -514,6 +545,139 @@ func (s *Service) Handler() http.Handler {
 		}
 		_ = s.WaitForAppliedRev(r.Context(), node.ID, res.Rev)
 		writeJSON(w, http.StatusOK, res)
+	}))
+
+	// --- VPN Accounts, Leases & VPN Proxy Provisioning ---
+
+	mux.HandleFunc("GET /api/v1/vpn/accounts", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		list, err := s.repo.ListVPNAccounts(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if list == nil {
+			list = []model.VPNAccount{}
+		}
+		writeJSON(w, http.StatusOK, list)
+	}))
+
+	mux.HandleFunc("POST /api/v1/vpn/accounts", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		var req CreateVPNAccountRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		acc, err := s.CreateVPNAccount(r.Context(), req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, acc)
+	}))
+
+	mux.HandleFunc("DELETE /api/v1/vpn/accounts/{id}", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		if err := s.DeleteVPNAccount(r.Context(), r.PathValue("id")); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+	}))
+
+	mux.HandleFunc("GET /api/v1/vpn/accounts/{id}/locations", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		locs, err := s.ListVPNAccountLocations(r.Context(), r.PathValue("id"))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if locs == nil {
+			locs = []model.VPNLocation{}
+		}
+		writeJSON(w, http.StatusOK, locs)
+	}))
+
+	mux.HandleFunc("GET /api/v1/vpn/leases", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		list, err := s.repo.ListVPNLeases(r.Context(), r.URL.Query().Get("account_id"), r.URL.Query().Get("node_id"))
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if list == nil {
+			list = []model.VPNAccountLease{}
+		}
+		writeJSON(w, http.StatusOK, list)
+	}))
+
+	mux.HandleFunc("POST /api/v1/vpn/accounts/{id}/leases", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		var body struct {
+			NodeID     string `json:"node_id"`
+			SeatBudget int    `json:"seat_budget"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.NodeID == "" {
+			writeErr(w, http.StatusBadRequest, "node_id và seat_budget là bắt buộc")
+			return
+		}
+		lease, err := s.UpsertVPNLease(r.Context(), r.PathValue("id"), body.NodeID, body.SeatBudget)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, lease)
+	}))
+
+	mux.HandleFunc("DELETE /api/v1/vpn/leases/{id}", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		if err := s.DeleteVPNLease(r.Context(), r.PathValue("id")); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+	}))
+
+	mux.HandleFunc("GET /api/v1/nodes/{id}/vpn/leases", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		list, err := s.repo.ListVPNLeases(r.Context(), "", node.ID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if list == nil {
+			list = []model.VPNAccountLease{}
+		}
+		writeJSON(w, http.StatusOK, list)
+	}))
+
+	mux.HandleFunc("POST /api/v1/nodes/{id}/vpn/proxies", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		if node.NodeKind != model.NodeKindVPN {
+			writeErr(w, http.StatusBadRequest, "node này là IPv6 node, không hỗ trợ tạo VPN proxy")
+			return
+		}
+		var req model.CreateVPNProxyRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		var mut model.MutationResponse
+		code, err := s.CallNodeJSON(r.Context(), node.ID, http.MethodPost, "/agent/v1/vpn/proxies", req, &mut)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		_ = s.WaitForAppliedRev(r.Context(), node.ID, mut.Rev)
+		if !p.canReadSecrets() {
+			if mut.Proxy != nil {
+				mut.Proxy.Password = ""
+			}
+			for _, pr := range mut.Proxies {
+				pr.Password = ""
+			}
+		}
+		writeJSON(w, http.StatusCreated, mut)
 	}))
 
 	mux.HandleFunc("POST /api/v1/nodes/{id}/proxies/delete", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
@@ -973,15 +1137,44 @@ func (s *Service) handleQuickRotate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Enforce 15s cooldown per port
+	node, _ := s.repo.GetNode(r.Context(), rec.NodeID)
+	isVPN := node != nil && node.NodeKind == model.NodeKindVPN
+
+	// Enforce cooldown per port: 15s for IPv6, 45s for VPN (H3)
+	cooldown := s.cfg.QuickRotateCD
+	if isVPN {
+		cooldown = s.cfg.VPNQuickRotateCD
+	}
 	if rec.LastRotatedAt != nil {
 		elapsed := time.Since(*rec.LastRotatedAt)
-		if elapsed < s.cfg.QuickRotateCD {
-			retryAfter := int((s.cfg.QuickRotateCD - elapsed).Seconds()) + 1
+		if elapsed < cooldown {
+			retryAfter := int((cooldown - elapsed).Seconds()) + 1
 			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 			writeErr(w, http.StatusTooManyRequests, fmt.Sprintf("cooldown active, retry in %ds", retryAfter))
 			return
 		}
+	}
+
+	if isVPN {
+		var asyncRes model.AsyncRotateResponse
+		code, err := s.CallNodeJSON(r.Context(), rec.NodeID, http.MethodPost, "/agent/v1/proxies/rotate", model.RotateRequest{
+			Ports:  []int{rec.Port},
+			Reason: "quick-rotate-link",
+		}, &asyncRes)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		_ = s.repo.TouchQuickRotateTime(r.Context(), rec.NodeID, rec.Port)
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"ok":         true,
+			"accepted":   true,
+			"status":     asyncRes.Status,
+			"job_id":     asyncRes.JobID,
+			"port":       rec.Port,
+			"rotated_at": time.Now().UTC().Format(time.RFC3339),
+		})
+		return
 	}
 
 	var rotRes model.RotateResponse

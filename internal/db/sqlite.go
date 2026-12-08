@@ -61,3 +61,36 @@ func VacuumInto(ctx context.Context, db *sql.DB, destPath string) error {
 	_, err := db.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", escaped))
 	return err
 }
+
+// EnsureColumns idempotently adds missing columns to an existing SQLite table.
+func EnsureColumns(sqldb *sql.DB, table string, cols []struct{ Name, Def string }) error {
+	rows, err := sqldb.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return fmt.Errorf("pragma table_info(%s): %w", table, err)
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		existing[strings.ToLower(name)] = true
+	}
+	_ = rows.Close()
+
+	for _, c := range cols {
+		if existing[strings.ToLower(c.Name)] {
+			continue
+		}
+		stmt := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, c.Name, c.Def)
+		if _, err := sqldb.Exec(stmt); err != nil {
+			return fmt.Errorf("alter %s add %s: %w", table, c.Name, err)
+		}
+	}
+	return nil
+}

@@ -286,7 +286,14 @@ export const FleetProxiesView: React.FC = () => {
                       <td className="px-4 py-2.5 text-slate-300">
                         {p.username}:{showPass ? p.password || '' : '••••••••'}
                       </td>
-                      <td className="px-4 py-2.5 text-emerald-300">{p.egress_ip}</td>
+                      <td className="px-4 py-2.5 text-emerald-300">
+                        <div>{p.exit_ip || p.egress_ip || '—'}</div>
+                        {p.backend === 'vpn' && (
+                          <div className="text-[10px] text-violet-300 font-sans">
+                            VPN · {p.vpn_state || 'starting'} · {p.vpn_location || p.vpn_provider}
+                          </div>
+                        )}
+                      </td>
                       <td className="px-4 py-2.5 text-slate-400">
                         {p.active_conns} conn · ↓{formatBytes(p.bytes_out)} ↑{formatBytes(p.bytes_in)}
                       </td>

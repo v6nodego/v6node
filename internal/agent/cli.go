@@ -57,6 +57,8 @@ func RunCLI(args []string) int {
 	switch cmd {
 	case "agent":
 		err = cmdAgent(subArgs)
+	case "vpn-agent":
+		err = cmdVPNAgent(subArgs)
 	case "status":
 		err = cmdStatus(subArgs)
 	case "quota":
@@ -114,8 +116,9 @@ Sử dụng:
   v6node <command> [flags]
 
 Lệnh chính:
-  agent          Chạy daemon v6node (Proxy Engine + Netlink Reconciler + WSS Tunnel)
-  status         Xem trạng thái node, driver IPv6, subnet, quota, kết nối Hub
+  agent          Chạy daemon v6node (IPv6 Proxy Engine + Netlink Reconciler + WSS Tunnel)
+  vpn-agent      Chạy daemon v6node-vpn độc lập (Geo-IPv4 VPN Proxy + sing-box supervisor + WSS Tunnel)
+  status         Xem trạng thái node, driver, subnet, quota, kết nối Hub
   quota          Xem hoặc cập nhật giới hạn port (--port-start, --max-proxies, --force-local)
   list           Liệt kê toàn bộ proxy đang quản lý trên node
   create         Tạo 1 proxy mới (--port, --proto, --user, --pass, --reuse-creds, --mode)
@@ -329,6 +332,118 @@ func cmdAgent(args []string) error {
 	return nil
 }
 
+func cmdVPNAgent(args []string) error {
+	fs := flag.NewFlagSet("vpn-agent", flag.ExitOnError)
+	var (
+		dataDir         string
+		socketPath      string
+		singBoxBin      string
+		ipv4Public      string
+		listenHost      string
+		portStart       int
+		maxProxies      int
+		hubURL          string
+		enrollToken     string
+		insecureTLS     bool
+		zeroCopy        bool
+		blockPort25     bool
+		idleTimeoutSec  int
+		graceDrainSec   int
+		maxConnsGlobal  int
+		maxConnsPerPort int
+		allowlistCSV    string
+	)
+	defaultData := "/var/lib/v6node-vpn"
+	if runtime.GOOS != "linux" {
+		defaultData = filepath.Join(".", ".v6node-vpn-data")
+	}
+	fs.StringVar(&dataDir, "data-dir", defaultData, "Thư mục lưu SQLite và identity.key của VPN agent")
+	fs.StringVar(&socketPath, "socket", "", "Unix socket path (mặc định: /run/v6node-vpn/agent.sock)")
+	fs.StringVar(&singBoxBin, "singbox-bin", "/usr/local/bin/sing-box", "Đường dẫn binary sing-box 1.14.x")
+	fs.StringVar(&ipv4Public, "ipv4-public", "", "Override địa chỉ IPv4 public")
+	fs.StringVar(&listenHost, "listen-host", "0.0.0.0", "Địa chỉ bind listener proxy")
+	fs.IntVar(&portStart, "port-start", 61000, "Port bắt đầu quota VPN")
+	fs.IntVar(&maxProxies, "max-proxies", 30, "Số lượng VPN proxy tối đa trên node")
+	fs.StringVar(&hubURL, "hub-url", "", "URL API của Central Hub")
+	fs.StringVar(&enrollToken, "enroll-token", "", "Enroll token 1 lần để tự động ghi danh lúc khởi động")
+	fs.BoolVar(&insecureTLS, "insecure", false, "Bỏ qua verify TLS khi kết nối Hub (chỉ dùng dev/local)")
+	fs.BoolVar(&zeroCopy, "zero-copy", false, "Bật chế độ splice(2) zero-copy")
+	fs.BoolVar(&blockPort25, "block-port-25", true, "Chặn outbound SMTP port 25")
+	fs.IntVar(&idleTimeoutSec, "idle-timeout", 300, "Idle timeout giây")
+	fs.IntVar(&graceDrainSec, "grace-drain", 10, "Thời gian drain kết nối cũ khi xoay VPN Blue/Green (giây)")
+	fs.IntVar(&maxConnsGlobal, "max-conns", 5000, "Giới hạn tổng kết nối đồng thời")
+	fs.IntVar(&maxConnsPerPort, "max-conns-per-port", 500, "Giới hạn kết nối mỗi port")
+	fs.StringVar(&allowlistCSV, "client-allowlist", "", "Danh sách IP/CIDR client được phép")
+	_ = fs.Parse(args)
+
+	if socketPath == "" {
+		socketPath = DefaultVPNSocketPath(dataDir)
+	}
+	var allowlist []string
+	if allowlistCSV != "" {
+		for _, s := range strings.Split(allowlistCSV, ",") {
+			if t := strings.TrimSpace(s); t != "" {
+				allowlist = append(allowlist, t)
+			}
+		}
+	}
+
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+
+	svc, err := NewVPNService(ctx, VPNConfig{
+		DataDir:            dataDir,
+		SocketPath:         socketPath,
+		SingBoxBin:         singBoxBin,
+		IPv4Public:         ipv4Public,
+		ListenHost:         listenHost,
+		PortStart:          portStart,
+		MaxProxies:         maxProxies,
+		HubURL:             hubURL,
+		InsecureSkipVerify: insecureTLS,
+		ZeroCopy:           zeroCopy,
+		BlockPort25:        blockPort25,
+		IdleTimeoutSec:     idleTimeoutSec,
+		GraceDrainSec:      graceDrainSec,
+		MaxConnsGlobal:     maxConnsGlobal,
+		MaxConnsPerPort:    maxConnsPerPort,
+		ClientAllowlist:    allowlist,
+		Logger:             logger,
+	})
+	if err != nil {
+		return err
+	}
+	defer svc.Close()
+
+	if err := svc.Start(ctx); err != nil {
+		return err
+	}
+	if _, err := svc.ServeLocalSocket(ctx, socketPath); err != nil {
+		return err
+	}
+
+	if enrollToken != "" && hubURL != "" && !svc.isEnrolled(ctx) {
+		res, err := svc.Enroll(ctx, hubURL, enrollToken)
+		if err != nil {
+			return fmt.Errorf("vpn enroll failed: %w", err)
+		}
+		logger.Info("enrolled vpn node with hub", "node_id", res.NodeID, "name", res.Name)
+	}
+
+	st := svc.Status(ctx)
+	logger.Info("v6node vpn-agent started",
+		"singbox", st.SingBoxVersion,
+		"mem_avail_mb", st.MemAvailMB,
+		"quota", fmt.Sprintf("%d..%d (%d)", st.PortStart, st.PortStart+st.MaxProxies-1, st.MaxProxies),
+		"socket", socketPath,
+	)
+
+	<-ctx.Done()
+	logger.Info("v6node vpn-agent shutting down...")
+	return nil
+}
+
 func cmdStatus(args []string) error {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	sock := fs.String("socket", "", "Socket path")
@@ -344,12 +459,16 @@ func cmdStatus(args []string) error {
 		fmt.Println(string(raw))
 		return nil
 	}
-	fmt.Printf("Node ID      : %s (%s)\n", fallback(st.NodeID, "<chưa enroll>"), fallback(st.Name, "standalone"))
+	fmt.Printf("Node ID      : %s (%s) [kind=%s]\n", fallback(st.NodeID, "<chưa enroll>"), fallback(st.Name, "standalone"), fallback(st.NodeKind, model.NodeKindIPv6))
 	fmt.Printf("Version      : %s | Uptime: %ds\n", st.Version, st.UptimeSec)
 	fmt.Printf("Hub Tunnel   : %v (enrolled=%v)\n", st.HubConnected, st.Enrolled)
-	fmt.Printf("Driver       : %s (iface=%s)\n", st.Driver, st.Iface)
+	if st.NodeKind == model.NodeKindVPN {
+		fmt.Printf("Driver       : %s (sing-box=%s, mem_avail=%dMiB)\n", st.Driver, st.SingBoxVersion, st.MemAvailMB)
+	} else {
+		fmt.Printf("Driver       : %s (iface=%s)\n", st.Driver, st.Iface)
+		fmt.Printf("IPv6         : Base=%s | Subnet=%s (/%d)\n", st.IPv6Base, st.IPv6Subnet, st.PrefixLen)
+	}
 	fmt.Printf("IPv4         : LAN=%s | Public=%s\n", st.IPv4LAN, st.IPv4Public)
-	fmt.Printf("IPv6         : Base=%s | Subnet=%s (/%d)\n", st.IPv6Base, st.IPv6Subnet, st.PrefixLen)
 	fmt.Printf("Quota        : %d..%d (max=%d, active=%d/%d)\n", st.PortStart, st.PortStart+st.MaxProxies-1, st.MaxProxies, st.ActiveProxies, st.TotalProxies)
 	fmt.Printf("Sync State   : db_epoch=%s | rev=%d\n", st.DBEpoch, st.Rev)
 	fmt.Printf("Connections  : active=%d (cap global=%d, per-port=%d, port25_blocked=%v)\n", st.ActiveConns, st.MaxConnsGlobal, st.MaxConnsPerPort, st.BlockPort25)

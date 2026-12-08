@@ -13,6 +13,7 @@
 .env.hub
 hub-data/
 .v6node-data/
+.v6node-vpn-data/
 .v6node-hub-data/
 
 # Node / Web UI

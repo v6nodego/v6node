@@ -28,7 +28,16 @@ import {
   saveCopyFormat,
   saveCopyHostMode,
 } from '../proxyFormat';
-import { HubDomain, HubMirrorProxy, HubNode, ProxyCheckResult, RotationLog } from '../types';
+import {
+  AsyncRotateResponse,
+  HubDomain,
+  HubMirrorProxy,
+  HubNode,
+  ProxyCheckResult,
+  RotationLog,
+  VPNAccountLease,
+  VPNLocation,
+} from '../types';
 import { Toast } from './Toast';
 
 interface Props {
@@ -52,7 +61,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   const toastTimerRef = useRef<number | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // Bulk create modal
+  // Bulk create modal (IPv6)
   const [showBulk, setShowBulk] = useState(false);
   const [bulkCount, setBulkCount] = useState(5);
   const [bulkProto, setBulkProto] = useState('mixed');
@@ -62,6 +71,20 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   const [bulkMode, setBulkMode] = useState('random');
   const [bulkEgressMode, setBulkEgressMode] = useState<'64' | '6' | '4' | '46'>('64');
   const [bulkAutoRot, setBulkAutoRot] = useState(0);
+
+  // VPN Node state & Create VPN Proxy modal
+  const [vpnLeases, setVpnLeases] = useState<VPNAccountLease[]>([]);
+  const [showCreateVPN, setShowCreateVPN] = useState(false);
+  const [vpnLeaseId, setVpnLeaseId] = useState('');
+  const [vpnLocations, setVpnLocations] = useState<VPNLocation[]>([]);
+  const [vpnLocFilter, setVpnLocFilter] = useState('');
+  const [vpnLocKey, setVpnLocKey] = useState('');
+  const [vpnCount, setVpnCount] = useState(1);
+  const [vpnProto, setVpnProto] = useState('mixed');
+  const [vpnUser, setVpnUser] = useState('vpn');
+  const [vpnPass, setVpnPass] = useState('');
+  const [vpnAutoRot, setVpnAutoRot] = useState(0);
+  const [vpnLocLoading, setVpnLocLoading] = useState(false);
 
   // DNS assignment
   const [dnsDomainId, setDnsDomainId] = useState('');
@@ -98,6 +121,10 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
       setMaxProxies(n.max_proxies);
       setEditName(n.name);
       setEditTags((n.tags || []).join(', '));
+      if (n.node_kind === 'vpn') {
+        const ls = await apiFetch<VPNAccountLease[]>(`/api/v1/nodes/${nodeId}/vpn/leases`).catch(() => [] as VPNAccountLease[]);
+        setVpnLeases(ls);
+      }
     } catch (err) {
       setMsg({ type: 'err', text: err instanceof Error ? err.message : 'Lỗi tải dữ liệu' });
     }
@@ -106,6 +133,70 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   useEffect(() => {
     void loadAll();
   }, [nodeId]);
+
+  useEffect(() => {
+    if (node?.node_kind !== 'vpn') return;
+    const t = setInterval(() => void loadAll(), 5000);
+    return () => clearInterval(t);
+  }, [node?.node_kind, nodeId]);
+
+  const loadLocationsForLease = async (leaseId: string, leasesList: VPNAccountLease[] = vpnLeases) => {
+    const lease = leasesList.find((l) => l.id === leaseId);
+    if (!lease) {
+      setVpnLocations([]);
+      setVpnLocKey('');
+      return;
+    }
+    setVpnLocLoading(true);
+    try {
+      const locs = await apiFetch<VPNLocation[]>(`/api/v1/vpn/accounts/${lease.account_id}/locations`);
+      setVpnLocations(locs);
+      setVpnLocKey(locs[0]?.key || '');
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Không tải được danh sách vị trí VPN');
+      setVpnLocations([]);
+    } finally {
+      setVpnLocLoading(false);
+    }
+  };
+
+  const openCreateVPNModal = () => {
+    const firstLease = vpnLeases[0]?.id || '';
+    setVpnLeaseId(firstLease);
+    setVpnLocFilter('');
+    setVpnCount(1);
+    setShowCreateVPN(true);
+    if (firstLease) {
+      void loadLocationsForLease(firstLease, vpnLeases);
+    }
+  };
+
+  const handleCreateVPN = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!vpnLeaseId || !vpnLocKey) return;
+    setBusy(true);
+    try {
+      await apiFetch(`/api/v1/nodes/${nodeId}/vpn/proxies`, {
+        method: 'POST',
+        body: {
+          lease_id: vpnLeaseId,
+          location_key: vpnLocKey,
+          count: Number(vpnCount),
+          protocol: vpnProto,
+          username: vpnUser.trim(),
+          password: vpnPass,
+          auto_rotate_min: Number(vpnAutoRot),
+        },
+      });
+      setShowCreateVPN(false);
+      notify('ok', `Đã khởi tạo ${vpnCount} VPN proxy (đang kết nối sing-box & xác minh Exit IP)...`);
+      await loadAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Tạo VPN proxy thất bại');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const notify = (type: 'ok' | 'err', text: string) => {
     setMsg({ type, text });
@@ -143,14 +234,24 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   const handleRotate = async (ports: number[], all = false, force = false) => {
     setBusy(true);
     try {
-      const res = await apiFetch<{ results: { port: number; error?: string }[] }>(`/api/v1/nodes/${nodeId}/proxies/rotate`, {
-        method: 'POST',
-        body: { ports, all, force, reason: 'hub-ui' },
-      });
-      const okCount = res.results.filter((r) => !r.error).length;
-      notify('ok', `Đã xoay IPv6 thành công cho ${okCount}/${res.results.length} port (<5ms, 0 ảnh hưởng port khác)`);
-      setSelectedPorts([]);
-      await loadAll();
+      const res = await apiFetch<{ results?: { port: number; error?: string }[] } & Partial<AsyncRotateResponse>>(
+        `/api/v1/nodes/${nodeId}/proxies/rotate`,
+        {
+          method: 'POST',
+          body: { ports, all, force, reason: 'hub-ui' },
+        }
+      );
+      if (res.accepted) {
+        notify('ok', res.message || `Đã gửi lệnh xoay nền VPN cho ${res.ports?.length ?? 0} port (đang cập nhật Exit IP...)`);
+        setSelectedPorts([]);
+        window.setTimeout(() => void loadAll(), 2000);
+      } else {
+        const list = res.results || [];
+        const okCount = list.filter((r) => !r.error).length;
+        notify('ok', `Đã xoay IPv6 thành công cho ${okCount}/${list.length} port (<5ms, 0 ảnh hưởng port khác)`);
+        setSelectedPorts([]);
+        await loadAll();
+      }
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Xoay IP thất bại');
     } finally {
@@ -405,6 +506,36 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
     return <div className="text-slate-400">Đang tải thông tin Node...</div>;
   }
 
+  const isVPN = node.node_kind === 'vpn';
+
+  const vpnStateBadge = (state?: string) => {
+    switch (state) {
+      case 'online':
+        return <span className="rounded bg-emerald-500/15 border border-emerald-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 uppercase">online</span>;
+      case 'connecting':
+      case 'verifying':
+      case 'queued':
+        return <span className="rounded bg-sky-500/15 border border-sky-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300 uppercase animate-pulse">{state}</span>;
+      case 'retrying':
+        return <span className="rounded bg-amber-500/15 border border-amber-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 uppercase">retrying</span>;
+      case 'failed':
+        return <span className="rounded bg-rose-500/15 border border-rose-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-rose-300 uppercase">failed</span>;
+      default:
+        return <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400 uppercase">{state || 'starting'}</span>;
+    }
+  };
+
+  const filteredVpnLocs = vpnLocations.filter((loc) => {
+    if (!vpnLocFilter.trim()) return true;
+    const q = vpnLocFilter.toLowerCase();
+    return (
+      loc.label.toLowerCase().includes(q) ||
+      loc.country.toLowerCase().includes(q) ||
+      loc.city.toLowerCase().includes(q) ||
+      loc.key.toLowerCase().includes(q)
+    );
+  });
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -471,6 +602,15 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                   <Pencil className="h-3.5 w-3.5" />
                 </button>
                 <span
+                  className={`rounded px-2 py-0.5 text-[11px] font-semibold uppercase ${
+                    isVPN
+                      ? 'bg-violet-500/15 text-violet-300 border border-violet-500/30'
+                      : 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
+                  }`}
+                >
+                  {isVPN ? 'VPN Geo-IPv4' : 'IPv6'}
+                </span>
+                <span
                   className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${
                     node.online
                       ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
@@ -487,7 +627,9 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
               </div>
             )}
             <p className="text-xs text-slate-400 font-mono mt-0.5">
-              ID: {node.id} · Driver: {node.driver} · IPv4: {node.ipv4_public || '—'} · Subnet: {node.ipv6_subnet || '—'} · Rev: #{node.last_applied_rev}
+              ID: {node.id} · Driver: {node.driver}
+              {isVPN ? ` (${node.singbox_version || '1.14.x'})` : ''} · IPv4: {node.ipv4_public || '—'}
+              {!isVPN ? ` · Subnet: ${node.ipv6_subnet || '—'}` : ` · Leases: ${vpnLeases.length}`} · Rev: #{node.last_applied_rev}
             </p>
           </div>
         </div>
@@ -675,20 +817,22 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
               >
                 <RotateCw className="h-3.5 w-3.5" /> Xoay {selectedPorts.length} port
               </button>
-              <select
-                value=""
-                disabled={!node.online || busy}
-                onChange={(e) => {
-                  if (e.target.value) void handleBulkEgressMode(selectedPorts, e.target.value);
-                }}
-                className="rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-2 text-xs font-semibold text-indigo-200 disabled:opacity-40 cursor-pointer"
-              >
-                <option value="">Đổi mode ({selectedPorts.length})...</option>
-                <option value="64">-64 (IPv6 → IPv4)</option>
-                <option value="6">-6 (IPv6 thuần)</option>
-                <option value="4">-4 (IPv4 thuần)</option>
-                <option value="46">-46 (IPv4 → IPv6)</option>
-              </select>
+              {!isVPN && (
+                <select
+                  value=""
+                  disabled={!node.online || busy}
+                  onChange={(e) => {
+                    if (e.target.value) void handleBulkEgressMode(selectedPorts, e.target.value);
+                  }}
+                  className="rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-2 text-xs font-semibold text-indigo-200 disabled:opacity-40 cursor-pointer"
+                >
+                  <option value="">Đổi mode ({selectedPorts.length})...</option>
+                  <option value="64">-64 (IPv6 → IPv4)</option>
+                  <option value="6">-6 (IPv6 thuần)</option>
+                  <option value="4">-4 (IPv4 thuần)</option>
+                  <option value="46">-46 (IPv4 → IPv6)</option>
+                </select>
+              )}
               <button
                 onClick={() => void handleDeletePorts(selectedPorts)}
                 disabled={!node.online || busy}
@@ -715,11 +859,11 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
             <RotateCw className="h-3.5 w-3.5" /> Xoay tất cả
           </button>
           <button
-            onClick={() => setShowBulk(true)}
+            onClick={() => (isVPN ? openCreateVPNModal() : setShowBulk(true))}
             disabled={!node.online}
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 px-3.5 py-2 text-xs font-semibold text-white cursor-pointer"
           >
-            <Plus className="h-3.5 w-3.5" /> Tạo Proxy
+            <Plus className="h-3.5 w-3.5" /> {isVPN ? 'Tạo VPN Proxy' : 'Tạo Proxy'}
           </button>
         </div>
       </div>
@@ -784,24 +928,45 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                       {p.username}:{showPass ? p.password || '' : '••••••••'}
                     </td>
                     <td className="px-3 py-2.5 font-mono text-emerald-300">
-                      <div>{p.egress_ip}</div>
-                      <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-500">
-                        <select
-                          value={getProxyEgressMode(p)}
-                          disabled={!node.online || busy}
-                          onChange={(e) => void handleChangeProxyEgressMode(p.port, e.target.value)}
-                          title="Đổi chế độ egress (-64, -6, -4, -46)"
-                          className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-300 disabled:opacity-50 cursor-pointer"
-                        >
-                          <option value="64">-64</option>
-                          <option value="6">-6</option>
-                          <option value="4">-4</option>
-                          <option value="46">-46</option>
-                        </select>
-                        <span>
-                          {p.egress_family} · gen #{p.generation}
-                        </span>
-                      </div>
+                      {isVPN || p.backend === 'vpn' ? (
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-1.5">
+                            {vpnStateBadge(p.vpn_state)}
+                            <span>{p.exit_ip || p.egress_ip || '(đang xác minh...)'}</span>
+                            {p.exit_country && <span className="rounded bg-slate-800 px-1 text-[10px] text-amber-300">{p.exit_country}</span>}
+                            {p.latency_ms ? <span className="text-[10px] text-slate-400">{p.latency_ms}ms</span> : null}
+                          </div>
+                          <div className="text-[10px] text-slate-400">
+                            {p.vpn_provider?.toUpperCase()} · {p.vpn_location || '—'} · gen #{p.generation}
+                          </div>
+                          {p.last_error && (
+                            <div className="text-[10px] text-rose-400 font-sans truncate max-w-xs" title={p.last_error}>
+                              {p.last_error}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <>
+                          <div>{p.egress_ip}</div>
+                          <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-500">
+                            <select
+                              value={getProxyEgressMode(p)}
+                              disabled={!node.online || busy}
+                              onChange={(e) => void handleChangeProxyEgressMode(p.port, e.target.value)}
+                              title="Đổi chế độ egress (-64, -6, -4, -46)"
+                              className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-300 disabled:opacity-50 cursor-pointer"
+                            >
+                              <option value="64">-64</option>
+                              <option value="6">-6</option>
+                              <option value="4">-4</option>
+                              <option value="46">-46</option>
+                            </select>
+                            <span>
+                              {p.egress_family} · gen #{p.generation}
+                            </span>
+                          </div>
+                        </>
+                      )}
                     </td>
                     <td className="px-3 py-2.5 text-slate-300">
                       {p.active_conns} conn · ↓{formatBytes(p.bytes_out)} ↑{formatBytes(p.bytes_in)}
@@ -1017,13 +1182,165 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         </div>
       )}
 
+      {/* Create VPN Proxy Modal */}
+      {showCreateVPN && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl space-y-4">
+            <h3 className="text-lg font-bold text-white">Tạo VPN Geo-IPv4 Proxy trên {node.name}</h3>
+            {vpnLeases.length === 0 ? (
+              <div className="space-y-4">
+                <p className="text-sm text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg p-3">
+                  VPN Node này chưa được cấp Lease nào. Hãy vào mục <strong>Tài khoản VPN</strong> ở menu trái để thêm tài khoản NordVPN / file <code>.conf/.ovpn</code> và bấm <strong>Cấp Lease</strong> cho node này.
+                </p>
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setShowCreateVPN(false)}
+                    className="rounded-lg bg-slate-800 px-4 py-2 text-xs text-white cursor-pointer"
+                  >
+                    Đóng
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <form onSubmit={handleCreateVPN} className="space-y-3">
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">VPN Lease đã cấp cho Node *</label>
+                  <select
+                    required
+                    value={vpnLeaseId}
+                    onChange={(e) => {
+                      setVpnLeaseId(e.target.value);
+                      void loadLocationsForLease(e.target.value);
+                    }}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  >
+                    {vpnLeases.map((l) => (
+                      <option key={l.id} value={l.id}>
+                        {l.account_name} ({l.provider.toUpperCase()}) · budget {l.seat_budget} seats · partition #{l.partition_index + 1}/{l.partition_total}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">
+                    Vị trí / Quốc gia Exit IP {vpnLocLoading ? '(đang tải...)' : `(${filteredVpnLocs.length} vị trí)`} *
+                  </label>
+                  {vpnLocations.length > 5 && (
+                    <input
+                      type="text"
+                      placeholder="Lọc quốc gia / thành phố (vd: US, Singapore, Japan...)"
+                      value={vpnLocFilter}
+                      onChange={(e) => setVpnLocFilter(e.target.value)}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white mb-1.5"
+                    />
+                  )}
+                  <select
+                    required
+                    value={vpnLocKey}
+                    onChange={(e) => setVpnLocKey(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  >
+                    {filteredVpnLocs.map((loc) => (
+                      <option key={loc.key} value={loc.key}>
+                        [{loc.country}] {loc.label} ({loc.server_count} server){loc.virtual ? ' [Virtual]' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Số lượng cổng</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={Math.max(1, node.max_proxies - node.proxy_count)}
+                      value={vpnCount}
+                      onChange={(e) => setVpnCount(Number(e.target.value))}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Giao thức</label>
+                    <select
+                      value={vpnProto}
+                      onChange={(e) => setVpnProto(e.target.value)}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                    >
+                      <option value="mixed">Mixed (SOCKS5 + HTTP + SOCKS4)</option>
+                      <option value="socks5">SOCKS5</option>
+                      <option value="http">HTTP/HTTPS</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Tiền tố Username</label>
+                    <input
+                      type="text"
+                      value={vpnUser}
+                      onChange={(e) => setVpnUser(e.target.value)}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Mật khẩu (trống = tự sinh)</label>
+                    <input
+                      type="text"
+                      value={vpnPass}
+                      onChange={(e) => setVpnPass(e.target.value)}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Tự xoay server VPN định kỳ (phút, 0 = tắt)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={vpnAutoRot}
+                    onChange={(e) => setVpnAutoRot(Number(e.target.value))}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  />
+                </div>
+
+                <div className="text-[11px] text-slate-400 bg-slate-950/60 border border-slate-800 rounded-lg p-2.5">
+                  Lưu ý v1: Proxy VPN hỗ trợ <strong>TCP-only</strong> (HTTP/HTTPS & SOCKS5 CONNECT) và tự chống rò DNS (ATYP=0x03) + Kill-Switch tuyệt đối.
+                </div>
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowCreateVPN(false)}
+                    className="rounded-lg border border-slate-700 px-4 py-2 text-xs text-slate-300 cursor-pointer"
+                  >
+                    Hủy
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={busy || !vpnLocKey}
+                    className="rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
+                  >
+                    {busy ? 'Đang khởi tạo...' : 'Tạo VPN Proxy'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Quick Rotate Link Modal */}
       {rotateLinkInfo && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
           <div className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4">
             <h3 className="text-lg font-bold text-white">Quick Rotate Link — Port {rotateLinkInfo.port}</h3>
             <p className="text-xs text-slate-400">
-              Token 128-bit (Hub chỉ lưu SHA-256), cooldown 15s, chống bot preview, phản hồi không lộ mật khẩu.
+              Token 128-bit (Hub chỉ lưu SHA-256), cooldown {isVPN ? '45s (xoay nền 202 Accepted)' : '15s'}, chống bot preview, phản hồi không lộ mật khẩu.
             </p>
             <div>
               <div className="text-xs text-slate-400 mb-1">GET Link (kèm ?go=1):</div>

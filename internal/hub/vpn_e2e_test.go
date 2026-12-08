@@ -1,0 +1,696 @@
+package hub_test
+
+import (
+	"bufio"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"v6node/internal/agent"
+	"v6node/internal/hub"
+	"v6node/internal/model"
+	"v6node/internal/proxyengine"
+	"v6node/internal/vpnbackend"
+	"v6node/internal/vpnbackend/providers/nordvpn"
+)
+
+// fakeSingBoxRunner simulates unmodified sing-box 1.14.2 child processes in-process
+// with real loopback SOCKS5 listeners enforcing per-process random auth (M2) and C4 invariants.
+type fakeSingBoxRunner struct {
+	mu             sync.Mutex
+	serverToExitIP map[string]string
+	active         int
+	peakActive     int
+	totalStarted   int
+}
+
+type fakeSingBoxProc struct {
+	ln       net.Listener
+	doneCh   chan error
+	stopOnce sync.Once
+	onStop   func()
+}
+
+func (p *fakeSingBoxProc) PID() int           { return 4242 }
+func (p *fakeSingBoxProc) Wait() <-chan error { return p.doneCh }
+func (p *fakeSingBoxProc) Logs() []string     { return []string{"sing-box mock started"} }
+func (p *fakeSingBoxProc) Stop() error {
+	p.stopOnce.Do(func() {
+		_ = p.ln.Close()
+		if p.onStop != nil {
+			p.onStop()
+		}
+		close(p.doneCh)
+	})
+	return nil
+}
+
+func (r *fakeSingBoxRunner) Start(ctx context.Context, configJSON []byte) (vpnbackend.TunnelProcess, error) {
+	// Strictly validate C4/M1/M2/M5 invariants on every generated config
+	if err := vpnbackend.AssertConfigInvariants(configJSON); err != nil {
+		return nil, fmt.Errorf("config invariants failed: %w", err)
+	}
+
+	var parsed struct {
+		Inbounds []struct {
+			Listen     string `json:"listen"`
+			ListenPort int    `json:"listen_port"`
+			Users      []struct {
+				Username string `json:"username"`
+				Password string `json:"password"`
+			} `json:"users"`
+		} `json:"inbounds"`
+		Endpoints []struct {
+			Peers []struct {
+				Address string `json:"address"`
+			} `json:"peers"`
+			Server string `json:"server"`
+		} `json:"endpoints"`
+	}
+	if err := json.Unmarshal(configJSON, &parsed); err != nil {
+		return nil, err
+	}
+	inb := parsed.Inbounds[0]
+	wantUser := inb.Users[0].Username
+	wantPass := inb.Users[0].Password
+
+	srvIP := ""
+	if len(parsed.Endpoints) > 0 {
+		if len(parsed.Endpoints[0].Peers) > 0 {
+			srvIP = parsed.Endpoints[0].Peers[0].Address
+		} else {
+			srvIP = parsed.Endpoints[0].Server
+		}
+	}
+
+	r.mu.Lock()
+	exitIP := r.serverToExitIP[srvIP]
+	if exitIP == "" {
+		exitIP = "203.0.113.99"
+	}
+	r.active++
+	r.totalStarted++
+	if r.active > r.peakActive {
+		r.peakActive = r.active
+	}
+	r.mu.Unlock()
+
+	ln, err := net.Listen("tcp4", net.JoinHostPort(inb.Listen, strconv.Itoa(inb.ListenPort)))
+	if err != nil {
+		r.mu.Lock()
+		r.active--
+		r.mu.Unlock()
+		return nil, err
+	}
+
+	proc := &fakeSingBoxProc{
+		ln:     ln,
+		doneCh: make(chan error, 1),
+		onStop: func() {
+			r.mu.Lock()
+			r.active--
+			r.mu.Unlock()
+		},
+	}
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go serveFakeSingBoxSOCKS5(c, wantUser, wantPass, exitIP)
+		}
+	}()
+	return proc, nil
+}
+
+func (r *fakeSingBoxRunner) Stats() (active, peak, started int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.active, r.peakActive, r.totalStarted
+}
+
+func (r *fakeSingBoxRunner) ResetPeak() {
+	r.mu.Lock()
+	r.peakActive = r.active
+	r.mu.Unlock()
+}
+
+func serveFakeSingBoxSOCKS5(c net.Conn, wantUser, wantPass, exitIP string) {
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+
+	var hdr [2]byte
+	if _, err := io.ReadFull(c, hdr[:]); err != nil || hdr[0] != 0x05 {
+		return
+	}
+	methods := make([]byte, hdr[1])
+	if _, err := io.ReadFull(c, methods); err != nil {
+		return
+	}
+	_, _ = c.Write([]byte{0x05, 0x02})
+
+	// RFC 1929 auth
+	var authHdr [2]byte
+	if _, err := io.ReadFull(c, authHdr[:]); err != nil || authHdr[0] != 0x01 {
+		return
+	}
+	uBytes := make([]byte, authHdr[1])
+	if _, err := io.ReadFull(c, uBytes); err != nil {
+		return
+	}
+	var pLen [1]byte
+	if _, err := io.ReadFull(c, pLen[:]); err != nil {
+		return
+	}
+	pBytes := make([]byte, pLen[0])
+	if _, err := io.ReadFull(c, pBytes); err != nil {
+		return
+	}
+	if string(uBytes) != wantUser || string(pBytes) != wantPass {
+		_, _ = c.Write([]byte{0x01, 0x01})
+		return
+	}
+	_, _ = c.Write([]byte{0x01, 0x00})
+
+	// SOCKS5 CONNECT request
+	var req [4]byte
+	if _, err := io.ReadFull(c, req[:]); err != nil || req[1] != 0x01 {
+		return
+	}
+	var targetHost string
+	switch req[3] {
+	case 0x03:
+		var lb [1]byte
+		if _, err := io.ReadFull(c, lb[:]); err != nil {
+			return
+		}
+		hb := make([]byte, lb[0])
+		if _, err := io.ReadFull(c, hb); err != nil {
+			return
+		}
+		targetHost = string(hb)
+	case 0x01:
+		var ip [4]byte
+		if _, err := io.ReadFull(c, ip[:]); err != nil {
+			return
+		}
+		targetHost = net.IP(ip[:]).String()
+	default:
+		return
+	}
+	var pb [2]byte
+	if _, err := io.ReadFull(c, pb[:]); err != nil {
+		return
+	}
+
+	// Succeed CONNECT
+	_, _ = c.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80})
+
+	// Serve mock HTTP response inside the tunnel (echo IP or generate_204 or target payload)
+	br := bufio.NewReader(c)
+	httpReq, err := http.ReadRequest(br)
+	if err != nil {
+		return
+	}
+	if strings.Contains(httpReq.URL.Path, "generate_204") {
+		_, _ = io.WriteString(c, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		return
+	}
+	body := fmt.Sprintf(`{"ip":"%s","country_iso":"US","host":"%s"}`, exitIP, targetHost)
+	_, _ = fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+}
+
+func TestHubVPNNodeE2ELifecycle(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 1. Mock NordVPN APIs (credentials token exchange + server list)
+	nordPrivKey := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	srvPub1 := base64.StdEncoding.EncodeToString([]byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+	srvPub2 := base64.StdEncoding.EncodeToString([]byte("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+	srvPub3 := base64.StdEncoding.EncodeToString([]byte("cccccccccccccccccccccccccccccccc"))
+
+	var tokenExchangeCalls atomic.Int32
+	nordMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/credentials":
+			tokenExchangeCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"nordlynx_private_key":"%s"}`, nordPrivKey)
+		case "/services":
+			w.Header().Set("Content-Type", "application/json")
+			exp := time.Now().UTC().Add(365 * 24 * time.Hour).Format("2006-01-02 15:04:05")
+			_, _ = fmt.Fprintf(w, `[{"expires_at":"%s","service":{"identifier":"vpn"}}]`, exp)
+		case "/servers":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `[
+				{"hostname":"us101.nordvpn.com","station":"198.51.100.11","load":10,"status":"online","groups":[{"id":11}],
+				 "locations":[{"country":{"id":228,"code":"US","name":"United States","city":{"id":1,"name":"New York"}}}],
+				 "technologies":[{"identifier":"wireguard_udp","pivot":{"status":"online"},"metadata":[{"name":"public_key","value":"%s"}]}]},
+				{"hostname":"us102.nordvpn.com","station":"198.51.100.12","load":15,"status":"online","groups":[{"id":11}],
+				 "locations":[{"country":{"id":228,"code":"US","name":"United States","city":{"id":1,"name":"New York"}}}],
+				 "technologies":[{"identifier":"wireguard_udp","pivot":{"status":"online"},"metadata":[{"name":"public_key","value":"%s"}]}]},
+				{"hostname":"us103.nordvpn.com","station":"198.51.100.13","load":20,"status":"online","groups":[{"id":11}],
+				 "locations":[{"country":{"id":228,"code":"US","name":"United States","city":{"id":1,"name":"New York"}}}],
+				 "technologies":[{"identifier":"wireguard_udp","pivot":{"status":"online"},"metadata":[{"name":"public_key","value":"%s"}]}]}
+			]`, srvPub1, srvPub2, srvPub3)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer nordMock.Close()
+
+	// 2. Start Central Hub
+	hubDir := t.TempDir()
+	hubNordCat := nordvpn.NewCatalog(filepath.Join(hubDir, "nord-cache.json"), nordMock.Client())
+	hubNordCat.SetServersURL(nordMock.URL + "/servers")
+
+	hubSvc, err := hub.NewService(hub.Config{
+		DataDir:          hubDir,
+		MasterKeyPath:    filepath.Join(hubDir, "master.key"),
+		AdminUser:        "admin",
+		AdminPass:        "AdminVPN123!",
+		QuickRotateCD:    15 * time.Second,
+		VPNQuickRotateCD: 45 * time.Second,
+		NordCatalog:      hubNordCat,
+		NordCredURL:      nordMock.URL + "/credentials",
+		NordSvcURL:       nordMock.URL + "/services",
+	})
+	if err != nil {
+		t.Fatalf("NewService hub: %v", err)
+	}
+	defer hubSvc.Close()
+
+	ts := httptest.NewServer(hubSvc.Handler())
+	defer ts.Close()
+	cli := ts.Client()
+
+	// Admin login
+	resp, raw := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/auth/login", "", nil, "", map[string]string{
+		"username": "admin",
+		"password": "AdminVPN123!",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("login failed: %d %s", resp.StatusCode, string(raw))
+	}
+	var sessCookie *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == "v6node_session" {
+			sessCookie = c
+		}
+	}
+	var loginBody struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	_ = json.Unmarshal(raw, &loginBody)
+	csrf := loginBody.CSRFToken
+
+	// 3. Create BOTH an IPv6 node and a VPN node sharing the EXACT SAME machine_id (same VPS!)
+	sharedMachineID := "shared-vps-machine-id-001"
+	ipv6Dir := t.TempDir()
+	vpnDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(ipv6Dir, "machine-id"), []byte(sharedMachineID), 0o600)
+	_ = os.WriteFile(filepath.Join(vpnDir, "machine-id"), []byte(sharedMachineID), 0o600)
+
+	// Issue IPv6 enroll token + VPN enroll token
+	_, rawV6Tok := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/enroll-token", "", sessCookie, csrf, map[string]any{
+		"name":        "vps-dual-ipv6",
+		"node_kind":   "ipv6",
+		"port_start":  60500,
+		"max_proxies": 20,
+	})
+	var v6TokResp struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(rawV6Tok, &v6TokResp)
+
+	respVPNTok, rawVPNTok := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/enroll-token", "", sessCookie, csrf, map[string]any{
+		"name":        "vps-dual-vpn",
+		"node_kind":   "vpn",
+		"port_start":  61500,
+		"max_proxies": 10,
+	})
+	if respVPNTok.StatusCode != http.StatusCreated {
+		t.Fatalf("vpn enroll token failed: %d %s", respVPNTok.StatusCode, string(rawVPNTok))
+	}
+	var vpnTokResp struct {
+		Token    string `json:"token"`
+		OneLiner string `json:"one_liner"`
+	}
+	_ = json.Unmarshal(rawVPNTok, &vpnTokResp)
+	if !strings.Contains(vpnTokResp.OneLiner, "VPN_ONLY=1") {
+		t.Fatalf("expected VPN_ONLY=1 in vpn one-liner, got %s", vpnTokResp.OneLiner)
+	}
+
+	// Start IPv6 Node
+	v6Agent, err := agent.NewService(ctx, agent.Config{
+		DataDir:    ipv6Dir,
+		DriverMode: model.DriverMock,
+		IPv6Subnet: "2001:db8:42::/64",
+		ListenHost: "127.0.0.1",
+		PortStart:  60500,
+		MaxProxies: 20,
+	})
+	if err != nil {
+		t.Fatalf("NewService ipv6: %v", err)
+	}
+	defer v6Agent.Close()
+	if err := v6Agent.Start(ctx); err != nil {
+		t.Fatalf("start ipv6: %v", err)
+	}
+	v6Enr, err := v6Agent.Enroll(ctx, ts.URL, v6TokResp.Token)
+	if err != nil {
+		t.Fatalf("enroll ipv6: %v", err)
+	}
+
+	// Start VPN Node with fake sing-box runner + offline-resilient Prober
+	fakeRunner := &fakeSingBoxRunner{
+		serverToExitIP: map[string]string{
+			"198.51.100.11": "203.0.113.11",
+			"198.51.100.12": "203.0.113.12",
+			"198.51.100.13": "203.0.113.13",
+		},
+	}
+	nodeSSRF := proxyengine.NewSSRFGuard(true)
+	prober := vpnbackend.NewProber(nodeSSRF)
+	// Simulate H5 offline fallback: HTTP plain to example domain handled inside fake sing-box tunnel
+	prober.Connectivity = "http://connectivity.example.com/generate_204"
+	prober.FallbackEchos = []string{"http://ipify.example.com/json"}
+
+	nodeNordCat := nordvpn.NewCatalog(filepath.Join(vpnDir, "nord-cache.json"), nordMock.Client())
+	nodeNordCat.SetServersURL(nordMock.URL + "/servers")
+
+	vpnAgent, err := agent.NewVPNService(ctx, agent.VPNConfig{
+		DataDir:          vpnDir,
+		ListenHost:       "127.0.0.1",
+		PortStart:        61500,
+		MaxProxies:       10,
+		GraceDrainSec:    1,
+		ProcessRunner:    fakeRunner,
+		Prober:           prober,
+		NordCatalog:      nodeNordCat,
+		StartQueue:       vpnbackend.NewStartQueue(3, 0, 0),
+		HealthInterval:   5 * time.Second,
+		StartupTimeout:   5 * time.Second,
+		MemAvailFn:       func() int64 { return 512 },
+		SkipVersionCheck: true,
+	})
+	if err != nil {
+		t.Fatalf("NewVPNService: %v", err)
+	}
+	defer vpnAgent.Close()
+	if err := vpnAgent.Start(ctx); err != nil {
+		t.Fatalf("start vpn agent: %v", err)
+	}
+	vpnEnr, err := vpnAgent.Enroll(ctx, ts.URL, vpnTokResp.Token)
+	if err != nil {
+		t.Fatalf("enroll vpn: %v", err)
+	}
+
+	// Wait until BOTH nodes are online simultaneously with the same machine_id!
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if hubSvc.Broker().IsOnline(v6Enr.NodeID) && hubSvc.Broker().IsOnline(vpnEnr.NodeID) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !hubSvc.Broker().IsOnline(v6Enr.NodeID) || !hubSvc.Broker().IsOnline(vpnEnr.NodeID) {
+		t.Fatalf("expected BOTH ipv6 and vpn nodes online on same machine_id (v6=%v, vpn=%v)",
+			hubSvc.Broker().IsOnline(v6Enr.NodeID), hubSvc.Broker().IsOnline(vpnEnr.NodeID))
+	}
+
+	// 4. Create NordVPN account via 64-hex access token (exchanged ONCE at Hub & discarded — C2/M7)
+	token64 := strings.Repeat("a1", 32)
+	respAcc, rawAcc := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/vpn/accounts", "", sessCookie, csrf, map[string]any{
+		"name":            "nord-prod-1",
+		"provider":        "nordvpn",
+		"label":           "Team Nord",
+		"max_concurrent":  2,
+		"nord_credential": token64,
+	})
+	if respAcc.StatusCode != http.StatusCreated {
+		t.Fatalf("create nordvpn account failed: %d %s", respAcc.StatusCode, string(rawAcc))
+	}
+	var nordAcc model.VPNAccount
+	_ = json.Unmarshal(rawAcc, &nordAcc)
+	if tokenExchangeCalls.Load() != 1 {
+		t.Fatalf("expected 1 Nord token exchange call, got %d", tokenExchangeCalls.Load())
+	}
+
+	// Also verify file (.conf) account creation works
+	wgConf := fmt.Sprintf("[Interface]\nPrivateKey = %s\nAddress = 10.7.0.2/32\n[Peer]\nPublicKey = %s\nEndpoint = 198.51.100.55:51820\nAllowedIPs = 0.0.0.0/0\n",
+		nordPrivKey, srvPub1)
+	respFileAcc, rawFileAcc := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/vpn/accounts", "", sessCookie, csrf, map[string]any{
+		"name":           "custom-wg-1",
+		"provider":       "file",
+		"max_concurrent": 1,
+		"config_content": wgConf,
+		"country":        "SG",
+		"city":           "Singapore",
+	})
+	if respFileAcc.StatusCode != http.StatusCreated {
+		t.Fatalf("create file account failed: %d %s", respFileAcc.StatusCode, string(rawFileAcc))
+	}
+
+	// 5. Lease validation: assigning VPN lease to IPv6 node MUST fail; exceeding max_concurrent MUST fail
+	respBadNode, _ := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/vpn/accounts/"+nordAcc.ID+"/leases", "", sessCookie, csrf, map[string]any{
+		"node_id":     v6Enr.NodeID,
+		"seat_budget": 1,
+	})
+	if respBadNode.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 assigning VPN lease to IPv6 node, got %d", respBadNode.StatusCode)
+	}
+	respOverSeat, _ := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/vpn/accounts/"+nordAcc.ID+"/leases", "", sessCookie, csrf, map[string]any{
+		"node_id":     vpnEnr.NodeID,
+		"seat_budget": 3, // exceeds max_concurrent=2
+	})
+	if respOverSeat.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 exceeding max_concurrent, got %d", respOverSeat.StatusCode)
+	}
+
+	// Assign valid lease (seat_budget=2) -> synced over yamux immediately to VPN node
+	respLease, rawLease := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/vpn/accounts/"+nordAcc.ID+"/leases", "", sessCookie, csrf, map[string]any{
+		"node_id":     vpnEnr.NodeID,
+		"seat_budget": 2,
+	})
+	if respLease.StatusCode != http.StatusCreated {
+		t.Fatalf("assign lease failed: %d %s", respLease.StatusCode, string(rawLease))
+	}
+	var lease model.VPNAccountLease
+	_ = json.Unmarshal(rawLease, &lease)
+
+	// Verify locations endpoint returns US New York with 3 servers
+	respLocs, rawLocs := doJSON(t, cli, http.MethodGet, ts.URL+"/api/v1/vpn/accounts/"+nordAcc.ID+"/locations", "", sessCookie, "", nil)
+	if respLocs.StatusCode != http.StatusOK {
+		t.Fatalf("get locations failed: %d %s", respLocs.StatusCode, string(rawLocs))
+	}
+	var locs []model.VPNLocation
+	_ = json.Unmarshal(rawLocs, &locs)
+	if len(locs) != 1 || locs[0].Key != "nordvpn:US-NEW-YORK" || locs[0].ServerCount != 3 {
+		t.Fatalf("unexpected locations: %+v", locs)
+	}
+
+	// 6. Create 1 VPN Proxy on port 61500
+	respCr, rawCr := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+vpnEnr.NodeID+"/vpn/proxies", "", sessCookie, csrf, model.CreateVPNProxyRequest{
+		Port:        61500,
+		Protocol:    model.ProtoMixed,
+		Username:    "client1",
+		Password:    "pass1234",
+		LeaseID:     lease.ID,
+		LocationKey: locs[0].Key,
+	})
+	if respCr.StatusCode != http.StatusCreated {
+		t.Fatalf("create vpn proxy failed: %d %s", respCr.StatusCode, string(rawCr))
+	}
+
+	// Wait until Hub sees vpn_state == "online" and exit_ip populated via stats push + mirror sync
+	var p1 model.HubMirrorProxy
+	waitOnline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(waitOnline) {
+		_, prRaw := doJSON(t, cli, http.MethodGet, ts.URL+"/api/v1/nodes/"+vpnEnr.NodeID+"/proxies", "", sessCookie, "", nil)
+		var list []model.HubMirrorProxy
+		_ = json.Unmarshal(prRaw, &list)
+		if len(list) == 1 && list[0].VPNState == model.VPNStateOnline && list[0].ExitIP != "" {
+			p1 = list[0]
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if p1.VPNState != model.VPNStateOnline || p1.ExitIP == "" {
+		t.Fatalf("VPN proxy did not reach online state at Hub: %+v", p1)
+	}
+	if p1.ExitCountry != "US" || p1.Backend != model.BackendVPN {
+		t.Fatalf("unexpected VPN proxy metadata: %+v", p1)
+	}
+
+	// 7. End-to-end data plane test: connect as a real HTTP proxy client to 127.0.0.1:61500 -> flows via ChainDialer -> fake sing-box!
+	proxyConn, err := net.DialTimeout("tcp4", "127.0.0.1:61500", 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial vpn proxy port 61500: %v", err)
+	}
+	authB64 := base64.StdEncoding.EncodeToString([]byte("client1:pass1234"))
+	_, _ = fmt.Fprintf(proxyConn, "GET http://target.example.com/check HTTP/1.1\r\nHost: target.example.com\r\nProxy-Authorization: Basic %s\r\nConnection: close\r\n\r\n", authB64)
+	_ = proxyConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	proxyResp, _ := io.ReadAll(proxyConn)
+	_ = proxyConn.Close()
+	if !strings.Contains(string(proxyResp), p1.ExitIP) || !strings.Contains(string(proxyResp), `"host":"target.example.com"`) {
+		t.Fatalf("expected tunneled response with exit IP %s and unresolved ATYP=0x03 host, got: %s", p1.ExitIP, string(proxyResp))
+	}
+
+	// 8. Async Rotate (HTTP 202 Accepted — H3) with spare seat = 1 -> Blue/Green make-before-break!
+	fakeRunner.ResetPeak()
+	oldExitIP := p1.ExitIP
+	respRot, rawRot := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+vpnEnr.NodeID+"/proxies/rotate", "", sessCookie, csrf, model.RotateRequest{
+		Ports: []int{61500},
+	})
+	if respRot.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted for VPN rotate, got %d: %s", respRot.StatusCode, string(rawRot))
+	}
+	var asyncRot model.AsyncRotateResponse
+	_ = json.Unmarshal(rawRot, &asyncRot)
+	if !asyncRot.Accepted || asyncRot.Status != "rotating" {
+		t.Fatalf("unexpected async rotate payload: %+v", asyncRot)
+	}
+
+	// Wait for rotation to finish & switch exit IP
+	var p1After model.HubMirrorProxy
+	waitRot := time.Now().Add(5 * time.Second)
+	for time.Now().Before(waitRot) {
+		_, prRaw := doJSON(t, cli, http.MethodGet, ts.URL+"/api/v1/nodes/"+vpnEnr.NodeID+"/proxies", "", sessCookie, "", nil)
+		var list []model.HubMirrorProxy
+		_ = json.Unmarshal(prRaw, &list)
+		if len(list) == 1 && list[0].Generation >= 2 && list[0].ExitIP != "" && list[0].ExitIP != oldExitIP {
+			p1After = list[0]
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if p1After.Generation < 2 || p1After.ExitIP == oldExitIP {
+		t.Fatalf("VPN rotation did not swap exit IP (old=%s, after=%+v)", oldExitIP, p1After)
+	}
+	_, peakBG, _ := fakeRunner.Stats()
+	if peakBG < 2 {
+		t.Fatalf("expected Blue/Green overlap (peak >= 2) when spare seat >= 1, got peak=%d", peakBG)
+	}
+
+	// Wait briefly for grace drain (1s) to stop old blue slot cleanly
+	time.Sleep(1200 * time.Millisecond)
+	activeAfterDrain, _, _ := fakeRunner.Stats()
+	if activeAfterDrain != 1 {
+		t.Fatalf("expected 1 active sing-box process after Blue/Green drain, got %d", activeAfterDrain)
+	}
+
+	// 9. Fill 2nd seat (2/2) -> verify 3rd creation blocked -> verify Stop-Then-Start rotate stays <= 2 seats!
+	respCr2, rawCr2 := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+vpnEnr.NodeID+"/vpn/proxies", "", sessCookie, csrf, model.CreateVPNProxyRequest{
+		Port:        61501,
+		Protocol:    model.ProtoSOCKS5,
+		LeaseID:     lease.ID,
+		LocationKey: locs[0].Key,
+	})
+	if respCr2.StatusCode != http.StatusCreated {
+		t.Fatalf("create 2nd vpn proxy failed: %d %s", respCr2.StatusCode, string(rawCr2))
+	}
+	respCr3, _ := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+vpnEnr.NodeID+"/vpn/proxies", "", sessCookie, csrf, model.CreateVPNProxyRequest{
+		Port:        61502,
+		Protocol:    model.ProtoSOCKS5,
+		LeaseID:     lease.ID,
+		LocationKey: locs[0].Key,
+	})
+	if respCr3.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 enforcing seat_budget=2 on 3rd VPN proxy, got %d", respCr3.StatusCode)
+	}
+
+	// Wait for port 61501 to come online, then reset peak and rotate -> MUST NOT exceed 2 concurrent seats!
+	waitP2 := time.Now().Add(5 * time.Second)
+	for time.Now().Before(waitP2) {
+		a, _, _ := fakeRunner.Stats()
+		if a == 2 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	fakeRunner.ResetPeak()
+	respRot2, _ := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+vpnEnr.NodeID+"/proxies/rotate", "", sessCookie, csrf, model.RotateRequest{
+		Ports: []int{61501},
+	})
+	if respRot2.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 on stop-then-start rotate, got %d", respRot2.StatusCode)
+	}
+	waitRot2 := time.Now().Add(5 * time.Second)
+	for time.Now().Before(waitRot2) {
+		_, prRaw := doJSON(t, cli, http.MethodGet, ts.URL+"/api/v1/nodes/"+vpnEnr.NodeID+"/proxies", "", sessCookie, "", nil)
+		var list []model.HubMirrorProxy
+		_ = json.Unmarshal(prRaw, &list)
+		done := false
+		for _, p := range list {
+			if p.Port == 61501 && p.Generation >= 2 && p.VPNState == model.VPNStateOnline {
+				done = true
+			}
+		}
+		if done {
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	_, peakSTS, _ := fakeRunner.Stats()
+	if peakSTS > 2 {
+		t.Fatalf("seat_budget=2 violated during stop-then-start rotation: peakConcurrent=%d", peakSTS)
+	}
+
+	// 10. Quick Rotate Link on VPN port -> 202 Accepted + 45s cooldown (H3)
+	respQL, rawQL := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+vpnEnr.NodeID+"/proxies/61500/rotate-link", "", sessCookie, csrf, nil)
+	if respQL.StatusCode != http.StatusCreated {
+		t.Fatalf("issue rotate link failed: %d %s", respQL.StatusCode, string(rawQL))
+	}
+	var ql struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(rawQL, &ql)
+
+	rQR1, _ := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/r/"+ql.Token, "", nil, "", nil)
+	if rQR1.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted from VPN Quick Rotate link, got %d", rQR1.StatusCode)
+	}
+	rQR2, _ := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/r/"+ql.Token, "", nil, "", nil)
+	if rQR2.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 cooldown on immediate 2nd VPN Quick Rotate, got %d", rQR2.StatusCode)
+	}
+	retryAfter, _ := strconv.Atoi(rQR2.Header.Get("Retry-After"))
+	if retryAfter < 40 {
+		t.Fatalf("expected ~45s VPN Quick Rotate cooldown, got Retry-After=%d", retryAfter)
+	}
+
+	// 11. Revoke lease -> VPN node automatically stops all sing-box children for that lease!
+	respDelLease, _ := doJSON(t, cli, http.MethodDelete, ts.URL+"/api/v1/vpn/leases/"+lease.ID, "", sessCookie, csrf, nil)
+	if respDelLease.StatusCode != http.StatusOK {
+		t.Fatalf("delete lease failed: %d", respDelLease.StatusCode)
+	}
+	waitStop := time.Now().Add(4 * time.Second)
+	for time.Now().Before(waitStop) {
+		a, _, _ := fakeRunner.Stats()
+		if a == 0 {
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	activeAfterRevoke, _, _ := fakeRunner.Stats()
+	if activeAfterRevoke != 0 {
+		t.Fatalf("expected 0 active sing-box processes after lease revocation, got %d", activeAfterRevoke)
+	}
+}

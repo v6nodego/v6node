@@ -39,6 +39,15 @@ jobs:
       - name: Run Go unit, race & E2E tests
         run: go test -v -race ./...
 
+      - name: Verify sing-box 1.14.2 config invariants (real sing-box check)
+        run: |
+          SB_VER="1.14.2"
+          SB_ASSET="sing-box-${SB_VER}-linux-amd64.tar.gz"
+          curl -fsSL "https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/${SB_ASSET}" -o "/tmp/${SB_ASSET}"
+          echo "a684484d7477d1437282ee411f4d131d0340aaad60a7868841ebd5d87dd8a0c6  /tmp/${SB_ASSET}" | sha256sum -c -
+          tar -xzf "/tmp/${SB_ASSET}" -C /tmp
+          SINGBOX_BIN="/tmp/sing-box-${SB_VER}-linux-amd64/sing-box" go test -v -run TestRealSingBoxCheck ./internal/vpnbackend/...
+
       - name: Run Fuzz smoke tests
         run: |
           go test -fuzz=FuzzParse3ProxyConfig -fuzztime=5s ./internal/netmgr

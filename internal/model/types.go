@@ -8,7 +8,36 @@ import (
 // Protocol versions for Hub <-> Agent yamux tunnel negotiation.
 const (
 	TunnelProtocolMin = 1
-	TunnelProtocolMax = 1
+	TunnelProtocolMax = 2
+)
+
+// Node service kinds (separated systemd units: v6node.service vs v6node-vpn.service).
+const (
+	NodeKindIPv6 = "ipv6"
+	NodeKindVPN  = "vpn"
+)
+
+// Proxy egress backends.
+const (
+	BackendNative = "native"
+	BackendVPN    = "vpn"
+)
+
+// Supported VPN providers (v1).
+const (
+	VPNProviderFile    = "file"
+	VPNProviderNordVPN = "nordvpn"
+)
+
+// VPN tunnel health state machine states.
+const (
+	VPNStateQueued     = "queued"
+	VPNStateConnecting = "connecting"
+	VPNStateVerifying  = "verifying"
+	VPNStateOnline     = "online"
+	VPNStateRetrying   = "retrying"
+	VPNStateFailed     = "failed"
+	VPNStateStopped    = "stopped"
 )
 
 // Supported proxy protocols.
@@ -58,6 +87,7 @@ const (
 // Proxy represents a single proxy listener & egress configuration.
 type Proxy struct {
 	Port          int        `json:"port"`
+	Backend       string     `json:"backend,omitempty"` // native (default) | vpn
 	Protocol      string     `json:"protocol"`
 	Username      string     `json:"username"`
 	Password      string     `json:"password,omitempty"`
@@ -69,6 +99,10 @@ type Proxy struct {
 	AutoRotateMin int        `json:"auto_rotate_min"`
 	Generation    int64      `json:"generation"`
 	Note          string     `json:"note,omitempty"`
+	VPNLeaseID    string     `json:"vpn_lease_id,omitempty"`
+	VPNProvider   string     `json:"vpn_provider,omitempty"`
+	VPNLocation   string     `json:"vpn_location,omitempty"`
+	VPNServerIP   string     `json:"vpn_server_ip,omitempty"`
 	LastRotatedAt *time.Time `json:"last_rotated_at,omitempty"`
 	CreatedAt     time.Time  `json:"created_at"`
 	UpdatedAt     time.Time  `json:"updated_at"`
@@ -111,21 +145,30 @@ type OutboxEvent struct {
 	CreatedAt time.Time       `json:"created_at"`
 }
 
-// ProxyStats holds runtime traffic counters (kept in-memory on Hub).
+// ProxyStats holds runtime traffic counters and VPN health state (kept in-memory on Hub).
 type ProxyStats struct {
-	Port        int       `json:"port"`
-	ActiveConns int64     `json:"active_conns"`
-	TotalConns  int64     `json:"total_conns"`
-	BytesIn     int64     `json:"bytes_in"`
-	BytesOut    int64     `json:"bytes_out"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	Port        int        `json:"port"`
+	ActiveConns int64      `json:"active_conns"`
+	TotalConns  int64      `json:"total_conns"`
+	BytesIn     int64      `json:"bytes_in"`
+	BytesOut    int64      `json:"bytes_out"`
+	VPNState    string     `json:"vpn_state,omitempty"`
+	ExitIP      string     `json:"exit_ip,omitempty"`
+	ExitCountry string     `json:"exit_country,omitempty"`
+	LatencyMs   int64      `json:"latency_ms,omitempty"`
+	LastError   string     `json:"last_error,omitempty"`
+	RetryAt     *time.Time `json:"retry_at,omitempty"`
+	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
 // NodeStatus summarizes a Node's state for CLI and Hub sync.
 type NodeStatus struct {
 	NodeID          string   `json:"node_id"`
+	NodeKind        string   `json:"node_kind,omitempty"` // ipv6 (default) | vpn
+	HostID          string   `json:"host_id,omitempty"`   // shared machine_id for grouping same VPS
 	Name            string   `json:"name"`
 	Driver          string   `json:"driver"`
+	SingBoxVersion  string   `json:"singbox_version,omitempty"`
 	Iface           string   `json:"iface"`
 	IPv4LAN         string   `json:"ipv4_lan"`
 	IPv4Public      string   `json:"ipv4_public"`
@@ -134,6 +177,8 @@ type NodeStatus struct {
 	PrefixLen       int      `json:"prefix_len"`
 	PortStart       int      `json:"port_start"`
 	MaxProxies      int      `json:"max_proxies"`
+	MaxVPNPorts     int      `json:"max_vpn_ports,omitempty"`
+	MemAvailMB      int64    `json:"mem_avail_mb,omitempty"`
 	ActiveProxies   int      `json:"active_proxies"`
 	TotalProxies    int      `json:"total_proxies"`
 	DBEpoch         string   `json:"db_epoch"`
@@ -321,23 +366,25 @@ type TunnelChallenge struct {
 
 // TunnelAuthRequest is signed by the Agent using its Ed25519 private key.
 type TunnelAuthRequest struct {
-	NodeID       string `json:"node_id"`
-	PublicKeyB64 string `json:"public_key_b64"`
-	SignatureB64 string `json:"signature_b64"`
-	MachineID    string `json:"machine_id"`
-	BootID       string `json:"boot_id"`
-	IPv4Public   string `json:"ipv4_public"`
-	ProtocolMin  int    `json:"protocol_min"`
-	ProtocolMax  int    `json:"protocol_max"`
-	SessionEpoch int64  `json:"session_epoch"`
-	DBEpoch      string `json:"db_epoch"`
-	Rev          int64  `json:"rev"`
-	Driver       string `json:"driver"`
-	IPv6Subnet   string `json:"ipv6_subnet"`
-	IPv6Base     string `json:"ipv6_base"`
-	PortStart    int    `json:"port_start"`
-	MaxProxies   int    `json:"max_proxies"`
-	Version      string `json:"version"`
+	NodeID         string `json:"node_id"`
+	NodeKind       string `json:"node_kind,omitempty"`
+	PublicKeyB64   string `json:"public_key_b64"`
+	SignatureB64   string `json:"signature_b64"`
+	MachineID      string `json:"machine_id"`
+	BootID         string `json:"boot_id"`
+	IPv4Public     string `json:"ipv4_public"`
+	ProtocolMin    int    `json:"protocol_min"`
+	ProtocolMax    int    `json:"protocol_max"`
+	SessionEpoch   int64  `json:"session_epoch"`
+	DBEpoch        string `json:"db_epoch"`
+	Rev            int64  `json:"rev"`
+	Driver         string `json:"driver"`
+	SingBoxVersion string `json:"singbox_version,omitempty"`
+	IPv6Subnet     string `json:"ipv6_subnet"`
+	IPv6Base       string `json:"ipv6_base"`
+	PortStart      int    `json:"port_start"`
+	MaxProxies     int    `json:"max_proxies"`
+	Version        string `json:"version"`
 }
 
 // TunnelAuthResponse is returned by Hub after verifying signature and anti-clone checks.
@@ -354,20 +401,22 @@ type TunnelAuthResponse struct {
 
 // EnrollRequest is sent by a new Node to exchange a single-use enroll token for a NodeID.
 type EnrollRequest struct {
-	Token        string `json:"token"`
-	PublicKeyB64 string `json:"public_key_b64"`
-	MachineID    string `json:"machine_id"`
-	BootID       string `json:"boot_id"`
-	IPv4Public   string `json:"ipv4_public"`
-	IPv4LAN      string `json:"ipv4_lan"`
-	Driver       string `json:"driver"`
-	Iface        string `json:"iface"`
-	IPv6Base     string `json:"ipv6_base"`
-	IPv6Subnet   string `json:"ipv6_subnet"`
-	PrefixLen    int    `json:"prefix_len"`
-	PortStart    int    `json:"port_start"`
-	MaxProxies   int    `json:"max_proxies"`
-	Version      string `json:"version"`
+	Token          string `json:"token"`
+	NodeKind       string `json:"node_kind,omitempty"` // ipv6 | vpn
+	PublicKeyB64   string `json:"public_key_b64"`
+	MachineID      string `json:"machine_id"`
+	BootID         string `json:"boot_id"`
+	IPv4Public     string `json:"ipv4_public"`
+	IPv4LAN        string `json:"ipv4_lan"`
+	Driver         string `json:"driver"`
+	SingBoxVersion string `json:"singbox_version,omitempty"`
+	Iface          string `json:"iface"`
+	IPv6Base       string `json:"ipv6_base"`
+	IPv6Subnet     string `json:"ipv6_subnet"`
+	PrefixLen      int    `json:"prefix_len"`
+	PortStart      int    `json:"port_start"`
+	MaxProxies     int    `json:"max_proxies"`
+	Version        string `json:"version"`
 }
 
 // EnrollResponse confirms node enrollment.
@@ -405,12 +454,15 @@ type RestoreNodeResponse struct {
 // HubNode represents a managed VPS Node stored in the Central Hub DB.
 type HubNode struct {
 	ID              string     `json:"id"`
+	NodeKind        string     `json:"node_kind"` // ipv6 | vpn
+	HostID          string     `json:"host_id,omitempty"`
 	Name            string     `json:"name"`
 	Tags            []string   `json:"tags"`
 	PublicKeyB64    string     `json:"public_key_b64,omitempty"`
 	MachineID       string     `json:"machine_id"`
 	BootID          string     `json:"boot_id"`
 	Driver          string     `json:"driver"`
+	SingBoxVersion  string     `json:"singbox_version,omitempty"`
 	Iface           string     `json:"iface"`
 	IPv4LAN         string     `json:"ipv4_lan"`
 	IPv4Public      string     `json:"ipv4_public"`
@@ -441,11 +493,13 @@ type HubNode struct {
 // HubMirrorProxy represents a proxy row mirrored in the Hub DB (joined with node info).
 type HubMirrorProxy struct {
 	NodeID        string     `json:"node_id"`
+	NodeKind      string     `json:"node_kind,omitempty"`
 	NodeName      string     `json:"node_name,omitempty"`
 	NodeOnline    bool       `json:"node_online"`
 	NodeIPv4      string     `json:"node_ipv4,omitempty"`
 	NodeFQDN      string     `json:"node_fqdn,omitempty"`
 	Port          int        `json:"port"`
+	Backend       string     `json:"backend,omitempty"`
 	Protocol      string     `json:"protocol"`
 	Username      string     `json:"username"`
 	Password      string     `json:"password,omitempty"`
@@ -457,6 +511,16 @@ type HubMirrorProxy struct {
 	AutoRotateMin int        `json:"auto_rotate_min"`
 	Generation    int64      `json:"generation"`
 	Note          string     `json:"note,omitempty"`
+	VPNLeaseID    string     `json:"vpn_lease_id,omitempty"`
+	VPNProvider   string     `json:"vpn_provider,omitempty"`
+	VPNLocation   string     `json:"vpn_location,omitempty"`
+	VPNServerIP   string     `json:"vpn_server_ip,omitempty"`
+	VPNState      string     `json:"vpn_state,omitempty"`
+	ExitIP        string     `json:"exit_ip,omitempty"`
+	ExitCountry   string     `json:"exit_country,omitempty"`
+	LatencyMs     int64      `json:"latency_ms,omitempty"`
+	LastError     string     `json:"last_error,omitempty"`
+	RetryAt       *time.Time `json:"retry_at,omitempty"`
 	ActiveConns   int64      `json:"active_conns"`
 	BytesIn       int64      `json:"bytes_in"`
 	BytesOut      int64      `json:"bytes_out"`
@@ -507,8 +571,77 @@ type FleetAllocateRequest struct {
 type HubAlert struct {
 	ID        int64     `json:"id"`
 	Severity  string    `json:"severity"` // info | warning | critical
-	Category  string    `json:"category"` // clone | ddns | sync | restore
+	Category  string    `json:"category"` // clone | ddns | sync | restore | prefix | vpn
 	NodeID    string    `json:"node_id,omitempty"`
 	Message   string    `json:"message"`
 	CreatedAt time.Time `json:"created_at"`
+}
+
+// VPNAccount represents a VPN provider account or imported config stored encrypted at the Hub.
+type VPNAccount struct {
+	ID             string            `json:"id"`
+	Name           string            `json:"name"`
+	Provider       string            `json:"provider"` // file | nordvpn
+	Label          string            `json:"label"`
+	MaxConcurrent  int               `json:"max_concurrent"`
+	AllocatedSeats int               `json:"allocated_seats"`
+	Meta           map[string]string `json:"meta,omitempty"`
+	HasSecret      bool              `json:"has_secret"`
+	CreatedAt      time.Time         `json:"created_at"`
+	UpdatedAt      time.Time         `json:"updated_at"`
+}
+
+// VPNAccountLease binds a static seat budget and disjoint server partition of a VPNAccount to one VPN Node (C2/C3/H1).
+type VPNAccountLease struct {
+	ID                string            `json:"id"`
+	AccountID         string            `json:"account_id"`
+	AccountName       string            `json:"account_name,omitempty"`
+	Provider          string            `json:"provider"`
+	NodeID            string            `json:"node_id"`
+	NodeName          string            `json:"node_name,omitempty"`
+	SeatBudget        int               `json:"seat_budget"`
+	PartitionIndex    int               `json:"partition_index"`
+	PartitionTotal    int               `json:"partition_total"`
+	Rev               int64             `json:"rev"`
+	Owner             string            `json:"owner"` // hub | node
+	Meta              map[string]string `json:"meta,omitempty"`
+	DerivedSecretJSON string            `json:"derived_secret_json,omitempty"` // sent only over yamux lease sync; omitted from UI APIs
+	CreatedAt         time.Time         `json:"created_at"`
+	UpdatedAt         time.Time         `json:"updated_at"`
+}
+
+// VPNLocation describes a selectable geographic server pool from a VPN provider.
+type VPNLocation struct {
+	Key         string   `json:"key"`
+	Provider    string   `json:"provider"`
+	Country     string   `json:"country"`
+	CountryName string   `json:"country_name"`
+	City        string   `json:"city"`
+	Label       string   `json:"label"`
+	ServerCount int      `json:"server_count"`
+	Servers     []string `json:"servers,omitempty"`
+	Virtual     bool     `json:"virtual,omitempty"`
+}
+
+// CreateVPNProxyRequest provisions one or more VPN-backed proxy ports on a VPN Node.
+type CreateVPNProxyRequest struct {
+	Port          int    `json:"port,omitempty"`
+	Count         int    `json:"count,omitempty"`
+	Protocol      string `json:"protocol,omitempty"`
+	Username      string `json:"username,omitempty"`
+	Password      string `json:"password,omitempty"`
+	LeaseID       string `json:"lease_id"`
+	LocationKey   string `json:"location_key"`
+	ServerIP      string `json:"server_ip,omitempty"`
+	AutoRotateMin int    `json:"auto_rotate_min,omitempty"`
+	Note          string `json:"note,omitempty"`
+}
+
+// AsyncRotateResponse is returned with HTTP 202 when rotating VPN ports asynchronously (H3).
+type AsyncRotateResponse struct {
+	Accepted bool   `json:"accepted"`
+	Status   string `json:"status"`
+	JobID    string `json:"job_id"`
+	Ports    []int  `json:"ports"`
+	Message  string `json:"message,omitempty"`
 }

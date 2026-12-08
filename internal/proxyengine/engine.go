@@ -23,10 +23,12 @@ type EngineConfig struct {
 	MaxConnsPerPort  int           // Default 1000
 	ZeroCopy         bool          // Use Linux splice(2) via TCPConn.ReadFrom
 	ClientAllowlist  []string      // Optional CIDR/IP allowlist
+	SSRF             *SSRFGuard    // Optional explicit SSRF guard when dialer is nil (VPN-only mode)
 }
 
 type portConfig struct {
 	Port         int
+	Backend      string
 	Protocol     string
 	Username     string
 	Password     string
@@ -35,6 +37,7 @@ type portConfig struct {
 	IPv4Fallback bool
 	Enabled      bool
 	Generation   int64
+	Upstream     *UpstreamTarget // non-nil for VPN-backed ports chaining to local sing-box (C1)
 }
 
 type trackedPair struct {
@@ -170,6 +173,7 @@ func (s *portSlot) forceCloseAll() {
 // Engine manages per-port TCP proxy listeners, O(1) rotation, and Generation Drain.
 type Engine struct {
 	dialer           *EgressDialer
+	chainDialer      *ChainDialer
 	listenHost       string
 	handshakeTimeout time.Duration
 	idleTimeout      time.Duration
@@ -212,9 +216,14 @@ func NewEngine(dialer *EgressDialer, cfg EngineConfig) *Engine {
 	if cfg.MaxConnsPerPort <= 0 {
 		cfg.MaxConnsPerPort = 1000
 	}
+	ssrfGuard := cfg.SSRF
+	if ssrfGuard == nil && dialer != nil {
+		ssrfGuard = dialer.SSRF
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &Engine{
 		dialer:           dialer,
+		chainDialer:      NewChainDialer(ssrfGuard),
 		listenHost:       cfg.ListenHost,
 		handshakeTimeout: cfg.HandshakeTimeout,
 		idleTimeout:      cfg.IdleTimeout,
@@ -297,13 +306,24 @@ func (e *Engine) releaseConnSlot(slot *portSlot) {
 	slot.dirty.Store(true)
 }
 
-func toPortConfig(p model.Proxy) *portConfig {
+func (e *Engine) dialForPort(ctx context.Context, cfg *portConfig, host string, port int) (net.Conn, error) {
+	if cfg.Upstream != nil {
+		return e.chainDialer.DialThrough(ctx, cfg.Upstream, host, port)
+	}
+	if cfg.Backend == model.BackendVPN || e.dialer == nil {
+		return nil, fmt.Errorf("vpn tunnel on port %d is not ready (kill-switch active)", cfg.Port)
+	}
+	return e.dialer.DialTarget(ctx, host, port, cfg.EgressFamily, cfg.EgressIP, cfg.IPv4Fallback)
+}
+
+func toPortConfig(p model.Proxy, upstream *UpstreamTarget) *portConfig {
 	gen := p.Generation
 	if gen <= 0 {
 		gen = 1
 	}
 	return &portConfig{
 		Port:         p.Port,
+		Backend:      p.Backend,
 		Protocol:     p.Protocol,
 		Username:     p.Username,
 		Password:     p.Password,
@@ -312,14 +332,20 @@ func toPortConfig(p model.Proxy) *portConfig {
 		IPv4Fallback: p.IPv4Fallback,
 		Enabled:      p.Enabled,
 		Generation:   gen,
+		Upstream:     upstream,
 	}
 }
 
 // UpsertProxy starts a new listener on p.Port or atomically updates an existing one in O(1).
 func (e *Engine) UpsertProxy(p model.Proxy) error {
+	return e.UpsertProxyWithUpstream(p, nil)
+}
+
+// UpsertProxyWithUpstream starts or atomically updates a listener with an optional VPN upstream target.
+func (e *Engine) UpsertProxyWithUpstream(p model.Proxy, upstream *UpstreamTarget) error {
 	e.slotsMu.Lock()
 	if existing, ok := e.slots[p.Port]; ok {
-		existing.cfg.Store(toPortConfig(p))
+		existing.cfg.Store(toPortConfig(p, upstream))
 		e.slotsMu.Unlock()
 		return nil
 	}
@@ -331,11 +357,11 @@ func (e *Engine) UpsertProxy(p model.Proxy) error {
 		return fmt.Errorf("listen %s: %w", addr, err)
 	}
 
-	slot := newPortSlot(p.Port, ln, toPortConfig(p))
+	slot := newPortSlot(p.Port, ln, toPortConfig(p, upstream))
 
 	e.slotsMu.Lock()
 	if existing, ok := e.slots[p.Port]; ok {
-		existing.cfg.Store(toPortConfig(p))
+		existing.cfg.Store(toPortConfig(p, upstream))
 		e.slotsMu.Unlock()
 		_ = ln.Close()
 		return nil
@@ -381,6 +407,12 @@ func (e *Engine) acceptLoop(slot *portSlot) {
 // RotatePort swaps port's egress IP atomically in <1ms with ZERO effect on other ports,
 // and drains old-generation connections up to grace (0 = immediate --force drop) before calling onDrained.
 func (e *Engine) RotatePort(p model.Proxy, oldGen int64, grace time.Duration, onDrained func()) error {
+	return e.RotatePortWithUpstream(p, nil, oldGen, grace, onDrained)
+}
+
+// RotatePortWithUpstream swaps a port's upstream (e.g. Blue/Green sing-box) atomically
+// and drains old-generation connections up to grace before invoking onDrained.
+func (e *Engine) RotatePortWithUpstream(p model.Proxy, upstream *UpstreamTarget, oldGen int64, grace time.Duration, onDrained func()) error {
 	e.slotsMu.RLock()
 	slot := e.slots[p.Port]
 	e.slotsMu.RUnlock()
@@ -388,11 +420,11 @@ func (e *Engine) RotatePort(p model.Proxy, oldGen int64, grace time.Duration, on
 		if onDrained != nil {
 			onDrained()
 		}
-		return e.UpsertProxy(p)
+		return e.UpsertProxyWithUpstream(p, upstream)
 	}
 
 	// Atomic O(1) swap for all future connections
-	slot.cfg.Store(toPortConfig(p))
+	slot.cfg.Store(toPortConfig(p, upstream))
 
 	if grace <= 0 {
 		// --force: close old generation immediately before invoking onDrained

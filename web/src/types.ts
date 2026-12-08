@@ -1,10 +1,13 @@
 export interface HubNode {
   id: string;
+  node_kind?: 'ipv6' | 'vpn';
+  host_id?: string;
   name: string;
   tags: string[];
   machine_id: string;
   boot_id: string;
   driver: string;
+  singbox_version?: string;
   iface: string;
   ipv4_lan: string;
   ipv4_public: string;
@@ -29,11 +32,13 @@ export interface HubNode {
 
 export interface HubMirrorProxy {
   node_id: string;
+  node_kind?: 'ipv6' | 'vpn';
   node_name?: string;
   node_online: boolean;
   node_ipv4?: string;
   node_fqdn?: string;
   port: number;
+  backend?: 'native' | 'vpn';
   protocol: string;
   username: string;
   password?: string;
@@ -45,6 +50,16 @@ export interface HubMirrorProxy {
   auto_rotate_min: number;
   generation: number;
   note?: string;
+  vpn_lease_id?: string;
+  vpn_provider?: string;
+  vpn_location?: string;
+  vpn_server_ip?: string;
+  vpn_state?: string;
+  exit_ip?: string;
+  exit_country?: string;
+  latency_ms?: number;
+  last_error?: string;
+  retry_at?: string;
   active_conns: number;
   bytes_in: number;
   bytes_out: number;
@@ -112,4 +127,54 @@ export interface RotationLog {
   new_ip: string;
   reason: string;
   created_at: string;
+}
+
+export interface VPNAccount {
+  id: string;
+  name: string;
+  provider: 'file' | 'nordvpn' | string;
+  label: string;
+  max_concurrent: number;
+  allocated_seats: number;
+  meta?: Record<string, string>;
+  has_secret: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VPNAccountLease {
+  id: string;
+  account_id: string;
+  account_name?: string;
+  provider: string;
+  node_id: string;
+  node_name?: string;
+  seat_budget: number;
+  partition_index: number;
+  partition_total: number;
+  rev: number;
+  owner: string;
+  meta?: Record<string, string>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VPNLocation {
+  key: string;
+  provider: string;
+  country: string;
+  country_name: string;
+  city: string;
+  label: string;
+  server_count: number;
+  servers?: string[];
+  virtual?: boolean;
+}
+
+export interface AsyncRotateResponse {
+  accepted: boolean;
+  status: string;
+  job_id: string;
+  ports: number[];
+  message?: string;
 }

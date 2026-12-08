@@ -29,6 +29,7 @@ import (
 	"v6node/internal/model"
 	"v6node/internal/netmgr"
 	"v6node/internal/tunnel"
+	"v6node/internal/vpnbackend/providers/nordvpn"
 )
 
 // HubVersion is stamped at build time via -ldflags "-X v6node/internal/hub.HubVersion=v1.x.y".
@@ -44,8 +45,12 @@ type Config struct {
 	PublicAPIURL     string // Optional default API URL shown in enroll snippets
 	PublicUIURL      string
 	SecureCookies    bool
-	QuickRotateCD    time.Duration // Default 15s
+	QuickRotateCD    time.Duration // Default 15s (IPv6)
+	VPNQuickRotateCD time.Duration // Default 45s (VPN — H3)
 	DNSClient        cloudflare.DNSClient
+	NordCatalog      *nordvpn.Catalog
+	NordCredURL      string
+	NordSvcURL       string
 	Logger           *slog.Logger
 }
 
@@ -59,9 +64,10 @@ type Service struct {
 	cfg     Config
 	logger  *slog.Logger
 	repo    *db.HubRepo
-	cipher  *auth.CipherBox
-	dnsCli  cloudflare.DNSClient
-	broker  *tunnel.HubBroker
+	cipher      *auth.CipherBox
+	dnsCli      cloudflare.DNSClient
+	broker      *tunnel.HubBroker
+	nordCatalog *nordvpn.Catalog
 
 	// In-memory runtime stats cache (M6: never churn SQLite for connection/byte counters)
 	statsMu sync.RWMutex
@@ -98,6 +104,9 @@ func NewService(cfg Config) (*Service, error) {
 	}
 	if cfg.QuickRotateCD <= 0 {
 		cfg.QuickRotateCD = 15 * time.Second
+	}
+	if cfg.VPNQuickRotateCD <= 0 {
+		cfg.VPNQuickRotateCD = 45 * time.Second
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
@@ -137,12 +146,18 @@ func NewService(cfg Config) (*Service, error) {
 		_ = repo.SetMeta(context.Background(), "public_ui_url", strings.TrimRight(cfg.PublicUIURL, "/"))
 	}
 
+	nordCat := cfg.NordCatalog
+	if nordCat == nil {
+		nordCat = nordvpn.NewCatalog(filepath.Join(cfg.DataDir, "nordvpn-servers.json"), nil)
+	}
+
 	s := &Service{
 		cfg:           cfg,
 		logger:        cfg.Logger,
 		repo:          repo,
 		cipher:        cipher,
 		dnsCli:        cfg.DNSClient,
+		nordCatalog:   nordCat,
 		stats:         make(map[string]*nodeStatsBucket),
 		revConds:      make(map[string]*sync.Cond),
 		revLatest:     make(map[string]int64),
@@ -258,6 +273,9 @@ func (s *Service) AuthenticateNode(ctx context.Context, req model.TunnelAuthRequ
 		epoch = node.SessionEpoch + 1
 	}
 	_ = s.repo.UpdateNodeSessionInfo(ctx, node.ID, req.BootID, req.Driver, req.IPv6Subnet, req.IPv6Base, req.Version, epoch)
+	if req.SingBoxVersion != "" {
+		_ = s.repo.UpdateNodeSingBoxVersion(ctx, node.ID, req.SingBoxVersion)
+	}
 
 	return model.TunnelAuthResponse{
 		OK:              true,
@@ -276,6 +294,11 @@ func (s *Service) OnNodeConnected(ctx context.Context, nodeID string, req model.
 	}
 	if err := s.SyncNodeNow(ctx, nodeID); err != nil {
 		s.logger.Warn("initial node sync failed", "node_id", nodeID, "err", err)
+	}
+	if node, err := s.repo.GetNode(ctx, nodeID); err == nil && node != nil && node.NodeKind == model.NodeKindVPN {
+		if err := s.SyncNodeVPNLeases(ctx, nodeID); err != nil {
+			s.logger.Warn("initial vpn lease sync failed", "node_id", nodeID, "err", err)
+		}
 	}
 }
 
@@ -629,22 +652,33 @@ func (s *Service) EnrollNode(ctx context.Context, req model.EnrollRequest, obser
 		}
 	}
 
+	nodeKind := tokRec.NodeKind
+	if nodeKind == "" {
+		nodeKind = model.NodeKindIPv6
+	}
+	if req.NodeKind != "" && req.NodeKind != nodeKind {
+		return nil, fmt.Errorf("enroll token này dành cho node loại %q, nhưng agent gửi loại %q", nodeKind, req.NodeKind)
+	}
+
 	node, err := s.repo.CreateNode(ctx, model.HubNode{
-		Name:         tokRec.NodeName,
-		Tags:         tokRec.Tags,
-		PublicKeyB64: req.PublicKeyB64,
-		MachineID:    req.MachineID,
-		BootID:       req.BootID,
-		Driver:       req.Driver,
-		Iface:        req.Iface,
-		IPv4LAN:      req.IPv4LAN,
-		IPv4Public:   ipv4Pub,
-		IPv6Base:     req.IPv6Base,
-		IPv6Subnet:   req.IPv6Subnet,
-		PrefixLen:    req.PrefixLen,
-		PortStart:    tokRec.PortStart,
-		MaxProxies:   tokRec.MaxProxies,
-		Version:      req.Version,
+		NodeKind:       nodeKind,
+		HostID:         req.MachineID,
+		Name:           tokRec.NodeName,
+		Tags:           tokRec.Tags,
+		PublicKeyB64:   req.PublicKeyB64,
+		MachineID:      req.MachineID,
+		BootID:         req.BootID,
+		Driver:         req.Driver,
+		SingBoxVersion: req.SingBoxVersion,
+		Iface:          req.Iface,
+		IPv4LAN:        req.IPv4LAN,
+		IPv4Public:     ipv4Pub,
+		IPv6Base:       req.IPv6Base,
+		IPv6Subnet:     req.IPv6Subnet,
+		PrefixLen:      req.PrefixLen,
+		PortStart:      tokRec.PortStart,
+		MaxProxies:     tokRec.MaxProxies,
+		Version:        req.Version,
 	})
 	if err != nil {
 		return nil, err
@@ -816,7 +850,7 @@ func (s *Service) FleetAllocate(ctx context.Context, req model.FleetAllocateRequ
 	// Filter eligible online nodes with spare quota
 	var candidates []model.HubNode
 	for _, n := range nodes {
-		if n.Revoked || !s.broker.IsOnline(n.ID) {
+		if n.Revoked || n.NodeKind == model.NodeKindVPN || !s.broker.IsOnline(n.ID) {
 			continue
 		}
 		if allowedNodeIDs != nil && !allowedNodeIDs[n.ID] {
@@ -932,6 +966,12 @@ func (s *Service) EnrichProxies(proxies []model.HubMirrorProxy) []model.HubMirro
 				proxies[i].ActiveConns = st.ActiveConns
 				proxies[i].BytesIn = st.BytesIn
 				proxies[i].BytesOut = st.BytesOut
+				proxies[i].VPNState = st.VPNState
+				proxies[i].ExitIP = st.ExitIP
+				proxies[i].ExitCountry = st.ExitCountry
+				proxies[i].LatencyMs = st.LatencyMs
+				proxies[i].LastError = st.LastError
+				proxies[i].RetryAt = st.RetryAt
 			}
 		}
 	}

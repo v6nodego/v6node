@@ -36,6 +36,7 @@ type AgentClientConfig struct {
 	InsecureSkipVerify bool
 	StatusProvider     func(ctx context.Context) model.NodeStatus
 	RPCHandler         http.Handler // Serves Hub -> Node RPC requests over yamux streams
+	OnConnected        func(ctx context.Context)
 	Logger             *slog.Logger
 }
 
@@ -210,23 +211,25 @@ func (c *AgentClient) connectAndServe(ctx context.Context) error {
 	sigB64 := auth.SignChallenge(c.cfg.PrivKey, c.cfg.NodeID, challenge.Nonce, c.cfg.MachineID, c.cfg.BootID, epoch)
 
 	authReq := model.TunnelAuthRequest{
-		NodeID:       c.cfg.NodeID,
-		PublicKeyB64: pubB64,
-		SignatureB64: sigB64,
-		MachineID:    c.cfg.MachineID,
-		BootID:       c.cfg.BootID,
-		IPv4Public:   st.IPv4Public,
-		ProtocolMin:  model.TunnelProtocolMin,
-		ProtocolMax:  model.TunnelProtocolMax,
-		SessionEpoch: epoch,
-		DBEpoch:      st.DBEpoch,
-		Rev:          st.Rev,
-		Driver:       st.Driver,
-		IPv6Subnet:   st.IPv6Subnet,
-		IPv6Base:     st.IPv6Base,
-		PortStart:    st.PortStart,
-		MaxProxies:   st.MaxProxies,
-		Version:      st.Version,
+		NodeID:         c.cfg.NodeID,
+		NodeKind:       st.NodeKind,
+		PublicKeyB64:   pubB64,
+		SignatureB64:   sigB64,
+		MachineID:      c.cfg.MachineID,
+		BootID:         c.cfg.BootID,
+		IPv4Public:     st.IPv4Public,
+		ProtocolMin:    model.TunnelProtocolMin,
+		ProtocolMax:    model.TunnelProtocolMax,
+		SessionEpoch:   epoch,
+		DBEpoch:        st.DBEpoch,
+		Rev:            st.Rev,
+		Driver:         st.Driver,
+		SingBoxVersion: st.SingBoxVersion,
+		IPv6Subnet:     st.IPv6Subnet,
+		IPv6Base:       st.IPv6Base,
+		PortStart:      st.PortStart,
+		MaxProxies:     st.MaxProxies,
+		Version:        st.Version,
 	}
 	_ = ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
 	if err := ws.WriteJSON(authReq); err != nil {
@@ -265,6 +268,10 @@ func (c *AgentClient) connectAndServe(ctx context.Context) error {
 
 	sessCtx, sessCancel := context.WithCancel(ctx)
 	defer sessCancel()
+
+	if c.cfg.OnConnected != nil {
+		go c.cfg.OnConnected(sessCtx)
+	}
 
 	// Forward outbox notifications to Hub whenever Node writes locally
 	go func() {

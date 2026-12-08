@@ -523,6 +523,8 @@ func (s *Service) Status(ctx context.Context) model.NodeStatus {
 
 	return model.NodeStatus{
 		NodeID:          nodeID,
+		NodeKind:        model.NodeKindIPv6,
+		HostID:          s.machineID,
 		Name:            name,
 		Driver:          info.DriverMode,
 		Iface:           info.Iface,
@@ -1740,6 +1742,7 @@ func (s *Service) Enroll(ctx context.Context, hubURL, token string) (*model.Enro
 	st := s.Status(ctx)
 	reqBody := model.EnrollRequest{
 		Token:        token,
+		NodeKind:     model.NodeKindIPv6,
 		PublicKeyB64: s.PublicKeyB64(),
 		MachineID:    s.machineID,
 		BootID:       s.bootID,
