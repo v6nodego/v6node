@@ -41,6 +41,7 @@ func NewProber(ssrf *proxyengine.SSRFGuard) *Prober {
 		Connectivity: "https://www.gstatic.com/generate_204",
 		FallbackEchos: []string{
 			"https://api.ipify.org?format=json",
+			"https://www.cloudflare.com/cdn-cgi/trace",
 			"https://ifconfig.co/json",
 		},
 		Timeout: 10 * time.Second,
@@ -99,24 +100,48 @@ func (p *Prober) ProbeExitIP(ctx context.Context, upstream *proxyengine.Upstream
 	}
 	urls = append(urls, p.FallbackEchos...)
 
-	var lastErr error
+	var (
+		firstErr error
+		lastErr  error
+	)
+	perURLTimeout := 4 * time.Second
+	if p.Timeout > 0 && p.Timeout < perURLTimeout {
+		perURLTimeout = p.Timeout
+	}
 	for _, u := range urls {
+		if ctx.Err() != nil {
+			break
+		}
 		start := time.Now()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		uCtx, uCancel := context.WithTimeout(ctx, perURLTimeout)
+		req, err := http.NewRequestWithContext(uCtx, http.MethodGet, u, nil)
 		if err != nil {
+			uCancel()
+			if firstErr == nil {
+				firstErr = err
+			}
 			lastErr = err
 			continue
 		}
 		req.Header.Set("Accept", "application/json")
 		resp, err := cli.Do(req)
 		if err != nil {
+			uCancel()
+			if firstErr == nil {
+				firstErr = err
+			}
 			lastErr = err
 			continue
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 8192))
 		_ = resp.Body.Close()
+		uCancel()
 		if readErr != nil || resp.StatusCode >= 300 {
-			lastErr = fmt.Errorf("echo %s status=%d err=%v", u, resp.StatusCode, readErr)
+			err = fmt.Errorf("echo %s status=%d err=%v", u, resp.StatusCode, readErr)
+			if firstErr == nil {
+				firstErr = err
+			}
+			lastErr = err
 			continue
 		}
 
@@ -129,9 +154,19 @@ func (p *Prober) ProbeExitIP(ctx context.Context, upstream *proxyengine.Upstream
 				LatencyMs: time.Since(start).Milliseconds(),
 			}
 		}
-		lastErr = fmt.Errorf("echo %s returned unparseable IP", u)
+		err = fmt.Errorf("echo %s returned unparseable IP", u)
+		if firstErr == nil {
+			firstErr = err
+		}
+		lastErr = err
 	}
 
+	if firstErr != nil && lastErr != nil && firstErr.Error() != lastErr.Error() {
+		return ProbeResult{OK: false, Err: fmt.Errorf("%v (last: %v)", firstErr, lastErr)}
+	}
+	if firstErr != nil {
+		return ProbeResult{OK: false, Err: firstErr}
+	}
 	if lastErr == nil {
 		lastErr = errors.New("no echo endpoints configured")
 	}
@@ -153,7 +188,28 @@ func parseEchoPayload(body []byte) (string, string) {
 			return a.Unmap().String(), cc
 		}
 	}
-	plain := strings.TrimSpace(string(body))
+	// Support Cloudflare /cdn-cgi/trace key=value lines (ip=..., loc=...)
+	text := string(body)
+	if strings.Contains(text, "ip=") {
+		var cfIP, cfLoc string
+		for _, line := range strings.Split(text, "\n") {
+			line = strings.TrimSpace(line)
+			if v, ok := strings.CutPrefix(line, "ip="); ok {
+				if a, err := netip.ParseAddr(strings.TrimSpace(v)); err == nil {
+					cfIP = a.Unmap().String()
+				}
+			} else if v, ok := strings.CutPrefix(line, "loc="); ok {
+				v = strings.ToUpper(strings.TrimSpace(v))
+				if len(v) == 2 {
+					cfLoc = v
+				}
+			}
+		}
+		if cfIP != "" {
+			return cfIP, cfLoc
+		}
+	}
+	plain := strings.TrimSpace(text)
 	if a, err := netip.ParseAddr(plain); err == nil {
 		return a.Unmap().String(), ""
 	}

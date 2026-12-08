@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -376,5 +378,68 @@ func TestNativeTunnelRealWireGuardEndToEnd(t *testing.T) {
 	}
 	if _, derr := nt.DialContext(ctx, "warp-demo.test", 80); derr == nil {
 		t.Fatalf("expected error dialing closed tunnel")
+	}
+}
+
+func TestLiveCloudflareWARP(t *testing.T) {
+	if os.Getenv("V6NODE_TEST_LIVE_WARP") != "1" {
+		t.Skip("set V6NODE_TEST_LIVE_WARP=1 to run live Cloudflare WARP connectivity test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	sec, err := RegisterDevice(ctx, nil, "", "", "")
+	if err != nil {
+		t.Fatalf("RegisterDevice: %v", err)
+	}
+	t.Logf("Registered device=%s client_id=%s reserved=%v addr=%s endpoints=%v",
+		sec.DeviceID, sec.ClientID, sec.Reserved, sec.AddressV4, sec.Endpoints[:min(3, len(sec.Endpoints))])
+
+	nt, err := StartNativeTunnel(NativeTunnelConfig{
+		Secret:         sec,
+		ServerAddr:     sec.Endpoints[0],
+		SSRF:           proxyengine.NewSSRFGuard(true),
+		ConnectTimeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("StartNativeTunnel: %v", err)
+	}
+	defer nt.Stop()
+
+	cli := &http.Client{
+		Timeout: 12 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(dctx context.Context, _, addr string) (net.Conn, error) {
+				h, pStr, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, err
+				}
+				var port int
+				_, _ = fmt.Sscanf(pStr, "%d", &port)
+				return nt.DialContext(dctx, h, port)
+			},
+			DisableKeepAlives: true,
+		},
+	}
+	for _, testURL := range []string{
+		"https://www.cloudflare.com/cdn-cgi/trace",
+		"https://api.ipify.org?format=json",
+		"https://ifconfig.co/json",
+	} {
+		t0 := time.Now()
+		resp, err := cli.Get(testURL)
+		if err != nil {
+			t.Logf("LIVE %s FAILED in %v: %v", testURL, time.Since(t0), err)
+			if strings.Contains(testURL, "cloudflare.com") {
+				t.Fatalf("live WARP GET %s failed: %v (logs=%v)", testURL, err, nt.Logs())
+			}
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		t.Logf("LIVE %s HTTP %d in %v: %s", testURL, resp.StatusCode, time.Since(t0), strings.TrimSpace(string(body)))
+		if strings.Contains(testURL, "cloudflare.com") && !strings.Contains(string(body), "warp=on") && !strings.Contains(string(body), "warp=plus") {
+			t.Fatalf("expected warp=on/plus in trace, got:\n%s", string(body))
+		}
 	}
 }

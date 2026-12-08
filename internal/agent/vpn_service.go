@@ -1749,7 +1749,7 @@ func (s *VPNService) startAndVerifySlot(ctx context.Context, p model.Proxy, leas
 		default:
 		}
 
-		pCtx, pCancel := context.WithTimeout(ctx, 5*time.Second)
+		pCtx, pCancel := context.WithTimeout(ctx, 10*time.Second)
 		pr := s.prober.ProbeExitIP(pCtx, upstream, hubEcho)
 		pCancel()
 		if pr.OK {
@@ -1797,6 +1797,13 @@ func (s *VPNService) startAndVerifySlot(ctx context.Context, p model.Proxy, leas
 	if lastProbe.Err != nil {
 		errMsg = lastProbe.Err.Error()
 	}
+	s.logger.Warn("vpn tunnel verification failed",
+		"port", p.Port,
+		"provider", lease.Provider,
+		"server", serverIP,
+		"err", errMsg,
+		"logs", strings.Join(logs, " | "),
+	)
 	return nil, lastProbe, isAuth, errors.New(errMsg)
 }
 

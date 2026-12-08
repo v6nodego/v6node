@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"v6node/internal/proxyengine"
 	"v6node/internal/vpnbackend"
 	fileprovider "v6node/internal/vpnbackend/providers/file"
 	"v6node/internal/vpnbackend/providers/nordvpn"
@@ -389,5 +392,40 @@ func TestRealSingBoxCheck(t *testing.T) {
 	cmd.Stdin = bytes.NewReader(cfgWG)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("real sing-box check failed for WireGuard C4 config: %v\noutput: %s\nconfig: %s", err, string(out), string(cfgWG))
+	}
+}
+
+func TestProbeExitIPPerURLTimeoutAndCloudflareTrace(t *testing.T) {
+	prober := vpnbackend.NewProber(proxyengine.NewSSRFGuard(true))
+	prober.Timeout = 500 * time.Millisecond // tight per-URL timeout in test
+	prober.FallbackEchos = []string{
+		"http://trace.example.com/cdn-cgi/trace",
+	}
+
+	up := &proxyengine.UpstreamTarget{
+		DialContext: func(ctx context.Context, host string, _ int) (net.Conn, error) {
+			if host == "slow-hub.example.com" {
+				// Simulate stalled Hub echo URL that would previously starve all fallbacks!
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			c1, c2 := net.Pipe()
+			go func() {
+				defer c2.Close()
+				buf := make([]byte, 512)
+				_, _ = c2.Read(buf)
+				body := "fl=123\nh=www.cloudflare.com\nip=104.28.205.71\nloc=VN\nwarp=on\n"
+				_, _ = io.WriteString(c2, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n"+body)
+			}()
+			return c1, nil
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	res := prober.ProbeExitIP(ctx, up, "http://slow-hub.example.com/api/v1/echo")
+	if !res.OK || res.ExitIP != "104.28.205.71" || res.Country != "VN" {
+		t.Fatalf("expected fallback Cloudflare trace to succeed with 104.28.205.71/VN despite slow hub echo, got: %+v", res)
 	}
 }

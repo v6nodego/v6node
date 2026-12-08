@@ -157,7 +157,15 @@ func StartNativeTunnel(cfg NativeTunnelConfig) (*NativeTunnel, error) {
 	wrappedBind := newWARPReservedBind(baseBind, reserved)
 
 	wgLogger := &device.Logger{
-		Verbosef: device.DiscardLogf,
+		Verbosef: func(format string, args ...any) {
+			if strings.Contains(format, "handshake") ||
+				strings.Contains(format, "Handshake") ||
+				strings.Contains(format, "Failed") ||
+				strings.Contains(format, "invalid") ||
+				strings.Contains(format, "cookie") {
+				nt.appendLog(fmt.Sprintf(format, args...))
+			}
+		},
 		Errorf: func(format string, args ...any) {
 			nt.appendLog(fmt.Sprintf(format, args...))
 		},
