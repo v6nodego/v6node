@@ -17,16 +17,29 @@ import (
 // HMASecret is the encrypted account secret persisted at Hub and leased to VPN Nodes.
 // It carries everything needed for independent OpenVPN dialing AND live se-platform gateway discovery.
 type HMASecret struct {
-	WalletKey            string `json:"wallet_key"`
-	DeviceFingerprint    string `json:"device_fingerprint"`
+	WalletKey            string `json:"wallet_key,omitempty"`
+	DeviceFingerprint    string `json:"device_fingerprint,omitempty"`
 	TenantID             string `json:"tenant_id"`
-	ContainerID          string `json:"container_id"`
+	ContainerID          string `json:"container_id,omitempty"`
 	DeviceUDID           string `json:"device_udid"`
 	DevicePassword       string `json:"device_password"`
 	OpenVPNCACertificate string `json:"openvpn_ca_certificate"`
 	RefreshToken         string `json:"refresh_token,omitempty"`
 	CredentialsAtUnix    int64  `json:"credentials_at_unix"`
 	LicenseExpiresUnix   int64  `json:"license_expires_unix,omitempty"`
+}
+
+// NodeLeaseSecret returns the minimal OpenVPN-only subset safe to lease to VPN nodes.
+// License credentials (WalletKey, ContainerID, DeviceFingerprint, RefreshToken) remain exclusively on the Hub.
+func (s *HMASecret) NodeLeaseSecret() HMASecret {
+	return HMASecret{
+		TenantID:             s.TenantID,
+		DeviceUDID:           s.DeviceUDID,
+		DevicePassword:       s.DevicePassword,
+		OpenVPNCACertificate: s.OpenVPNCACertificate,
+		CredentialsAtUnix:    s.CredentialsAtUnix,
+		LicenseExpiresUnix:   s.LicenseExpiresUnix,
+	}
 }
 
 // DecodeHMASecret unmarshals a leased HMA secret JSON and validates required OpenVPN fields.

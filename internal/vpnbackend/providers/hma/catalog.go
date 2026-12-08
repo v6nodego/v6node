@@ -196,6 +196,70 @@ func (c *Catalog) DiscoverOpenVPN(ctx context.Context, accountID string, sec HMA
 	return out, nil
 }
 
+// MergeCachedOpenVPN merges freshly discovered OpenVPN IPv4 gateways (e.g. fetched by Hub)
+// into the local persistent pool for offline resilience, returning the merged pool.
+func (c *Catalog) MergeCachedOpenVPN(locationKey string, freshIPs []string) []string {
+	rawKey := StripPrefix(locationKey)
+	if rawKey == "" {
+		return nil
+	}
+	validFresh := make([]string, 0, len(freshIPs))
+	seenFresh := make(map[string]bool, len(freshIPs))
+	for _, raw := range freshIPs {
+		ip, err := netip.ParseAddr(strings.TrimSpace(raw))
+		if err != nil || !ip.Unmap().Is4() {
+			continue
+		}
+		ipStr := ip.Unmap().String()
+		if !seenFresh[ipStr] {
+			seenFresh[ipStr] = true
+			validFresh = append(validFresh, ipStr)
+		}
+	}
+
+	c.mu.Lock()
+	existing := c.gateways[rawKey]
+	if len(validFresh) > 0 {
+		merged := make([]string, 0, len(validFresh)+len(existing))
+		seen := make(map[string]bool, len(validFresh)+len(existing))
+		for _, ip := range validFresh {
+			if !seen[ip] {
+				seen[ip] = true
+				merged = append(merged, ip)
+			}
+		}
+		for _, ip := range existing {
+			if !seen[ip] {
+				seen[ip] = true
+				merged = append(merged, ip)
+			}
+		}
+		if len(merged) > 64 {
+			merged = merged[:64]
+		}
+		c.gateways[rawKey] = merged
+		existing = merged
+	}
+	out := append([]string(nil), existing...)
+	c.mu.Unlock()
+
+	if len(validFresh) > 0 {
+		c.saveToDisk()
+	}
+	return out
+}
+
+// CachedOpenVPN returns the locally cached OpenVPN gateway IPs for locationKey (offline fallback).
+func (c *Catalog) CachedOpenVPN(locationKey string) []string {
+	rawKey := StripPrefix(locationKey)
+	if rawKey == "" {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return append([]string(nil), c.gateways[rawKey]...)
+}
+
 func (c *Catalog) loadFromDisk() {
 	if c.cachePath == "" {
 		return

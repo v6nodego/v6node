@@ -396,6 +396,41 @@ func (s *Service) tunnelPushHandler() http.Handler {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
+
+	mux.HandleFunc("POST /_tunnel/vpn/hma/discover", func(w http.ResponseWriter, r *http.Request) {
+		nodeID := r.Header.Get("X-V6Node-ID")
+		var req struct {
+			LeaseID     string `json:"lease_id"`
+			LocationKey string `json:"location_key"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+		ips, err := s.DiscoverHMAGatewaysForNode(r.Context(), nodeID, req.LeaseID, req.LocationKey)
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ips": ips})
+	})
+
+	mux.HandleFunc("POST /_tunnel/vpn/hma/refresh", func(w http.ResponseWriter, r *http.Request) {
+		nodeID := r.Header.Get("X-V6Node-ID")
+		var req struct {
+			LeaseID string `json:"lease_id"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+		derived, err := s.RefreshHMALeaseForNode(r.Context(), nodeID, req.LeaseID)
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"derived_secret_json": derived})
+	})
 	return mux
 }
 

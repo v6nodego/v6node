@@ -814,7 +814,8 @@ func TestHubHMAVPNE2ELifecycle(t *testing.T) {
 		GraceDrainSec:    1,
 		ProcessRunner:    fakeRunner,
 		Prober:           prober,
-		HMACatalog:       hma.NewCatalog(filepath.Join(vpnDir, "hma.json"), hma.NewClient(hmaMock.Client(), hmaEps)),
+		// Point node's direct HMA client to an invalid URL to prove M1: node delegates discovery/refresh to Hub and never holds/uses license keys!
+		HMACatalog:       hma.NewCatalog(filepath.Join(vpnDir, "hma.json"), hma.NewClient(hmaMock.Client(), hma.Endpoints{SEHost: "http://127.0.0.1:1", AvastLicenseHost: "http://127.0.0.1:1"})),
 		StartQueue:       vpnbackend.NewStartQueue(3, 0, 0),
 		HealthInterval:   5 * time.Second,
 		StartupTimeout:   5 * time.Second,

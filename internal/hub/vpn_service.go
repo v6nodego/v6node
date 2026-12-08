@@ -310,10 +310,92 @@ func (s *Service) SyncNodeVPNLeases(ctx context.Context, nodeID string) error {
 	if leases == nil {
 		leases = []model.VPNAccountLease{}
 	}
+	for i := range leases {
+		if leases[i].Provider == model.VPNProviderHMA && leases[i].DerivedSecretJSON != "" {
+			sec, derr := hma.DecodeHMASecret(leases[i].DerivedSecretJSON)
+			if derr != nil {
+				return fmt.Errorf("sanitize hma lease %s: %w", leases[i].ID, derr)
+			}
+			minimal := sec.NodeLeaseSecret()
+			b, merr := json.Marshal(&minimal)
+			if merr != nil {
+				return merr
+			}
+			leases[i].DerivedSecretJSON = string(b)
+		}
+	}
 	_, err = s.CallNodeJSON(ctx, nodeID, http.MethodPut, "/agent/v1/vpn/leases/sync", map[string]any{
 		"leases": leases,
 	}, nil)
 	return err
+}
+
+// DiscoverHMAGatewaysForNode performs HMA se-platform OpenVPN gateway discovery on the Hub
+// using Hub-held license/refresh tokens, ensuring nodes never receive wallet_key or refresh_token (M1).
+func (s *Service) DiscoverHMAGatewaysForNode(ctx context.Context, nodeID, leaseID, locationKey string) ([]string, error) {
+	if nodeID == "" || leaseID == "" || strings.TrimSpace(locationKey) == "" {
+		return nil, errors.New("node_id, lease_id và location_key là bắt buộc")
+	}
+	leases, err := s.repo.ListVPNLeasesForNodeWithSecrets(ctx, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	for _, l := range leases {
+		if l.ID != leaseID {
+			continue
+		}
+		if l.Provider != model.VPNProviderHMA {
+			return nil, errors.New("lease không thuộc provider HMA")
+		}
+		sec, err := hma.DecodeHMASecret(l.DerivedSecretJSON)
+		if err != nil {
+			return nil, err
+		}
+		return s.hmaCatalog.DiscoverOpenVPN(ctx, l.AccountID, *sec, locationKey)
+	}
+	return nil, errors.New("không tìm thấy HMA lease hợp lệ cho node này")
+}
+
+// RefreshHMALeaseForNode refreshes 7-day HMA OpenVPN credentials on the Hub (for an authorized node lease)
+// and returns the minimal NodeLeaseSecret JSON safe for the node to store locally (M1).
+func (s *Service) RefreshHMALeaseForNode(ctx context.Context, nodeID, leaseID string) (string, error) {
+	if nodeID == "" || leaseID == "" {
+		return "", errors.New("node_id và lease_id là bắt buộc")
+	}
+	leases, err := s.repo.ListVPNLeasesForNodeWithSecrets(ctx, nodeID)
+	if err != nil {
+		return "", err
+	}
+	var accountID string
+	for _, l := range leases {
+		if l.ID == leaseID {
+			if l.Provider != model.VPNProviderHMA {
+				return "", errors.New("lease không thuộc provider HMA")
+			}
+			accountID = l.AccountID
+			break
+		}
+	}
+	if accountID == "" {
+		return "", errors.New("không tìm thấy HMA lease hợp lệ cho node này")
+	}
+	if _, err := s.RefreshVPNAccountCredentials(ctx, accountID); err != nil {
+		return "", err
+	}
+	_, plainSec, err := s.repo.GetVPNAccount(ctx, accountID)
+	if err != nil {
+		return "", err
+	}
+	sec, err := hma.DecodeHMASecret(plainSec)
+	if err != nil {
+		return "", err
+	}
+	minimal := sec.NodeLeaseSecret()
+	b, err := json.Marshal(&minimal)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }
 
 func (s *Service) syncAffectedVPNNodesAsync(nodeIDs []string) {

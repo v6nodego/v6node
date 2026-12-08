@@ -234,3 +234,36 @@ func TestCatalogConcurrentDiscoverAndSave(t *testing.T) {
 		t.Fatal("failed to reload catalog")
 	}
 }
+
+func TestHMASecretNodeLeaseStripsMasterCredentials(t *testing.T) {
+	full := &hma.HMASecret{
+		WalletKey:            "SECRET-LICENSE-KEY",
+		DeviceFingerprint:    "deadbeef",
+		TenantID:             hma.DefaultHMATenantID,
+		ContainerID:          "container-123",
+		DeviceUDID:           "U1.hma.udid",
+		DevicePassword:       "ovpn-pass",
+		OpenVPNCACertificate: sampleTestCA,
+		RefreshToken:         "single-use-refresh-token",
+		CredentialsAtUnix:    1700000000,
+		LicenseExpiresUnix:   1893456000,
+	}
+	minimal := full.NodeLeaseSecret()
+	b, err := json.Marshal(&minimal)
+	if err != nil {
+		t.Fatalf("marshal minimal: %v", err)
+	}
+	raw := string(b)
+	for _, forbidden := range []string{"SECRET-LICENSE-KEY", "deadbeef", "container-123", "single-use-refresh-token", "wallet_key", "refresh_token", "container_id", "device_fingerprint"} {
+		if strings.Contains(raw, forbidden) {
+			t.Fatalf("NodeLeaseSecret leaked %q in %s", forbidden, raw)
+		}
+	}
+	decoded, err := hma.DecodeHMASecret(raw)
+	if err != nil {
+		t.Fatalf("DecodeHMASecret(minimal): %v", err)
+	}
+	if decoded.DeviceUDID != full.DeviceUDID || decoded.DevicePassword != full.DevicePassword {
+		t.Fatalf("NodeLeaseSecret dropped OpenVPN credentials: %+v", decoded)
+	}
+}

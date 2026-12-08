@@ -112,6 +112,47 @@ func (c *AgentClient) PushToHub(ctx context.Context, path string, body any) erro
 	return nil
 }
 
+// CallHubJSON sends a JSON POST over a yamux stream to the Hub and decodes the JSON response.
+func (c *AgentClient) CallHubJSON(ctx context.Context, path string, reqBody, respOut any) error {
+	c.mu.RLock()
+	hc := c.client
+	c.mu.RUnlock()
+	if hc == nil {
+		return errors.New("hub tunnel not connected")
+	}
+	b, err := json.Marshal(reqBody)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://hub.internal"+path, bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode >= 300 {
+		var errObj struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(raw, &errObj) == nil && errObj.Error != "" {
+			return fmt.Errorf("%s", errObj.Error)
+		}
+		return fmt.Errorf("hub tunnel rpc %s returned %d", path, resp.StatusCode)
+	}
+	if respOut != nil && len(raw) > 0 {
+		return json.Unmarshal(raw, respOut)
+	}
+	return nil
+}
+
 // Run loops forever with exponential backoff + random jitter until ctx is cancelled.
 func (c *AgentClient) Run(ctx context.Context) {
 	backoff := 1 * time.Second

@@ -48,6 +48,10 @@ func (p *callerPrincipal) canReadSecrets() bool {
 	return p.IsSession || p.Scopes[model.ScopeAdmin] || p.Scopes[model.ScopeSecretsRead]
 }
 
+func (p *callerPrincipal) isNodeScoped() bool {
+	return !p.IsSession && (len(p.AllowedNodeIDs) > 0 || len(p.AllowedTags) > 0)
+}
+
 func (p *callerPrincipal) canAccessNode(n *model.HubNode) bool {
 	if p.IsSession || (len(p.AllowedNodeIDs) == 0 && len(p.AllowedTags) == 0) {
 		return true
@@ -633,6 +637,10 @@ func (s *Service) Handler() http.Handler {
 	// --- VPN Accounts, Leases & VPN Proxy Provisioning ---
 
 	mux.HandleFunc("GET /api/v1/vpn/accounts", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		if p.isNodeScoped() {
+			writeErr(w, http.StatusForbidden, "API key bị giới hạn theo node không có quyền xem tài khoản VPN toàn fleet")
+			return
+		}
 		list, err := s.repo.ListVPNAccounts(r.Context())
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
@@ -645,6 +653,10 @@ func (s *Service) Handler() http.Handler {
 	}))
 
 	mux.HandleFunc("POST /api/v1/vpn/accounts", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		if p.isNodeScoped() {
+			writeErr(w, http.StatusForbidden, "API key bị giới hạn theo node không có quyền quản lý tài khoản VPN toàn fleet")
+			return
+		}
 		var req CreateVPNAccountRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -659,6 +671,10 @@ func (s *Service) Handler() http.Handler {
 	}))
 
 	mux.HandleFunc("DELETE /api/v1/vpn/accounts/{id}", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		if p.isNodeScoped() {
+			writeErr(w, http.StatusForbidden, "API key bị giới hạn theo node không có quyền quản lý tài khoản VPN toàn fleet")
+			return
+		}
 		if err := s.DeleteVPNAccount(r.Context(), r.PathValue("id")); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
@@ -667,6 +683,10 @@ func (s *Service) Handler() http.Handler {
 	}))
 
 	mux.HandleFunc("POST /api/v1/vpn/accounts/{id}/refresh", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		if p.isNodeScoped() {
+			writeErr(w, http.StatusForbidden, "API key bị giới hạn theo node không có quyền quản lý tài khoản VPN toàn fleet")
+			return
+		}
 		acc, err := s.RefreshVPNAccountCredentials(r.Context(), r.PathValue("id"))
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -676,6 +696,10 @@ func (s *Service) Handler() http.Handler {
 	}))
 
 	mux.HandleFunc("GET /api/v1/vpn/accounts/{id}/locations", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		if p.isNodeScoped() {
+			writeErr(w, http.StatusForbidden, "API key bị giới hạn theo node không có quyền xem tài khoản VPN toàn fleet")
+			return
+		}
 		locs, err := s.ListVPNAccountLocations(r.Context(), r.PathValue("id"))
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -688,10 +712,25 @@ func (s *Service) Handler() http.Handler {
 	}))
 
 	mux.HandleFunc("GET /api/v1/vpn/leases", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
-		list, err := s.repo.ListVPNLeases(r.Context(), r.URL.Query().Get("account_id"), r.URL.Query().Get("node_id"))
+		reqNodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
+		allowed := s.accessibleNodeSet(r.Context(), p)
+		if allowed != nil && reqNodeID != "" && !allowed[reqNodeID] {
+			writeErr(w, http.StatusForbidden, "API key không có quyền truy cập node này")
+			return
+		}
+		list, err := s.repo.ListVPNLeases(r.Context(), r.URL.Query().Get("account_id"), reqNodeID)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
+		}
+		if allowed != nil {
+			filtered := make([]model.VPNAccountLease, 0, len(list))
+			for _, l := range list {
+				if allowed[l.NodeID] {
+					filtered = append(filtered, l)
+				}
+			}
+			list = filtered
 		}
 		if list == nil {
 			list = []model.VPNAccountLease{}
@@ -700,6 +739,10 @@ func (s *Service) Handler() http.Handler {
 	}))
 
 	mux.HandleFunc("POST /api/v1/vpn/accounts/{id}/leases", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		if p.isNodeScoped() {
+			writeErr(w, http.StatusForbidden, "API key bị giới hạn theo node không có quyền gán lease VPN")
+			return
+		}
 		var body struct {
 			NodeID     string `json:"node_id"`
 			SeatBudget int    `json:"seat_budget"`
@@ -717,6 +760,10 @@ func (s *Service) Handler() http.Handler {
 	}))
 
 	mux.HandleFunc("DELETE /api/v1/vpn/leases/{id}", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		if p.isNodeScoped() {
+			writeErr(w, http.StatusForbidden, "API key bị giới hạn theo node không có quyền thu hồi lease VPN")
+			return
+		}
 		if err := s.DeleteVPNLease(r.Context(), r.PathValue("id")); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return

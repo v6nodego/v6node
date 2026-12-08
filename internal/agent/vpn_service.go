@@ -2075,9 +2075,31 @@ func (s *VPNService) pickServerForLease(ctx context.Context, lease model.VPNAcco
 		if err != nil {
 			return "", err
 		}
-		ips, err := s.hmaCatalog.DiscoverOpenVPN(ctx, lease.AccountID, *sec, locKey)
-		if err != nil {
-			return "", err
+		var ips []string
+		// Prefer Hub-delegated discovery so nodes never hold HMA license keys or refresh tokens (M1).
+		var hubResp struct {
+			IPs []string `json:"ips"`
+		}
+		if err := s.callHubTunnelJSON(ctx, "/_tunnel/vpn/hma/discover", map[string]string{
+			"lease_id":     lease.ID,
+			"location_key": locKey,
+		}, &hubResp); err == nil && len(hubResp.IPs) > 0 {
+			ips = s.hmaCatalog.MergeCachedOpenVPN(locKey, hubResp.IPs)
+		} else {
+			// Offline resilience: fall back to locally cached gateway pool (or legacy direct discovery if full secret present)
+			ips = s.hmaCatalog.CachedOpenVPN(locKey)
+			if len(ips) == 0 && sec.WalletKey != "" {
+				ips, err = s.hmaCatalog.DiscoverOpenVPN(ctx, lease.AccountID, *sec, locKey)
+				if err != nil {
+					return "", err
+				}
+			}
+			if len(ips) == 0 {
+				if err != nil {
+					return "", fmt.Errorf("hma discover %s qua Hub thất bại (và chưa có cache cục bộ): %w", locKey, err)
+				}
+				return "", fmt.Errorf("hma: không tìm thấy OpenVPN gateway khả dụng cho %s", locKey)
+			}
 		}
 		var inPart, fallbackPool []string
 		for _, ip := range ips {
@@ -2183,10 +2205,10 @@ func (s *VPNService) buildEndpointForLease(ctx context.Context, lease model.VPNA
 			return nil, err
 		}
 		if sec.CredentialsDue(time.Now().UTC()) {
-			if refreshed, rerr := hma.RefreshCredentials(ctx, s.hmaCatalog.Client(), s.hmaCatalog.MinterFor(lease.AccountID, *sec), sec); rerr == nil && refreshed != nil {
-				sec = refreshed
-				if b, merr := json.Marshal(refreshed); merr == nil {
-					_ = s.repo.UpdateVPNLeaseSecret(ctx, lease.ID, string(b))
+			leaseCopy := lease
+			if s.refreshHMALeaseCredentials(ctx, &leaseCopy) {
+				if updated, derr := hma.DecodeHMASecret(leaseCopy.DerivedSecretJSON); derr == nil {
+					sec = updated
 				}
 			}
 		}
@@ -2214,9 +2236,34 @@ func (s *VPNService) buildEndpointForLease(ctx context.Context, lease model.VPNA
 	}
 }
 
+func (s *VPNService) callHubTunnelJSON(ctx context.Context, path string, reqBody, respOut any) error {
+	s.tunnelMu.RLock()
+	cli := s.tunnelCli
+	s.tunnelMu.RUnlock()
+	if cli == nil {
+		return errors.New("hub tunnel not connected")
+	}
+	return cli.CallHubJSON(ctx, path, reqBody, respOut)
+}
+
 func (s *VPNService) refreshHMALeaseCredentials(ctx context.Context, lease *model.VPNAccountLease) bool {
+	// Delegate HMA credential refresh to Hub over yamux (Hub holds license/refresh tokens — M1).
+	var resp struct {
+		DerivedSecretJSON string `json:"derived_secret_json"`
+	}
+	if err := s.callHubTunnelJSON(ctx, "/_tunnel/vpn/hma/refresh", map[string]string{
+		"lease_id": lease.ID,
+	}, &resp); err == nil && resp.DerivedSecretJSON != "" {
+		if _, derr := hma.DecodeHMASecret(resp.DerivedSecretJSON); derr == nil {
+			if err := s.repo.UpdateVPNLeaseSecret(ctx, lease.ID, resp.DerivedSecretJSON); err == nil {
+				lease.DerivedSecretJSON = resp.DerivedSecretJSON
+				return true
+			}
+		}
+	}
+	// Legacy standalone fallback only if full secret is present locally
 	sec, err := hma.DecodeHMASecret(lease.DerivedSecretJSON)
-	if err != nil {
+	if err != nil || sec.WalletKey == "" {
 		return false
 	}
 	refreshed, err := hma.RefreshCredentials(ctx, s.hmaCatalog.Client(), s.hmaCatalog.MinterFor(lease.AccountID, *sec), sec)
