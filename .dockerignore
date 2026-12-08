@@ -10,5 +10,7 @@ hub-data/
 *.db-shm
 *.db-wal
 *.key
+!internal/vpnbackend/providers/expressvpn/assets/*.key
+!internal/vpnbackend/providers/zoogvpn/assets/*.key
 .env
 .env.hub
