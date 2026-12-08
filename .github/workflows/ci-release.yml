@@ -7,21 +7,23 @@ on:
   pull_request:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test-and-build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version: "1.24"
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
           cache: "npm"
@@ -43,7 +45,7 @@ jobs:
         run: |
           SB_VER="1.14.2"
           SB_ASSET="sing-box-${SB_VER}-linux-amd64.tar.gz"
-          curl -fsSL "https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/${SB_ASSET}" -o "/tmp/${SB_ASSET}"
+          curl -fsSL --proto '=https' --tlsv1.2 "https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/${SB_ASSET}" -o "/tmp/${SB_ASSET}"
           echo "a684484d7477d1437282ee411f4d131d0340aaad60a7868841ebd5d87dd8a0c6  /tmp/${SB_ASSET}" | sha256sum -c -
           tar -xzf "/tmp/${SB_ASSET}" -C /tmp
           SINGBOX_BIN="/tmp/sing-box-${SB_VER}-linux-amd64/sing-box" go test -v ./internal/vpnbackend/...
@@ -69,14 +71,27 @@ jobs:
           ls -lh bin/
 
       - name: Upload Build Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: v6node-linux-binaries
+          path: bin/
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test-and-build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Build Artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: v6node-linux-binaries
           path: bin/
 
       - name: Publish GitHub Release on Tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@a06a81a03ee405af7f2048a818ed3f03bbf83c7b # v2.5.0
         with:
           generate_release_notes: true
           files: |

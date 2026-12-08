@@ -15,6 +15,7 @@ GITHUB_REPO="${GITHUB_REPO:-v6nodego/v6node}"
 VERSION="${VERSION:-latest}"
 BIN_LOCAL="${V6NODE_BIN_LOCAL:-}"
 BIN_URL="${V6NODE_BIN_URL:-}"
+BIN_SHA256="${V6NODE_BIN_SHA256:-}"
 HUB_URL="${HUB_URL:-}"
 ENROLL_TOKEN="${ENROLL_TOKEN:-}"
 RESTORE_FROM_HUB="${RESTORE_FROM_HUB:-}"
@@ -50,6 +51,7 @@ while [[ $# -gt 0 ]]; do
     --version) VERSION="${2:-latest}"; shift 2 ;;
     --bin) BIN_LOCAL="${2:-}"; shift 2 ;;
     --bin-url) BIN_URL="${2:-}"; shift 2 ;;
+    --bin-sha256) BIN_SHA256="${2:-}"; shift 2 ;;
     --hub-url) HUB_URL="${2:-}"; shift 2 ;;
     --enroll-token) ENROLL_TOKEN="${2:-}"; shift 2 ;;
     --vpn-enroll-token) VPN_ENROLL_TOKEN="${2:-}"; shift 2 ;;
@@ -182,26 +184,74 @@ EOF
 }
 
 # 1. Download or install v6node binary atomically via mv -f (zero ETXTBSY even when v6node.service is running!)
+if [[ ! "$GITHUB_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+  echo "❌ GITHUB_REPO không hợp lệ: ${GITHUB_REPO}" >&2
+  exit 1
+fi
+if [[ ! "$VERSION" =~ ^(latest|[A-Za-z0-9._-]+)$ ]]; then
+  echo "❌ VERSION không hợp lệ: ${VERSION}" >&2
+  exit 1
+fi
+
 TARGET_BIN="/usr/local/bin/v6node"
-if [[ -n "$BIN_LOCAL" && -f "$BIN_LOCAL" ]]; then
+ASSET_NAME="v6node-linux-${GOARCH}"
+if [[ -n "$BIN_LOCAL" ]]; then
+  if [[ ! -f "$BIN_LOCAL" ]]; then
+    echo "❌ Không tìm thấy file binary local (--bin): ${BIN_LOCAL}" >&2
+    exit 1
+  fi
+  if [[ -n "$BIN_SHA256" ]]; then
+    if [[ ! "$BIN_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+      echo "❌ BIN_SHA256 không hợp lệ (cần 64 ký tự hex)." >&2
+      exit 1
+    fi
+    echo "${BIN_SHA256}  ${BIN_LOCAL}" | sha256sum -c -
+  fi
   cp "$BIN_LOCAL" "${TARGET_BIN}.tmp"
-elif [[ -f "./bin/v6node-linux-${GOARCH}" ]]; then
-  cp "./bin/v6node-linux-${GOARCH}" "${TARGET_BIN}.tmp"
 else
   if [[ -z "$BIN_URL" ]]; then
     if [[ "$VERSION" == "latest" ]]; then
-      BIN_URL="https://github.com/${GITHUB_REPO}/releases/latest/download/v6node-linux-${GOARCH}"
+      BASE_URL="https://github.com/${GITHUB_REPO}/releases/latest/download"
     else
-      BIN_URL="https://github.com/${GITHUB_REPO}/releases/download/${VERSION}/v6node-linux-${GOARCH}"
+      BASE_URL="https://github.com/${GITHUB_REPO}/releases/download/${VERSION}"
     fi
+    BIN_URL="${BASE_URL}/${ASSET_NAME}"
+    SUMS_URL="${BASE_URL}/SHA256SUMS.txt"
+  else
+    if [[ "$BIN_URL" != https://* ]]; then
+      echo "❌ BIN_URL bắt buộc dùng HTTPS để chống MITM: ${BIN_URL}" >&2
+      exit 1
+    fi
+    SUMS_URL="${BIN_URL%/*}/SHA256SUMS.txt"
   fi
+  DL_TMP=$(mktemp -d)
   echo "📥 Đang tải v6node (${GOARCH}) từ ${BIN_URL}..."
-  curl -fsSL "$BIN_URL" -o "${TARGET_BIN}.tmp"
+  curl -fsSL --proto '=https' --tlsv1.2 "$BIN_URL" -o "${DL_TMP}/${ASSET_NAME}"
+  EXPECTED_SHA=""
+  if [[ -n "$BIN_SHA256" ]]; then
+    EXPECTED_SHA="$BIN_SHA256"
+  else
+    echo "🔐 Đang tải & kiểm tra chữ ký SHA-256 từ ${SUMS_URL}..."
+    curl -fsSL --proto '=https' --tlsv1.2 "$SUMS_URL" -o "${DL_TMP}/SHA256SUMS.txt"
+    EXPECTED_SHA=$(awk -v f="$ASSET_NAME" '$2 == f || $2 == "*"f {print $1; exit}' "${DL_TMP}/SHA256SUMS.txt")
+  fi
+  if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    rm -rf "$DL_TMP"
+    echo "❌ Không tìm thấy SHA-256 hợp lệ cho ${ASSET_NAME} trong SHA256SUMS.txt — hủy cài đặt!" >&2
+    exit 1
+  fi
+  if ! echo "${EXPECTED_SHA}  ${DL_TMP}/${ASSET_NAME}" | sha256sum -c -; then
+    rm -rf "$DL_TMP"
+    echo "❌ Kiểm tra SHA-256 cho ${ASSET_NAME} thất bại — hủy cài đặt!" >&2
+    exit 1
+  fi
+  cp "${DL_TMP}/${ASSET_NAME}" "${TARGET_BIN}.tmp"
+  rm -rf "$DL_TMP"
 fi
 chmod 0755 "${TARGET_BIN}.tmp"
 chown root:root "${TARGET_BIN}.tmp"
 mv -f "${TARGET_BIN}.tmp" "$TARGET_BIN"
-echo "✅ Đã cài binary (atomic swap): $TARGET_BIN"
+echo "✅ Đã cài & verify SHA-256 binary (atomic swap): $TARGET_BIN"
 
 if [[ "$INSTALL_IPV6" == false && "$INSTALL_VPN" == true ]] && systemctl is-active --quiet v6node.service 2>/dev/null; then
   echo "ℹ️  Phát hiện v6node.service (IPv6) đang chạy trên VPS này — giữ nguyên toàn bộ proxy IPv6, chỉ cài thêm v6node-vpn.service độc lập!"
@@ -408,7 +458,7 @@ PY
     [[ "$GOARCH" == "arm64" ]] && SB_SHA="$SINGBOX_SHA256_ARM64"
     SB_TMP=$(mktemp -d)
     echo "📥 Đang tải sing-box ${SINGBOX_VERSION} (${GOARCH}) từ SagerNet GitHub Releases..."
-    curl -fsSL "$SB_URL" -o "${SB_TMP}/${SB_ASSET}"
+    curl -fsSL --proto '=https' --tlsv1.2 "$SB_URL" -o "${SB_TMP}/${SB_ASSET}"
     echo "${SB_SHA}  ${SB_TMP}/${SB_ASSET}" | sha256sum -c -
     tar -xzf "${SB_TMP}/${SB_ASSET}" -C "$SB_TMP"
     install -o root -g root -m 0755 "${SB_TMP}/sing-box-${SINGBOX_VERSION}-linux-${GOARCH}/sing-box" "$SB_BIN"
