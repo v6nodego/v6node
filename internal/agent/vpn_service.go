@@ -433,10 +433,47 @@ func (s *VPNService) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("load vpn proxies: %w", err)
 	}
+	overrides, err := s.repo.ListPortForwardOverrides(ctx)
+	if err != nil {
+		return fmt.Errorf("load port forward overrides: %w", err)
+	}
+	ovByPort := make(map[int]model.PortForwardOverride, len(overrides))
+	for _, ov := range overrides {
+		ovByPort[ov.Port] = ov
+	}
+	now := time.Now().UTC()
+	outboxDirty := false
 	for _, p := range proxies {
 		if !p.Enabled {
 			s.setRuntimeState(p.Port, model.VPNStateStopped, "", "", 0, "", nil)
 			continue
+		}
+		if ov, hasOv := ovByPort[p.Port]; hasOv {
+			if ov.ExpiresAt != nil && !now.Before(*ov.ExpiresAt) {
+				// Forward TTL expired while daemon was stopped -> cleanly revert to original VPN!
+				_ = s.repo.DeletePortForwardOverride(ctx, p.Port)
+				if p.ForwardTarget != nil {
+					p.ForwardTarget = nil
+					p.EgressIP = ""
+					_, _ = s.repo.UpsertProxy(ctx, p)
+					outboxDirty = true
+				}
+			} else {
+				if p.ForwardTarget == nil {
+					p.ForwardTarget = ov.PublicInfo()
+					_, _ = s.repo.UpsertProxy(ctx, p)
+					outboxDirty = true
+				}
+				if err := s.launchForwardSupervisor(p, ov, nil, 0); err != nil {
+					s.logger.Error("failed to restore forward override on boot", "port", p.Port, "err", err)
+				}
+				continue
+			}
+		} else if p.ForwardTarget != nil {
+			// Clear stale forward metadata if local override row is missing
+			p.ForwardTarget = nil
+			_, _ = s.repo.UpsertProxy(ctx, p)
+			outboxDirty = true
 		}
 		// Bind listener immediately with nil upstream (kill-switch refuses traffic until tunnel is verified)
 		if err := s.engine.UpsertProxyWithUpstream(p, nil); err != nil {
@@ -444,6 +481,9 @@ func (s *VPNService) Start(ctx context.Context) error {
 			continue
 		}
 		s.launchPortSupervisor(p)
+	}
+	if outboxDirty {
+		s.notifyHubOutbox()
 	}
 
 	s.wg.Add(1)
@@ -740,7 +780,7 @@ func (s *VPNService) SyncHubLeases(ctx context.Context, leases []model.VPNAccoun
 	}
 	usedPerLease := make(map[string]int)
 	for _, p := range proxies {
-		if !p.Enabled || p.Backend != model.BackendVPN {
+		if !p.Enabled || p.Backend != model.BackendVPN || p.ForwardTarget != nil {
 			continue
 		}
 		l, ok := leaseByID[p.VPNLeaseID]
@@ -956,13 +996,13 @@ func (s *VPNService) CreateVPNProxies(ctx context.Context, req model.CreateVPNPr
 	for _, p := range existing {
 		usedPorts[p.Port] = struct{}{}
 		if !isLocalManaged && lease != nil {
-			if p.Enabled && p.VPNLeaseID == lease.ID {
+			if p.Enabled && p.ForwardTarget == nil && p.VPNLeaseID == lease.ID {
 				usedSeats++
 			}
-			if p.Enabled && p.VPNLeaseID == lease.ID && p.VPNServerIP != "" {
+			if p.Enabled && p.ForwardTarget == nil && p.VPNLeaseID == lease.ID && p.VPNServerIP != "" {
 				usedServers[p.VPNServerIP] = true
 			}
-		} else if isAutoWARP && p.Enabled && p.VPNProvider == model.VPNProviderWARP && p.VPNServerIP != "" {
+		} else if isAutoWARP && p.Enabled && p.ForwardTarget == nil && p.VPNProvider == model.VPNProviderWARP && p.VPNServerIP != "" {
 			usedServers[p.VPNServerIP] = true
 		}
 	}
@@ -1316,10 +1356,25 @@ func (s *VPNService) EditProxy(ctx context.Context, port int, req model.EditProx
 		s.stopPortRuntime(p.Port, true, model.VPNStateStopped, "")
 		s.engine.RemoveProxy(p.Port, false)
 	} else if !wasEnabled {
-		if err := s.engine.UpsertProxyWithUpstream(*p, nil); err != nil {
-			return nil, err
+		if p.ForwardTarget != nil {
+			if ov, oerr := s.repo.GetPortForwardOverride(ctx, p.Port); oerr == nil && ov != nil {
+				if err := s.launchForwardSupervisor(*p, *ov, nil, 0); err != nil {
+					return nil, err
+				}
+			} else {
+				p.ForwardTarget = nil
+				rev, _ = s.repo.UpsertProxy(ctx, *p)
+				if err := s.engine.UpsertProxyWithUpstream(*p, nil); err != nil {
+					return nil, err
+				}
+				s.launchPortSupervisor(*p)
+			}
+		} else {
+			if err := s.engine.UpsertProxyWithUpstream(*p, nil); err != nil {
+				return nil, err
+			}
+			s.launchPortSupervisor(*p)
 		}
-		s.launchPortSupervisor(*p)
 	} else {
 		// Keep existing live upstream intact while updating auth/protocol in O(1)
 		s.rtMu.Lock()
@@ -1333,7 +1388,7 @@ func (s *VPNService) EditProxy(ctx context.Context, port int, req model.EditProx
 		if err := s.engine.UpsertProxyWithUpstream(*p, up); err != nil {
 			return nil, err
 		}
-		if locationChanged {
+		if locationChanged && p.ForwardTarget == nil {
 			if hasLiveSlot {
 				// Switch Geo asynchronously (Blue/Green if spare seat & RAM allow, else Stop-then-Start)
 				s.wg.Add(1)
@@ -1407,7 +1462,7 @@ func (s *VPNService) RotateVPNProxiesAsync(ctx context.Context, req model.Rotate
 			return nil, err
 		}
 		for _, p := range all {
-			if p.Enabled && p.Backend == model.BackendVPN {
+			if p.Enabled && p.Backend == model.BackendVPN && p.ForwardTarget == nil {
 				targets = append(targets, p)
 			}
 		}
@@ -1418,6 +1473,9 @@ func (s *VPNService) RotateVPNProxiesAsync(ctx context.Context, req model.Rotate
 				return nil, err
 			}
 			if p != nil && p.Enabled {
+				if p.ForwardTarget != nil {
+					return nil, fmt.Errorf("port %d đang bật Forward tạm thời sang %s — hãy gỡ Forward trước khi xoay IP VPN", p.Port, fallback(p.ForwardTarget.Label, p.ForwardTarget.Addr))
+				}
 				targets = append(targets, *p)
 			}
 		}
@@ -2034,7 +2092,7 @@ func (s *VPNService) rotateOnePort(ctx context.Context, port int, force bool, re
 	}()
 
 	p, err := s.repo.GetProxy(rotCtx, port)
-	if err != nil || p == nil || !p.Enabled {
+	if err != nil || p == nil || !p.Enabled || p.ForwardTarget != nil {
 		return
 	}
 	lease, err := s.repo.GetVPNLease(rotCtx, p.VPNLeaseID)
@@ -2043,20 +2101,30 @@ func (s *VPNService) rotateOnePort(ctx context.Context, port int, force bool, re
 		return
 	}
 
-	// Exclude other ports' servers + current server to prefer a fresh server on rotate (H1/H3)
-	excl := s.activeServersForAccount(lease.AccountID, port)
-	if p.VPNServerIP != "" {
-		excl[p.VPNServerIP] = true
-	}
-	targetLoc, newServerIP, err := s.pickNextLocationAndServer(rotCtx, *lease, *p, excl, reason)
-	if err != nil {
-		// Single-endpoint fallback (file / microwarp / custom single WARP endpoint): reconnect cleanly
-		if p.VPNServerIP != "" && (lease.Provider == model.VPNProviderFile || lease.Provider == model.VPNProviderMicroWARP || lease.Provider == model.VPNProviderWARP) {
-			targetLoc = p.VPNLocation
-			newServerIP = p.VPNServerIP
-		} else {
-			s.setRuntimeState(port, rt.state, "", "", 0, "xoay thất bại: "+err.Error(), nil)
-			return
+	// Exclude other ports' servers + current server to prefer a fresh server on rotate (H1/H3).
+	// For explicit "source-switch", honor the newly chosen VPNLocation/VPNServerIP directly!
+	var (
+		targetLoc   string
+		newServerIP string
+	)
+	if reason == "source-switch" && p.VPNServerIP != "" {
+		targetLoc = p.VPNLocation
+		newServerIP = p.VPNServerIP
+	} else {
+		excl := s.activeServersForAccount(lease.AccountID, port)
+		if reason != "source-switch" && p.VPNServerIP != "" {
+			excl[p.VPNServerIP] = true
+		}
+		targetLoc, newServerIP, err = s.pickNextLocationAndServer(rotCtx, *lease, *p, excl, reason)
+		if err != nil {
+			// Single-endpoint fallback (file / microwarp / custom single WARP endpoint): reconnect cleanly
+			if p.VPNServerIP != "" && (lease.Provider == model.VPNProviderFile || lease.Provider == model.VPNProviderMicroWARP || lease.Provider == model.VPNProviderWARP) {
+				targetLoc = p.VPNLocation
+				newServerIP = p.VPNServerIP
+			} else {
+				s.setRuntimeState(port, rt.state, "", "", 0, "xoay thất bại: "+err.Error(), nil)
+				return
+			}
 		}
 	}
 
@@ -2294,8 +2362,8 @@ func (s *VPNService) pickNextLocationAndServer(ctx context.Context, lease model.
 	if scope == "" {
 		scope = model.VPNRotateSameLocation
 	}
-	// Explicit geo-change or single-pool providers always use the port's target VPNLocation directly
-	if reason == "geo-change" || lease.Provider == model.VPNProviderFile || lease.Provider == model.VPNProviderWARP || lease.Provider == model.VPNProviderMicroWARP || scope == model.VPNRotateSameLocation {
+	// Explicit geo-change, source-switch, or single-pool providers always use the port's target VPNLocation directly
+	if reason == "geo-change" || reason == "source-switch" || lease.Provider == model.VPNProviderFile || lease.Provider == model.VPNProviderWARP || lease.Provider == model.VPNProviderMicroWARP || scope == model.VPNRotateSameLocation {
 		srv, err := s.pickServerForLease(ctx, lease, p.VPNLocation, exclude)
 		return p.VPNLocation, srv, err
 	}
@@ -2791,6 +2859,9 @@ func (s *VPNService) SleepPort(ctx context.Context, port int, reason string) err
 	if !p.Enabled {
 		return nil
 	}
+	if p.ForwardTarget != nil {
+		return fmt.Errorf("port %d đang bật Forward tạm thời — không cần đưa vào chế độ ngủ", port)
+	}
 	s.stopPortRuntime(port, true, model.VPNStateSleeping, reason)
 	_ = s.engine.UpsertProxyWithUpstream(*p, nil)
 	go s.pushVPNStats(context.Background(), true)
@@ -2808,6 +2879,9 @@ func (s *VPNService) WakePort(ctx context.Context, port int) error {
 	}
 	if !p.Enabled {
 		return fmt.Errorf("port %d đang bị tắt", port)
+	}
+	if p.ForwardTarget != nil {
+		return nil
 	}
 	lease, err := s.repo.GetVPNLease(ctx, p.VPNLeaseID)
 	if err != nil || lease == nil {
@@ -2827,7 +2901,7 @@ func (s *VPNService) WakePort(ctx context.Context, port int) error {
 	// Enforce lease seat_budget across currently active tunnels so waking a failed/sleeping port cannot exceed budget.
 	activeSeats := 0
 	for _, op := range allProxies {
-		if op.Port == port || !op.Enabled || op.VPNLeaseID != lease.ID {
+		if op.Port == port || !op.Enabled || op.ForwardTarget != nil || op.VPNLeaseID != lease.ID {
 			continue
 		}
 		if ort := s.runtimes[op.Port]; ort != nil {
@@ -3055,6 +3129,7 @@ func (s *VPNService) runVPNScheduler(ctx context.Context) {
 		case <-autoRotTicker.C:
 			s.runVPNAutoRotatePass(ctx)
 		case <-idleTicker.C:
+			s.runForwardExpiryPass(ctx)
 			s.runVPNIdleSleepPass(ctx)
 		case <-statsTicker.C:
 			s.pushVPNStats(ctx, true)
@@ -3074,7 +3149,7 @@ func (s *VPNService) runVPNIdleSleepPass(ctx context.Context) {
 	defs := s.GetDefaults(ctx)
 	now := time.Now()
 	for _, p := range proxies {
-		if !p.Enabled || p.Backend != model.BackendVPN {
+		if !p.Enabled || p.Backend != model.BackendVPN || p.ForwardTarget != nil {
 			continue
 		}
 		// MicroWARP direct sidecar spawns 0 sing-box processes (~0 MB overhead per port), so skip auto-sleep
@@ -3129,7 +3204,7 @@ func (s *VPNService) runVPNAutoRotatePass(ctx context.Context) {
 		if rotMin < 0 {
 			rotMin = defs.DefaultAutoRotateMin
 		}
-		if !p.Enabled || rotMin <= 0 {
+		if !p.Enabled || p.ForwardTarget != nil || rotMin <= 0 {
 			continue
 		}
 		// Never wastefully wake a sleeping VPN tunnel just to rotate it!
@@ -3415,6 +3490,9 @@ func (s *VPNService) RestoreFromHub(ctx context.Context, hubURL, nodeID, restore
 		if p.Backend == "" {
 			p.Backend = model.BackendVPN
 		}
+		// Forward overrides hold node-encrypted secrets only in local node.db, so on VPS rebuild
+		// always restore cleanly back to the port's underlying VPN configuration.
+		p.ForwardTarget = nil
 		isLocalLease := false
 		if strings.HasPrefix(p.VPNLeaseID, model.AutoWARPLeasePrefix) {
 			isLocalLease = true
@@ -3829,6 +3907,58 @@ func (s *VPNService) buildMux() *http.ServeMux {
 			return
 		}
 		writeJSON(w, http.StatusCreated, res)
+	})
+
+	mux.HandleFunc("POST /agent/v1/vpn/proxies/{port}/source", func(w http.ResponseWriter, r *http.Request) {
+		port, err := strconv.Atoi(r.PathValue("port"))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid port")
+			return
+		}
+		var req model.SwitchVPNSourceRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		res, err := s.SwitchProxySource(r.Context(), port, req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("PUT /agent/v1/vpn/proxies/{port}/forward", func(w http.ResponseWriter, r *http.Request) {
+		port, err := strconv.Atoi(r.PathValue("port"))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid port")
+			return
+		}
+		var req model.AgentSetForwardRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		res, err := s.SetProxyForward(r.Context(), port, req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("DELETE /agent/v1/vpn/proxies/{port}/forward", func(w http.ResponseWriter, r *http.Request) {
+		port, err := strconv.Atoi(r.PathValue("port"))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid port")
+			return
+		}
+		res, err := s.ClearProxyForward(r.Context(), port)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 	})
 
 	// H3: VPN rotate is asynchronous and always returns HTTP 202 Accepted immediately!

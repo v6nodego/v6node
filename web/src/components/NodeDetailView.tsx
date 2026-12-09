@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  ArrowLeftRight,
   ArrowUp,
   ArrowDown,
   RefreshCw,
@@ -24,6 +25,7 @@ import {
   Laptop,
   Radio,
   Unlink,
+  Undo2,
 } from 'lucide-react';
 import { apiFetch, formatBytes } from '../api';
 import {
@@ -51,6 +53,7 @@ import {
   VPNLocation,
 } from '../types';
 import { Toast } from './Toast';
+import { VPNSourceForwardModal, formatForwardRemaining } from './VPNSourceForwardModal';
 
 interface Props {
   nodeId: string;
@@ -178,6 +181,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   const [editTags, setEditTags] = useState('');
 
   // Quick rotate link / restore / check / logs popups
+  const [switchForwardPort, setSwitchForwardPort] = useState<HubMirrorProxy | null>(null);
   const [rotateLinkInfo, setRotateLinkInfo] = useState<{ port: number; url: string; post_url: string } | null>(null);
   const [restoreInfo, setRestoreInfo] = useState<{ restore_token: string; command: string } | null>(null);
   const [checkResult, setCheckResult] = useState<ProxyCheckResult | null>(null);
@@ -1232,6 +1236,8 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
 
   const vpnStateBadge = (state?: string) => {
     switch (state) {
+      case 'forwarding':
+        return <span className="rounded bg-cyan-500/15 border border-cyan-500/40 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-300 uppercase">forward</span>;
       case 'online':
         return <span className="rounded bg-emerald-500/15 border border-emerald-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 uppercase">online</span>;
       case 'sleeping':
@@ -1259,6 +1265,19 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
       loc.key.toLowerCase().includes(q)
     );
   });
+
+  const handleClearForwardQuick = async (p: HubMirrorProxy) => {
+    setBusy(true);
+    try {
+      await apiFetch(`/api/v1/nodes/${p.node_id}/proxies/${p.port}/forward`, { method: 'DELETE' });
+      notify('ok', `Đã gỡ Forward trên port ${p.port} — đang quay về VPN gốc`);
+      await loadAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Gỡ Forward thất bại');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -2101,29 +2120,50 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                     <td className="px-3 py-2.5 font-mono text-emerald-300">
                       {isVPN || p.backend === 'vpn' ? (
                         <div className="space-y-0.5">
-                          <div className="flex items-center gap-1.5">
-                            {vpnStateBadge(p.vpn_state)}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {vpnStateBadge(p.forward_target ? 'forwarding' : p.vpn_state)}
                             <span>{p.exit_ip || p.egress_ip || '(đang xác minh...)'}</span>
                             {p.exit_country && <span className="rounded bg-slate-800 px-1 text-[10px] text-amber-300">{p.exit_country}</span>}
                             {p.latency_ms ? <span className="text-[10px] text-slate-400">{p.latency_ms}ms</span> : null}
                           </div>
-                          <div className="text-[10px] text-slate-400 flex flex-wrap items-center gap-1.5">
-                            <span>{p.vpn_provider?.toUpperCase()} · {p.vpn_location || '—'} · gen #{p.generation}</span>
-                            <button
-                              type="button"
-                              onClick={() => void openPortSettings(p)}
-                              title="Cài đặt tự xoay IP, chiến lược xoay, tự ngắt nhàn rỗi & đổi Geo"
-                              className="rounded border border-slate-700/80 bg-slate-950/80 hover:border-violet-500/60 px-1.5 py-0.5 text-[10px] text-violet-300 font-sans cursor-pointer"
-                            >
-                              {effectiveRotLabel(p.auto_rotate_min)}
-                              {p.vpn_provider !== 'file' && p.vpn_provider !== 'warp' && p.vpn_provider !== 'microwarp'
-                                ? ` · ${rotateScopeLabel(p)}`
-                                : ''}
-                              {p.vpn_provider !== 'microwarp' && effectiveIdleLabel(p.idle_disconnect_min)
-                                ? ` · ${effectiveIdleLabel(p.idle_disconnect_min)}`
-                                : ''}
-                            </button>
-                          </div>
+                          {p.forward_target ? (
+                            <div className="text-[10px] flex flex-wrap items-center gap-1.5 font-sans">
+                              <span className="rounded bg-cyan-500/15 border border-cyan-500/35 px-1.5 py-0.5 text-cyan-200 font-medium">
+                                → {p.forward_target.label || p.forward_target.addr} ({p.forward_target.scheme.toUpperCase()})
+                                {p.forward_target.expires_at ? ` · ${formatForwardRemaining(p.forward_target.expires_at)}` : ''}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={!node.online || busy}
+                                onClick={() => void handleClearForwardQuick(p)}
+                                title="Gỡ Forward ngay và quay về VPN gốc"
+                                className="inline-flex items-center gap-0.5 rounded border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 disabled:opacity-40 px-1.5 py-0.5 text-[10px] text-amber-300 cursor-pointer"
+                              >
+                                <Undo2 className="h-2.5 w-2.5" /> Gỡ
+                              </button>
+                              <span className="text-slate-500 font-mono">
+                                (gốc: {p.vpn_provider?.toUpperCase()} · {p.vpn_location || '—'})
+                              </span>
+                            </div>
+                          ) : (
+                            <div className="text-[10px] text-slate-400 flex flex-wrap items-center gap-1.5">
+                              <span>{p.vpn_provider?.toUpperCase()} · {p.vpn_location || '—'} · gen #{p.generation}</span>
+                              <button
+                                type="button"
+                                onClick={() => void openPortSettings(p)}
+                                title="Cài đặt tự xoay IP, chiến lược xoay, tự ngắt nhàn rỗi & đổi Geo"
+                                className="rounded border border-slate-700/80 bg-slate-950/80 hover:border-violet-500/60 px-1.5 py-0.5 text-[10px] text-violet-300 font-sans cursor-pointer"
+                              >
+                                {effectiveRotLabel(p.auto_rotate_min)}
+                                {p.vpn_provider !== 'file' && p.vpn_provider !== 'warp' && p.vpn_provider !== 'microwarp'
+                                  ? ` · ${rotateScopeLabel(p)}`
+                                  : ''}
+                                {p.vpn_provider !== 'microwarp' && effectiveIdleLabel(p.idle_disconnect_min)
+                                  ? ` · ${effectiveIdleLabel(p.idle_disconnect_min)}`
+                                  : ''}
+                              </button>
+                            </div>
+                          )}
                           {p.last_error && (
                             <div className="text-[10px] text-rose-400 font-sans truncate max-w-xs" title={p.last_error}>
                               {p.last_error}
@@ -2226,6 +2266,20 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                           </span>
                         )}
                       </span>
+                      {(isVPN || p.backend === 'vpn') && (
+                        <button
+                          onClick={() => setSwitchForwardPort(p)}
+                          disabled={!node.online || busy}
+                          title="Đổi nguồn VPN / Vị trí Geo / Forward tạm thời sang proxy khác (giữ nguyên user:pass & port)"
+                          className={`rounded border p-1.5 disabled:opacity-40 cursor-pointer ${
+                            p.forward_target
+                              ? 'border-cyan-500/60 bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300'
+                              : 'border-slate-700 bg-slate-900 hover:bg-slate-800 text-cyan-300'
+                          }`}
+                        >
+                          <ArrowLeftRight className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                       <button
                         onClick={() => void openPortSettings(p)}
                         disabled={!rowOwnerOnline || busy}
@@ -2240,7 +2294,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                       >
                         <SlidersHorizontal className="h-3.5 w-3.5" />
                       </button>
-                      {(isVPN || p.backend === 'vpn') && p.vpn_provider !== 'microwarp' && (
+                      {(isVPN || p.backend === 'vpn') && p.vpn_provider !== 'microwarp' && !p.forward_target && (
                         <button
                           onClick={() => void handleToggleSleep(p)}
                           disabled={!node.online || busy}
@@ -2257,13 +2311,20 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                           isRowRelay &&
                           Boolean(p.relay_strategy && p.relay_strategy !== 'pinned') &&
                           p.relay_rotate_mode !== 'same_exit_only';
-                        const disableRotate = !rowOwnerOnline || busy || (isRowRelay && p.egress_family === 'ipv4' && !canSwitchExit);
+                        const isForwarding = Boolean(p.forward_target);
+                        const disableRotate =
+                          !rowOwnerOnline ||
+                          busy ||
+                          isForwarding ||
+                          (isRowRelay && p.egress_family === 'ipv4' && !canSwitchExit);
                         return (
                           <button
                             onClick={() => void handleRotate([p], false, false)}
                             disabled={disableRotate}
                             title={
-                              isVPN
+                              isForwarding
+                                ? 'Đang bật Forward tạm thời — hãy gỡ Forward trước khi xoay IP VPN'
+                                : isVPN
                                 ? 'Đổi IP VPN (theo chiến lược xoay của port)'
                                 : isRowRelay
                                 ? canSwitchExit
@@ -3791,6 +3852,20 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
             </div>
           </div>
         </div>
+      )}
+
+      {/* VPN Live Source Switch & Temporary Upstream Forward Modal */}
+      {switchForwardPort && (
+        <VPNSourceForwardModal
+          proxy={switchForwardPort}
+          leases={vpnLeases}
+          onClose={() => setSwitchForwardPort(null)}
+          onDone={(text) => {
+            setSwitchForwardPort(null);
+            notify('ok', text);
+            void loadAll();
+          }}
+        />
       )}
     </div>
   );

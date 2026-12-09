@@ -141,6 +141,21 @@ CREATE TABLE IF NOT EXISTS exit_slots (
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS port_forward_overrides (
+	port INTEGER PRIMARY KEY,
+	kind TEXT NOT NULL,
+	label TEXT NOT NULL DEFAULT '',
+	target_node_id TEXT NOT NULL DEFAULT '',
+	target_port INTEGER NOT NULL DEFAULT 0,
+	scheme TEXT NOT NULL,
+	addr TEXT NOT NULL,
+	creds_enc TEXT NOT NULL DEFAULT '',
+	allow_loopback INTEGER NOT NULL DEFAULT 0,
+	expires_at TEXT,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
 `
 
 // NodeRepo manages all SQLite state for a VPS Node.
@@ -177,6 +192,7 @@ func OpenNodeRepo(path string) (*NodeRepo, error) {
 		{"relay_tag_filter_json", "TEXT NOT NULL DEFAULT ''"},
 		{"relay_failback_mode", "TEXT NOT NULL DEFAULT ''"},
 		{"relay_rotate_mode", "TEXT NOT NULL DEFAULT ''"},
+		{"forward_json", "TEXT NOT NULL DEFAULT ''"},
 	}); err != nil {
 		_ = sqldb.Close()
 		return nil, fmt.Errorf("migrate node proxies columns: %w", err)
@@ -375,17 +391,23 @@ func upsertProxyTx(ctx context.Context, tx *sql.Tx, p model.Proxy) error {
 			relayTagJSON = string(b)
 		}
 	}
+	forwardJSON := ""
+	if p.ForwardTarget != nil {
+		if b, merr := json.Marshal(p.ForwardTarget); merr == nil {
+			forwardJSON = string(b)
+		}
+	}
 	_, err := tx.ExecContext(ctx, `
 		INSERT INTO proxies(
 			port, backend, protocol, username, password, egress_ip, egress_family,
 			ipv4_fallback, shared_base, enabled, auto_rotate_min, idle_disconnect_min, generation,
 			note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
-			vpn_rotate_scope, vpn_rotate_pool_json,
+			vpn_rotate_scope, vpn_rotate_pool_json, forward_json,
 			relay_exit_node_id, relay_exit_slot_id,
 			relay_strategy, relay_pool_scope, relay_exit_pool_json, relay_tag_filter_json,
 			relay_failback_mode, relay_rotate_mode,
 			last_rotated_at, created_at, updated_at
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(port) DO UPDATE SET
 			backend=excluded.backend,
 			protocol=excluded.protocol,
@@ -406,6 +428,7 @@ func upsertProxyTx(ctx context.Context, tx *sql.Tx, p model.Proxy) error {
 			vpn_server_ip=excluded.vpn_server_ip,
 			vpn_rotate_scope=excluded.vpn_rotate_scope,
 			vpn_rotate_pool_json=excluded.vpn_rotate_pool_json,
+			forward_json=excluded.forward_json,
 			relay_exit_node_id=excluded.relay_exit_node_id,
 			relay_exit_slot_id=excluded.relay_exit_slot_id,
 			relay_strategy=excluded.relay_strategy,
@@ -421,7 +444,7 @@ func upsertProxyTx(ctx context.Context, tx *sql.Tx, p model.Proxy) error {
 		boolInt(p.IPv4Fallback), boolInt(p.SharedBase), boolInt(p.Enabled),
 		p.AutoRotateMin, p.IdleDisconnectMin, p.Generation, p.Note,
 		p.VPNLeaseID, p.VPNProvider, p.VPNLocation, p.VPNServerIP,
-		p.VPNRotateScope, poolJSON,
+		p.VPNRotateScope, poolJSON, forwardJSON,
 		p.RelayExitNodeID, p.RelayExitSlotID,
 		p.RelayStrategy, p.RelayPoolScope, relayPoolJSON, relayTagJSON,
 		p.RelayFailbackMode, p.RelayRotateMode,
@@ -461,6 +484,7 @@ func (r *NodeRepo) DeleteProxy(ctx context.Context, port int) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	_, _ = tx.ExecContext(ctx, `DELETE FROM port_forward_overrides WHERE port = ?`, port)
 	n, _ := res.RowsAffected()
 	if n == 0 {
 		return r.CurrentRev(ctx)
@@ -481,7 +505,7 @@ func (r *NodeRepo) GetProxy(ctx context.Context, port int) (*model.Proxy, error)
 		SELECT port, backend, protocol, username, password, egress_ip, egress_family,
 		       ipv4_fallback, shared_base, enabled, auto_rotate_min, idle_disconnect_min, generation,
 		       note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
-		       vpn_rotate_scope, vpn_rotate_pool_json,
+		       vpn_rotate_scope, vpn_rotate_pool_json, forward_json,
 		       relay_exit_node_id, relay_exit_slot_id,
 		       relay_strategy, relay_pool_scope, relay_exit_pool_json, relay_tag_filter_json,
 		       relay_failback_mode, relay_rotate_mode,
@@ -504,7 +528,7 @@ func (r *NodeRepo) ListProxies(ctx context.Context) ([]model.Proxy, error) {
 		SELECT port, backend, protocol, username, password, egress_ip, egress_family,
 		       ipv4_fallback, shared_base, enabled, auto_rotate_min, idle_disconnect_min, generation,
 		       note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
-		       vpn_rotate_scope, vpn_rotate_pool_json,
+		       vpn_rotate_scope, vpn_rotate_pool_json, forward_json,
 		       relay_exit_node_id, relay_exit_slot_id,
 		       relay_strategy, relay_pool_scope, relay_exit_pool_json, relay_tag_filter_json,
 		       relay_failback_mode, relay_rotate_mode,
@@ -544,7 +568,7 @@ func (r *NodeRepo) SnapshotAllProxies(ctx context.Context) (string, int64, []mod
 		SELECT port, backend, protocol, username, password, egress_ip, egress_family,
 		       ipv4_fallback, shared_base, enabled, auto_rotate_min, idle_disconnect_min, generation,
 		       note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
-		       vpn_rotate_scope, vpn_rotate_pool_json,
+		       vpn_rotate_scope, vpn_rotate_pool_json, forward_json,
 		       relay_exit_node_id, relay_exit_slot_id,
 		       relay_strategy, relay_pool_scope, relay_exit_pool_json, relay_tag_filter_json,
 		       relay_failback_mode, relay_rotate_mode,
@@ -816,13 +840,13 @@ func scanProxy(s rowScanner) (model.Proxy, error) {
 	var p model.Proxy
 	var v4fb, shared, enabled int
 	var lastRot sql.NullString
-	var poolJSON, relayPoolJSON, relayTagJSON string
+	var poolJSON, forwardJSON, relayPoolJSON, relayTagJSON string
 	var created, updated string
 	err := s.Scan(
 		&p.Port, &p.Backend, &p.Protocol, &p.Username, &p.Password, &p.EgressIP, &p.EgressFamily,
 		&v4fb, &shared, &enabled, &p.AutoRotateMin, &p.IdleDisconnectMin, &p.Generation,
 		&p.Note, &p.VPNLeaseID, &p.VPNProvider, &p.VPNLocation, &p.VPNServerIP,
-		&p.VPNRotateScope, &poolJSON,
+		&p.VPNRotateScope, &poolJSON, &forwardJSON,
 		&p.RelayExitNodeID, &p.RelayExitSlotID,
 		&p.RelayStrategy, &p.RelayPoolScope, &relayPoolJSON, &relayTagJSON,
 		&p.RelayFailbackMode, &p.RelayRotateMode,
@@ -836,6 +860,12 @@ func scanProxy(s rowScanner) (model.Proxy, error) {
 	}
 	if poolJSON != "" {
 		_ = json.Unmarshal([]byte(poolJSON), &p.VPNRotatePool)
+	}
+	if forwardJSON != "" {
+		var ft model.ProxyForwardInfo
+		if json.Unmarshal([]byte(forwardJSON), &ft) == nil && (ft.Kind != "" || ft.Addr != "") {
+			p.ForwardTarget = &ft
+		}
 	}
 	if relayPoolJSON != "" {
 		_ = json.Unmarshal([]byte(relayPoolJSON), &p.RelayExitPool)
@@ -1332,4 +1362,135 @@ func scanExitSlot(s rowScanner) (model.ExitSlot, error) {
 	e.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
 	e.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
 	return e, nil
+}
+
+// --- Temporary Upstream Forward Overrides (Encrypted local credentials) ---
+
+type forwardCredsBlob struct {
+	Username string `json:"u,omitempty"`
+	Password string `json:"p,omitempty"`
+}
+
+// UpsertPortForwardOverride persists a per-port upstream forward override with AES-256-GCM encrypted credentials.
+func (r *NodeRepo) UpsertPortForwardOverride(ctx context.Context, o model.PortForwardOverride) error {
+	now := time.Now().UTC()
+	if o.CreatedAt.IsZero() {
+		o.CreatedAt = now
+	}
+	o.UpdatedAt = now
+	credsEnc := ""
+	if o.Username != "" || o.Password != "" {
+		b, err := json.Marshal(forwardCredsBlob{Username: o.Username, Password: o.Password})
+		if err != nil {
+			return err
+		}
+		credsEnc, err = r.encryptSecret(string(b))
+		if err != nil {
+			return fmt.Errorf("encrypt forward credentials for port %d: %w", o.Port, err)
+		}
+	}
+	var expAt any
+	if o.ExpiresAt != nil && !o.ExpiresAt.IsZero() {
+		expAt = o.ExpiresAt.UTC().Format(time.RFC3339Nano)
+	}
+	_, err := r.db.ExecContext(ctx, `
+		INSERT INTO port_forward_overrides(
+			port, kind, label, target_node_id, target_port, scheme, addr,
+			creds_enc, allow_loopback, expires_at, created_at, updated_at
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(port) DO UPDATE SET
+			kind=excluded.kind,
+			label=excluded.label,
+			target_node_id=excluded.target_node_id,
+			target_port=excluded.target_port,
+			scheme=excluded.scheme,
+			addr=excluded.addr,
+			creds_enc=excluded.creds_enc,
+			allow_loopback=excluded.allow_loopback,
+			expires_at=excluded.expires_at,
+			updated_at=excluded.updated_at
+	`, o.Port, o.Kind, o.Label, o.TargetNodeID, o.TargetPort, o.Scheme, o.Addr,
+		credsEnc, boolInt(o.AllowLoopback), expAt,
+		o.CreatedAt.UTC().Format(time.RFC3339Nano),
+		o.UpdatedAt.UTC().Format(time.RFC3339Nano),
+	)
+	return err
+}
+
+// GetPortForwardOverride fetches and decrypts a port's active forward override, or nil if none exists.
+func (r *NodeRepo) GetPortForwardOverride(ctx context.Context, port int) (*model.PortForwardOverride, error) {
+	row := r.db.QueryRowContext(ctx, `
+		SELECT port, kind, label, target_node_id, target_port, scheme, addr,
+		       creds_enc, allow_loopback, expires_at, created_at, updated_at
+		FROM port_forward_overrides WHERE port = ?
+	`, port)
+	o, err := r.scanPortForwardOverride(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &o, nil
+}
+
+// ListPortForwardOverrides returns all persisted port forward overrides ordered by port.
+func (r *NodeRepo) ListPortForwardOverrides(ctx context.Context) ([]model.PortForwardOverride, error) {
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT port, kind, label, target_node_id, target_port, scheme, addr,
+		       creds_enc, allow_loopback, expires_at, created_at, updated_at
+		FROM port_forward_overrides ORDER BY port ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.PortForwardOverride
+	for rows.Next() {
+		o, err := r.scanPortForwardOverride(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	return out, rows.Err()
+}
+
+// DeletePortForwardOverride removes a port's forward override.
+func (r *NodeRepo) DeletePortForwardOverride(ctx context.Context, port int) error {
+	_, err := r.db.ExecContext(ctx, `DELETE FROM port_forward_overrides WHERE port = ?`, port)
+	return err
+}
+
+func (r *NodeRepo) scanPortForwardOverride(s rowScanner) (model.PortForwardOverride, error) {
+	var o model.PortForwardOverride
+	var credsEnc, created, updated string
+	var allowLB int
+	var expAt sql.NullString
+	if err := s.Scan(
+		&o.Port, &o.Kind, &o.Label, &o.TargetNodeID, &o.TargetPort, &o.Scheme, &o.Addr,
+		&credsEnc, &allowLB, &expAt, &created, &updated,
+	); err != nil {
+		return o, err
+	}
+	o.AllowLoopback = allowLB != 0
+	if credsEnc != "" {
+		plain, err := r.decryptSecret(credsEnc)
+		if err != nil {
+			return o, fmt.Errorf("decrypt forward credentials for port %d: %w", o.Port, err)
+		}
+		var blob forwardCredsBlob
+		if json.Unmarshal([]byte(plain), &blob) == nil {
+			o.Username = blob.Username
+			o.Password = blob.Password
+		}
+	}
+	if expAt.Valid && expAt.String != "" {
+		if t, err := time.Parse(time.RFC3339Nano, expAt.String); err == nil {
+			o.ExpiresAt = &t
+		}
+	}
+	o.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
+	o.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
+	return o, nil
 }

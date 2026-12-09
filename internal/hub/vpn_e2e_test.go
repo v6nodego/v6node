@@ -2280,3 +2280,548 @@ func TestHubLocalMicroWARPNoLeaseE2E(t *testing.T) {
 		}
 	}
 }
+
+func TestHubVPNLiveSourceSwitchAndTempForwardE2E(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	// 1. Mock NordVPN API with 2 distinct locations (US New York & SG Singapore)
+	nordPrivKey := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	srvPubUS := base64.StdEncoding.EncodeToString([]byte("11111111111111111111111111111111"))
+	srvPubSG := base64.StdEncoding.EncodeToString([]byte("22222222222222222222222222222222"))
+
+	nordMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/credentials":
+			_, _ = fmt.Fprintf(w, `{"nordlynx_private_key":"%s"}`, nordPrivKey)
+		case "/services":
+			exp := time.Now().UTC().Add(365 * 24 * time.Hour).Format("2006-01-02 15:04:05")
+			_, _ = fmt.Fprintf(w, `[{"expires_at":"%s","service":{"identifier":"vpn"}}]`, exp)
+		case "/servers":
+			_, _ = fmt.Fprintf(w, `[
+				{"hostname":"us201.nordvpn.com","station":"198.51.100.201","load":10,"status":"online","groups":[{"id":11}],
+				 "locations":[{"country":{"id":228,"code":"US","name":"United States","city":{"id":1,"name":"New York"}}}],
+				 "technologies":[{"identifier":"wireguard_udp","pivot":{"status":"online"},"metadata":[{"name":"public_key","value":"%s"}]}]},
+				{"hostname":"sg202.nordvpn.com","station":"198.51.100.202","load":12,"status":"online","groups":[{"id":11}],
+				 "locations":[{"country":{"id":195,"code":"SG","name":"Singapore","city":{"id":2,"name":"Singapore"}}}],
+				 "technologies":[{"identifier":"wireguard_udp","pivot":{"status":"online"},"metadata":[{"name":"public_key","value":"%s"}]}]}
+			]`, srvPubUS, srvPubSG)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer nordMock.Close()
+
+	// 2. Mock WARP registration API for 1-click Auto-WARP switch
+	warpAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id":"sf-warp-dev",
+			"token":"sf-warp-tok",
+			"config":{
+				"client_id":"AQID",
+				"peers":[{"public_key":"bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=","endpoint":{"host":"162.159.192.1:2408"}}],
+				"interface":{"addresses":{"v4":"172.16.0.2","v6":"2606:4700:110::2"}}
+			}
+		}`))
+	}))
+	defer warpAPI.Close()
+
+	// 3. Start Central Hub
+	hubDir := t.TempDir()
+	hubNordCat := nordvpn.NewCatalog(filepath.Join(hubDir, "nord-cache.json"), nordMock.Client())
+	hubNordCat.SetServersURL(nordMock.URL + "/servers")
+
+	hubSvc, err := hub.NewService(hub.Config{
+		DataDir:          hubDir,
+		MasterKeyPath:    filepath.Join(hubDir, "master.key"),
+		AdminUser:        "admin",
+		AdminPass:        "AdminSF123!",
+		QuickRotateCD:    5 * time.Second,
+		VPNQuickRotateCD: 5 * time.Second,
+		NordCatalog:      hubNordCat,
+		NordCredURL:      nordMock.URL + "/credentials",
+		NordSvcURL:       nordMock.URL + "/services",
+	})
+	if err != nil {
+		t.Fatalf("NewService hub: %v", err)
+	}
+	defer hubSvc.Close()
+
+	ts := httptest.NewServer(hubSvc.Handler())
+	defer ts.Close()
+	cli := ts.Client()
+
+	respLogin, rawLogin := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/auth/login", "", nil, "", map[string]string{
+		"username": "admin", "password": "AdminSF123!",
+	})
+	if respLogin.StatusCode != http.StatusOK {
+		t.Fatalf("login failed: %d %s", respLogin.StatusCode, string(rawLogin))
+	}
+	var sessCookie *http.Cookie
+	for _, c := range respLogin.Cookies() {
+		if c.Name == "v6node_session" {
+			sessCookie = c
+		}
+	}
+	var loginBody struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	_ = json.Unmarshal(rawLogin, &loginBody)
+	csrf := loginBody.CSRFToken
+
+	// 4. Enroll 2 VPN Nodes: primary node (vps-vpn-sf) & restricted node (vps-vpn-restricted) for dual-node ACL test
+	enrollVPN := func(name string, portStart int, fakeRunner *fakeSingBoxRunner, warpExitIP string) (*agent.VPNService, string) {
+		_, rawTok := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/enroll-token", "", sessCookie, csrf, map[string]any{
+			"name": name, "node_kind": "vpn", "port_start": portStart, "max_proxies": 10,
+		})
+		var tokResp struct {
+			Token string `json:"token"`
+		}
+		_ = json.Unmarshal(rawTok, &tokResp)
+
+		vpnDir := t.TempDir()
+		nodeNordCat := nordvpn.NewCatalog(filepath.Join(vpnDir, "nord-cache.json"), nordMock.Client())
+		nodeNordCat.SetServersURL(nordMock.URL + "/servers")
+
+		prober := vpnbackend.NewProber(proxyengine.NewSSRFGuard(true))
+		prober.Connectivity = "http://connectivity.example.com/generate_204"
+		prober.FallbackEchos = []string{"http://ipify.example.com/json"}
+
+		svc, err := agent.NewVPNService(ctx, agent.VPNConfig{
+			DataDir:           vpnDir,
+			ListenHost:        "127.0.0.1",
+			IPv4Public:        "127.0.0.1",
+			PortStart:         portStart,
+			MaxProxies:        10,
+			GraceDrainSec:     1,
+			AllowInsecureHub:  true,
+			ProcessRunner:     fakeRunner,
+			WARPAPIBase:       warpAPI.URL,
+			WARPRegInterval:   -1,
+			WARPNativeStarter: func(ctx context.Context, cfg warp.NativeTunnelConfig) (vpnbackend.TunnelProcess, *proxyengine.UpstreamTarget, error) {
+				ln, err := net.Listen("tcp4", "127.0.0.1:0")
+				if err != nil {
+					return nil, nil, err
+				}
+				proc := &fakeSingBoxProc{ln: ln, doneCh: make(chan error, 1)}
+				go func() {
+					for {
+						c, err := ln.Accept()
+						if err != nil {
+							return
+						}
+						go serveFakeSingBoxSOCKS5(c, "", "", warpExitIP)
+					}
+				}()
+				return proc, &proxyengine.UpstreamTarget{Addr: ln.Addr().String()}, nil
+			},
+			Prober:            prober,
+			NordCatalog:       nodeNordCat,
+			StartQueue:        vpnbackend.NewStartQueue(4, 0, 0),
+			HealthInterval:    200 * time.Millisecond,
+			IdleCheckInterval: 100 * time.Millisecond,
+			StartupTimeout:    5 * time.Second,
+			MemAvailFn:        func() int64 { return 512 },
+			SkipVersionCheck:  true,
+		})
+		if err != nil {
+			t.Fatalf("NewVPNService %s: %v", name, err)
+		}
+		if err := svc.Start(ctx); err != nil {
+			t.Fatalf("start vpn %s: %v", name, err)
+		}
+		enr, err := svc.Enroll(ctx, ts.URL, tokResp.Token)
+		if err != nil {
+			t.Fatalf("enroll vpn %s: %v", name, err)
+		}
+		for dl := time.Now().Add(4 * time.Second); time.Now().Before(dl) && !hubSvc.Broker().IsOnline(enr.NodeID); {
+			time.Sleep(40 * time.Millisecond)
+		}
+		return svc, enr.NodeID
+	}
+
+	fakeRunner := &fakeSingBoxRunner{
+		serverToExitIP: map[string]string{
+			"198.51.100.201": "203.0.113.101", // NordVPN US
+			"198.51.100.202": "203.0.113.102", // NordVPN SG
+			"198.51.100.203": "203.0.113.103", // File WG
+		},
+	}
+	vpnAgent, nodeID := enrollVPN("vps-vpn-sf", 61950, fakeRunner, "104.28.99.55")
+	defer vpnAgent.Close()
+
+	restrictedRunner := &fakeSingBoxRunner{
+		serverToExitIP: map[string]string{"198.51.100.203": "203.0.113.204"},
+	}
+	restrictedAgent, restrictedNodeID := enrollVPN("vps-vpn-restricted", 61960, restrictedRunner, "104.28.99.66")
+	defer restrictedAgent.Close()
+
+	// 5. Add 2 VPN accounts at Hub: NordVPN + WireGuard File, and lease both to primary VPN Node
+	respNord, rawNord := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/vpn/accounts", "", sessCookie, csrf, map[string]any{
+		"name": "nord-sf", "provider": "nordvpn", "nord_credential": strings.Repeat("b2", 32), "max_concurrent": 4,
+	})
+	if respNord.StatusCode != http.StatusCreated {
+		t.Fatalf("create nord account: %d %s", respNord.StatusCode, string(rawNord))
+	}
+	var nordAcc model.VPNAccount
+	_ = json.Unmarshal(rawNord, &nordAcc)
+
+	wgConf := fmt.Sprintf(`[Interface]
+PrivateKey = %s
+Address = 10.66.0.2/32
+DNS = 1.1.1.1
+
+[Peer]
+PublicKey = %s
+Endpoint = 198.51.100.203:51820
+AllowedIPs = 0.0.0.0/0
+`, nordPrivKey, srvPubUS)
+	respFile, rawFile := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/vpn/accounts", "", sessCookie, csrf, map[string]any{
+		"name": "wg-file-sf", "provider": "file", "config_content": wgConf, "country": "DE", "city": "Frankfurt", "max_concurrent": 4,
+	})
+	if respFile.StatusCode != http.StatusCreated {
+		t.Fatalf("create file account: %d %s", respFile.StatusCode, string(rawFile))
+	}
+	var fileAcc model.VPNAccount
+	_ = json.Unmarshal(rawFile, &fileAcc)
+
+	_, rawNordL := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/vpn/accounts/"+nordAcc.ID+"/leases", "", sessCookie, csrf, map[string]any{
+		"node_id": nodeID, "seat_budget": 2,
+	})
+	var nordLease model.VPNAccountLease
+	_ = json.Unmarshal(rawNordL, &nordLease)
+
+	_, rawFileL := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/vpn/accounts/"+fileAcc.ID+"/leases", "", sessCookie, csrf, map[string]any{
+		"node_id": nodeID, "seat_budget": 2,
+	})
+	var fileLease model.VPNAccountLease
+	_ = json.Unmarshal(rawFileL, &fileLease)
+
+	_, rawRestL := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/vpn/accounts/"+fileAcc.ID+"/leases", "", sessCookie, csrf, map[string]any{
+		"node_id": restrictedNodeID, "seat_budget": 1,
+	})
+	var restLease model.VPNAccountLease
+	_ = json.Unmarshal(rawRestL, &restLease)
+
+	// Helper to fetch mirrored proxy on nodeID
+	waitProxy := func(targetNodeID string, port int, pred func(model.HubMirrorProxy) bool) model.HubMirrorProxy {
+		t.Helper()
+		var last model.HubMirrorProxy
+		for dl := time.Now().Add(6 * time.Second); time.Now().Before(dl); {
+			_, raw := doJSON(t, cli, http.MethodGet, ts.URL+"/api/v1/nodes/"+targetNodeID+"/proxies", "", sessCookie, "", nil)
+			var list []model.HubMirrorProxy
+			_ = json.Unmarshal(raw, &list)
+			for _, p := range list {
+				if p.Port == port {
+					last = p
+					if pred(p) {
+						return p
+					}
+				}
+			}
+			time.Sleep(60 * time.Millisecond)
+		}
+		t.Fatalf("timeout waiting for proxy %s:%d condition; last=%+v", targetNodeID, port, last)
+		return last
+	}
+
+	// Helper to dial HTTP proxy with fixed user:pass and read tunneled mock JSON body
+	probeProxyHTTP := func(port int, user, pass, targetURL string) string {
+		t.Helper()
+		c, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), 3*time.Second)
+		if err != nil {
+			t.Fatalf("dial 127.0.0.1:%d: %v", port, err)
+		}
+		defer c.Close()
+		authHdr := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
+		_, _ = fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: check.example.com\r\nProxy-Authorization: Basic %s\r\nConnection: close\r\n\r\n", targetURL, authHdr)
+		_ = c.SetReadDeadline(time.Now().Add(4 * time.Second))
+		b, _ := io.ReadAll(c)
+		return string(b)
+	}
+
+	// 6. Create Port 61950 on NordVPN US (fixed credentials keepme:keeppass)
+	respCr, rawCr := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+nodeID+"/vpn/proxies", "", sessCookie, csrf, model.CreateVPNProxyRequest{
+		Port:        61950,
+		Protocol:    model.ProtoMixed,
+		Username:    "keepme",
+		Password:    "keeppass",
+		LeaseID:     nordLease.ID,
+		LocationKey: "nordvpn:US-NEW-YORK",
+	})
+	if respCr.StatusCode != http.StatusCreated {
+		t.Fatalf("create port 61950 failed: %d %s", respCr.StatusCode, string(rawCr))
+	}
+	waitProxy(nodeID, 61950, func(p model.HubMirrorProxy) bool {
+		return p.VPNState == model.VPNStateOnline && p.ExitIP == "203.0.113.101"
+	})
+	if body := probeProxyHTTP(61950, "keepme", "keeppass", "http://check.example.com/1"); !strings.Contains(body, "203.0.113.101") {
+		t.Fatalf("expected initial NordVPN US IP 203.0.113.101, got: %s", body)
+	}
+
+	// 7. Live Location Switch via POST .../source (NordVPN US -> NordVPN SG) keeping same port & user:pass!
+	respSwLoc, rawSwLoc := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+nodeID+"/proxies/61950/source", "", sessCookie, csrf, model.SwitchVPNSourceRequest{
+		LeaseID:     nordLease.ID,
+		LocationKey: "nordvpn:SG-SINGAPORE",
+	})
+	if respSwLoc.StatusCode != http.StatusOK {
+		t.Fatalf("switch location failed: %d %s", respSwLoc.StatusCode, string(rawSwLoc))
+	}
+	waitProxy(nodeID, 61950, func(p model.HubMirrorProxy) bool {
+		return p.VPNState == model.VPNStateOnline && p.ExitIP == "203.0.113.102" && p.VPNLocation == "nordvpn:SG-SINGAPORE"
+	})
+	if body := probeProxyHTTP(61950, "keepme", "keeppass", "http://check.example.com/2"); !strings.Contains(body, "203.0.113.102") {
+		t.Fatalf("expected NordVPN SG IP 203.0.113.102 after live location switch, got: %s", body)
+	}
+
+	// 8. Live Provider Switch via POST .../source (NordVPN -> File WG lease) keeping keepme:keeppass!
+	respSwFile, rawSwFile := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+nodeID+"/proxies/61950/source", "", sessCookie, csrf, model.SwitchVPNSourceRequest{
+		LeaseID: fileLease.ID,
+	})
+	if respSwFile.StatusCode != http.StatusOK {
+		t.Fatalf("switch provider to file failed: %d %s", respSwFile.StatusCode, string(rawSwFile))
+	}
+	waitProxy(nodeID, 61950, func(p model.HubMirrorProxy) bool {
+		return p.VPNState == model.VPNStateOnline && p.ExitIP == "203.0.113.103" && p.VPNProvider == model.VPNProviderFile
+	})
+	if body := probeProxyHTTP(61950, "keepme", "keeppass", "http://check.example.com/3"); !strings.Contains(body, "203.0.113.103") {
+		t.Fatalf("expected File WG IP 203.0.113.103 after live provider switch, got: %s", body)
+	}
+
+	// 9. Live Provider Switch to Auto-WARP (0 sing-box!) -> then switch back to NordVPN SG & verify auto-warp lease cleaned!
+	respSwWarp, rawSwWarp := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+nodeID+"/proxies/61950/source", "", sessCookie, csrf, model.SwitchVPNSourceRequest{
+		AutoWARP: true,
+	})
+	if respSwWarp.StatusCode != http.StatusOK {
+		t.Fatalf("switch provider to auto-warp failed: %d %s", respSwWarp.StatusCode, string(rawSwWarp))
+	}
+	waitProxy(nodeID, 61950, func(p model.HubMirrorProxy) bool {
+		return p.VPNState == model.VPNStateOnline && p.ExitIP == "104.28.99.55" && p.VPNProvider == model.VPNProviderWARP
+	})
+	// Wait briefly for 1s grace drain of old sing-box slot to drop active sing-box count to 0
+	for dl := time.Now().Add(3 * time.Second); time.Now().Before(dl); {
+		if active, _, _ := fakeRunner.Stats(); active == 0 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if active, _, _ := fakeRunner.Stats(); active != 0 {
+		t.Fatalf("expected 0 active sing-box processes after switching to Pure-Go WARP, got %d", active)
+	}
+
+	respSwBack, rawSwBack := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+nodeID+"/proxies/61950/source", "", sessCookie, csrf, model.SwitchVPNSourceRequest{
+		LeaseID:     nordLease.ID,
+		LocationKey: "nordvpn:SG-SINGAPORE",
+	})
+	if respSwBack.StatusCode != http.StatusOK {
+		t.Fatalf("switch back to NordVPN SG failed: %d %s", respSwBack.StatusCode, string(rawSwBack))
+	}
+	waitProxy(nodeID, 61950, func(p model.HubMirrorProxy) bool {
+		return p.VPNState == model.VPNStateOnline && p.ExitIP == "203.0.113.102" && p.VPNProvider == model.VPNProviderNordVPN
+	})
+	var nodeLeases []model.VPNAccountLease
+	_, _ = hubSvc.CallNodeJSON(ctx, nodeID, http.MethodGet, "/agent/v1/vpn/leases", nil, &nodeLeases)
+	for _, l := range nodeLeases {
+		if l.ID == "auto-warp:61950" {
+			t.Fatalf("expected auto-warp:61950 local lease to be cleaned up after switching back to Hub lease")
+		}
+	}
+
+	// 10. Create HTTP-only target proxy 61951 (File WG -> 203.0.113.103) AND proxy 61960 on restrictedNodeID
+	respCr2, rawCr2 := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+nodeID+"/vpn/proxies", "", sessCookie, csrf, model.CreateVPNProxyRequest{
+		Port:     61951,
+		Protocol: model.ProtoHTTP,
+		Username: "targethttp",
+		Password: "targetsecret",
+		LeaseID:  fileLease.ID,
+	})
+	if respCr2.StatusCode != http.StatusCreated {
+		t.Fatalf("create HTTP target port 61951 failed: %d %s", respCr2.StatusCode, string(rawCr2))
+	}
+	waitProxy(nodeID, 61951, func(p model.HubMirrorProxy) bool {
+		return p.VPNState == model.VPNStateOnline && p.ExitIP == "203.0.113.103"
+	})
+
+	respCrR, rawCrR := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+restrictedNodeID+"/vpn/proxies", "", sessCookie, csrf, model.CreateVPNProxyRequest{
+		Port:     61960,
+		Protocol: model.ProtoMixed,
+		LeaseID:  restLease.ID,
+	})
+	if respCrR.StatusCode != http.StatusCreated {
+		t.Fatalf("create restricted port 61960 failed: %d %s", respCrR.StatusCode, string(rawCrR))
+	}
+	waitProxy(restrictedNodeID, 61960, func(p model.HubMirrorProxy) bool {
+		return p.VPNState == model.VPNStateOnline
+	})
+
+	// Issue a Quick Rotate Link on 61950 before enabling forward
+	_, rawQR := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+nodeID+"/proxies/61950/rotate-link", "", sessCookie, csrf, nil)
+	var qrResp struct {
+		URL string `json:"url"`
+	}
+	_ = json.Unmarshal(rawQR, &qrResp)
+	if qrResp.URL == "" {
+		t.Fatalf("failed to issue quick rotate link: %s", string(rawQR))
+	}
+
+	// 11. Fleet Forward 61950 -> 61951 (HTTP CONNECT upstream, same-VPS 127.0.0.1 fast-path!)
+	respFwd, rawFwd := doJSON(t, cli, http.MethodPut, ts.URL+"/api/v1/nodes/"+nodeID+"/proxies/61950/forward", "", sessCookie, csrf, model.SetProxyForwardRequest{
+		Mode:         "fleet",
+		TargetNodeID: nodeID,
+		TargetPort:   61951,
+	})
+	if respFwd.StatusCode != http.StatusOK {
+		t.Fatalf("set fleet forward 61950->61951 failed: %d %s", respFwd.StatusCode, string(rawFwd))
+	}
+	// Verify targetsecret NEVER leaks in API response!
+	if strings.Contains(string(rawFwd), "targetsecret") || strings.Contains(string(rawFwd), "targethttp") {
+		t.Fatalf("target forward credentials leaked in HTTP response: %s", string(rawFwd))
+	}
+
+	fwdProxy := waitProxy(nodeID, 61950, func(p model.HubMirrorProxy) bool {
+		return p.ForwardTarget != nil && p.VPNState == model.VPNStateForwarding && p.ExitIP == "203.0.113.103"
+	})
+	if fwdProxy.ForwardTarget.Scheme != "http" || fwdProxy.ForwardTarget.Kind != "fleet" {
+		t.Fatalf("expected fleet HTTP forward target, got %+v", fwdProxy.ForwardTarget)
+	}
+	// Verify 61950's own sing-box process stopped (only 61951's sing-box remains active on primary node!)
+	for dl := time.Now().Add(3 * time.Second); time.Now().Before(dl); {
+		if active, _, _ := fakeRunner.Stats(); active == 1 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if active, _, _ := fakeRunner.Stats(); active != 1 {
+		t.Fatalf("expected exactly 1 active sing-box process (61951 only; 61950 freed!), got %d", active)
+	}
+	// Traffic through 61950 with ORIGINAL keepme:keeppass now exits via 61951 (HTTP CONNECT -> 203.0.113.103)!
+	if body := probeProxyHTTP(61950, "keepme", "keeppass", "http://forwarded.example.com/ok"); !strings.Contains(body, "203.0.113.103") || !strings.Contains(body, `"host":"forwarded.example.com"`) {
+		t.Fatalf("expected forwarded traffic via HTTP CONNECT upstream 203.0.113.103, got: %s", body)
+	}
+
+	// 12. Security & Guardrails while Forwarding
+	// 12a. Self-loop 61950 -> 61950 rejected (400)
+	respSelf, _ := doJSON(t, cli, http.MethodPut, ts.URL+"/api/v1/nodes/"+nodeID+"/proxies/61950/forward", "", sessCookie, csrf, model.SetProxyForwardRequest{
+		Mode: "fleet", TargetNodeID: nodeID, TargetPort: 61950,
+	})
+	if respSelf.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on self-loop forward, got %d", respSelf.StatusCode)
+	}
+
+	// 12b. Cycle 61951 -> 61950 while 61950 -> 61951 rejected (400)
+	respCycle, _ := doJSON(t, cli, http.MethodPut, ts.URL+"/api/v1/nodes/"+nodeID+"/proxies/61951/forward", "", sessCookie, csrf, model.SetProxyForwardRequest{
+		Mode: "fleet", TargetNodeID: nodeID, TargetPort: 61950,
+	})
+	if respCycle.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on A->B->A forward cycle, got %d", respCycle.StatusCode)
+	}
+
+	// 12c. Custom SSRF (loopback & metadata) rejected (400)
+	for _, badCustom := range []string{"127.0.0.1:61951", "169.254.169.254:80", "10.0.0.5:1080"} {
+		respSSRF, _ := doJSON(t, cli, http.MethodPut, ts.URL+"/api/v1/nodes/"+nodeID+"/proxies/61950/forward", "", sessCookie, csrf, model.SetProxyForwardRequest{
+			Mode: "custom", Scheme: "socks5", Addr: badCustom,
+		})
+		if respSSRF.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 SSRF block for custom addr %s, got %d", badCustom, respSSRF.StatusCode)
+		}
+	}
+
+	// 12d. Dual-node ACL: API key scoped ONLY to nodeID MUST get 403 when forwarding to restrictedNodeID!
+	_, rawKey := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/api-keys", "", sessCookie, csrf, map[string]any{
+		"name": "scoped-op", "scopes": []string{model.ScopeOperator}, "node_ids": []string{nodeID},
+	})
+	var keyResp struct {
+		Secret string `json:"secret"`
+	}
+	_ = json.Unmarshal(rawKey, &keyResp)
+	respACL, _ := doJSON(t, cli, http.MethodPut, ts.URL+"/api/v1/nodes/"+nodeID+"/proxies/61950/forward", keyResp.Secret, nil, "", model.SetProxyForwardRequest{
+		Mode: "fleet", TargetNodeID: restrictedNodeID, TargetPort: 61960,
+	})
+	if respACL.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for cross-node fleet forward with node-scoped API key, got %d", respACL.StatusCode)
+	}
+
+	// 12e. Quick Rotate Link while forwarding rejected with 409 Conflict!
+	qrURL := ts.URL + strings.TrimPrefix(qrResp.URL, "http://127.0.0.1:8038")
+	if strings.HasPrefix(qrResp.URL, "http") {
+		if idx := strings.Index(qrResp.URL, "/api/"); idx >= 0 {
+			qrURL = ts.URL + qrResp.URL[idx:]
+		}
+	}
+	respQR, _ := cli.Post(qrURL, "application/json", nil)
+	if respQR != nil {
+		_ = respQR.Body.Close()
+		if respQR.StatusCode != http.StatusConflict {
+			t.Fatalf("expected 409 Conflict for Quick Rotate Link while forwarding, got %d", respQR.StatusCode)
+		}
+	}
+
+	// 12f. Manual rotate while forwarding rejected (400)!
+	respRot, _ := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+nodeID+"/proxies/rotate", "", sessCookie, csrf, model.RotateRequest{
+		Ports: []int{61950},
+	})
+	if respRot.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting manual rotate while forwarding, got %d", respRot.StatusCode)
+	}
+
+	// 13. Manual Revert (DELETE .../forward) -> restores original NordVPN SG tunnel (203.0.113.102)!
+	respClr, rawClr := doJSON(t, cli, http.MethodDelete, ts.URL+"/api/v1/nodes/"+nodeID+"/proxies/61950/forward", "", sessCookie, csrf, nil)
+	if respClr.StatusCode != http.StatusOK {
+		t.Fatalf("clear forward failed: %d %s", respClr.StatusCode, string(rawClr))
+	}
+	reverted := waitProxy(nodeID, 61950, func(p model.HubMirrorProxy) bool {
+		return p.ForwardTarget == nil && p.VPNState == model.VPNStateOnline && p.ExitIP == "203.0.113.102"
+	})
+	if reverted.VPNProvider != model.VPNProviderNordVPN || reverted.VPNLocation != "nordvpn:SG-SINGAPORE" {
+		t.Fatalf("expected revert to NordVPN SG, got %+v", reverted)
+	}
+	if body := probeProxyHTTP(61950, "keepme", "keeppass", "http://reverted.example.com/ok"); !strings.Contains(body, "203.0.113.102") {
+		t.Fatalf("expected restored NordVPN SG IP 203.0.113.102 after manual revert, got: %s", body)
+	}
+
+	// 14. Offline-safe TTL Auto-Revert: set 400ms expiry directly on VPN Node, shut down Central Hub,
+	// verify VPN Node autonomously reverts back to original NordVPN SG with Hub offline!
+	shortExp := time.Now().UTC().Add(400 * time.Millisecond)
+	if _, err := vpnAgent.SetProxyForward(ctx, 61950, model.AgentSetForwardRequest{
+		Kind:          "fleet",
+		Label:         "short-ttl-test",
+		TargetNodeID:  nodeID,
+		TargetPort:    61951,
+		Scheme:        "http",
+		Addr:          "127.0.0.1:61951",
+		Username:      "targethttp",
+		Password:      "targetsecret",
+		AllowLoopback: true,
+		ExpiresAt:     &shortExp,
+	}); err != nil {
+		t.Fatalf("SetProxyForward short TTL: %v", err)
+	}
+	// Cut Hub completely offline!
+	ts.Close()
+
+	// Wait for local scheduler's runForwardExpiryPass to auto-revert 61950 back to NordVPN SG
+	revertedOffline := false
+	for dl := time.Now().Add(5 * time.Second); time.Now().Before(dl); {
+		pLocal, _ := vpnAgent.Repo().GetProxy(ctx, 61950)
+		if pLocal != nil && pLocal.ForwardTarget == nil {
+			for _, st := range vpnAgent.CollectVPNStats(true) {
+				if st.Port == 61950 && st.VPNState == model.VPNStateOnline && st.ExitIP == "203.0.113.102" {
+					revertedOffline = true
+					break
+				}
+			}
+		}
+		if revertedOffline {
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if !revertedOffline {
+		t.Fatalf("expected VPN Node to auto-revert expired forward back to NordVPN SG while Hub is offline")
+	}
+	if body := probeProxyHTTP(61950, "keepme", "keeppass", "http://offline-reverted.example.com/ok"); !strings.Contains(body, "203.0.113.102") {
+		t.Fatalf("expected traffic via restored NordVPN SG 203.0.113.102 after offline TTL revert, got: %s", body)
+	}
+}

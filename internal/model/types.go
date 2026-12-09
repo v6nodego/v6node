@@ -102,10 +102,23 @@ const (
 	VPNStateVerifying  = "verifying"
 	VPNStateOnline     = "online"
 	VPNStateSleeping   = "sleeping"
+	VPNStateForwarding = "forwarding"
 	VPNStateRetrying   = "retrying"
 	VPNStateFailed     = "failed"
 	VPNStateStopped    = "stopped"
 )
+
+// ProxyForwardInfo stores public (non-secret) metadata when a VPN proxy port is
+// temporarily forwarding traffic to another upstream proxy (Fleet proxy or Custom upstream).
+type ProxyForwardInfo struct {
+	Kind         string     `json:"kind"`                     // "fleet" | "custom"
+	Label        string     `json:"label,omitempty"`          // human-readable label (e.g. "vps-sg:60001")
+	TargetNodeID string     `json:"target_node_id,omitempty"` // populated when Kind == "fleet"
+	TargetPort   int        `json:"target_port,omitempty"`    // populated when Kind == "fleet"
+	Scheme       string     `json:"scheme"`                   // "socks5" | "http"
+	Addr         string     `json:"addr,omitempty"`           // target host:port (non-secret)
+	ExpiresAt    *time.Time `json:"expires_at,omitempty"`     // optional auto-revert timestamp (UTC)
+}
 
 // Supported proxy protocols.
 const (
@@ -170,9 +183,10 @@ type Proxy struct {
 	VPNProvider       string     `json:"vpn_provider,omitempty"`
 	VPNLocation       string     `json:"vpn_location,omitempty"`
 	VPNServerIP       string     `json:"vpn_server_ip,omitempty"`
-	VPNRotateScope    string     `json:"vpn_rotate_scope,omitempty"` // same_location | same_country | any_geo | pool
-	VPNRotatePool     []string   `json:"vpn_rotate_pool,omitempty"`
-	RelayExitNodeID   string     `json:"relay_exit_node_id,omitempty"`
+	VPNRotateScope    string            `json:"vpn_rotate_scope,omitempty"` // same_location | same_country | any_geo | pool
+	VPNRotatePool     []string          `json:"vpn_rotate_pool,omitempty"`
+	ForwardTarget     *ProxyForwardInfo `json:"forward_target,omitempty"`
+	RelayExitNodeID   string            `json:"relay_exit_node_id,omitempty"`
 	RelayExitSlotID   string     `json:"relay_exit_slot_id,omitempty"`
 	RelayStrategy     string     `json:"relay_strategy,omitempty"`      // pinned | failover | round_robin | least_conns | lowest_latency | random
 	RelayPoolScope    string     `json:"relay_pool_scope,omitempty"`    // explicit | all_attached | tag
@@ -663,10 +677,11 @@ type HubMirrorProxy struct {
 	VPNProvider       string     `json:"vpn_provider,omitempty"`
 	VPNLocation       string     `json:"vpn_location,omitempty"`
 	VPNServerIP       string     `json:"vpn_server_ip,omitempty"`
-	VPNRotateScope    string     `json:"vpn_rotate_scope,omitempty"`
-	VPNRotatePool     []string   `json:"vpn_rotate_pool,omitempty"`
-	VPNState          string     `json:"vpn_state,omitempty"`
-	RelayExitNodeID    string     `json:"relay_exit_node_id,omitempty"`
+	VPNRotateScope    string            `json:"vpn_rotate_scope,omitempty"`
+	VPNRotatePool     []string          `json:"vpn_rotate_pool,omitempty"`
+	VPNState          string            `json:"vpn_state,omitempty"`
+	ForwardTarget     *ProxyForwardInfo `json:"forward_target,omitempty"`
+	RelayExitNodeID    string           `json:"relay_exit_node_id,omitempty"`
 	RelayExitNodeName  string     `json:"relay_exit_node_name,omitempty"`
 	RelayExitSlotID    string     `json:"relay_exit_slot_id,omitempty"`
 	RelayStrategy      string     `json:"relay_strategy,omitempty"`
@@ -819,6 +834,82 @@ type AsyncRotateResponse struct {
 	JobID    string `json:"job_id"`
 	Ports    []int  `json:"ports"`
 	Message  string `json:"message,omitempty"`
+}
+
+// SwitchVPNSourceRequest switches a running VPN proxy port to another VPN lease, provider, or location
+// while keeping the exact same host:port, protocol, and username:password.
+type SwitchVPNSourceRequest struct {
+	LeaseID            string   `json:"lease_id,omitempty"`
+	AutoWARP           bool     `json:"auto_warp,omitempty"`
+	WARPEndpoint       string   `json:"warp_endpoint,omitempty"`
+	LocalMicroWARP     bool     `json:"local_microwarp,omitempty"`
+	MicroWARPSocksAddr string   `json:"microwarp_socks_addr,omitempty"`
+	MicroWARPProtocol  string   `json:"microwarp_protocol,omitempty"`
+	MicroWARPUsername  string   `json:"microwarp_username,omitempty"`
+	MicroWARPPassword  string   `json:"microwarp_password,omitempty"`
+	LocationKey        string   `json:"location_key,omitempty"`
+	ServerIP           string   `json:"server_ip,omitempty"`
+	VPNRotateScope     *string  `json:"vpn_rotate_scope,omitempty"`
+	VPNRotatePool      []string `json:"vpn_rotate_pool,omitempty"`
+	ClearForward       *bool    `json:"clear_forward,omitempty"` // default true
+}
+
+// SetProxyForwardRequest asks Hub to temporarily forward a VPN proxy port to a Fleet proxy or Custom upstream.
+type SetProxyForwardRequest struct {
+	Mode         string `json:"mode"` // "fleet" | "custom"
+	TargetNodeID string `json:"target_node_id,omitempty"`
+	TargetPort   int    `json:"target_port,omitempty"`
+	Scheme       string `json:"scheme,omitempty"` // "socks5" | "http"
+	Addr         string `json:"addr,omitempty"`   // "host:port"
+	Username     string `json:"username,omitempty"`
+	Password     string `json:"password,omitempty"`
+	Label        string `json:"label,omitempty"`
+	TTLMinutes   int    `json:"ttl_minutes,omitempty"` // 0 = no expiry
+}
+
+// AgentSetForwardRequest is pushed over yamux from Hub to a VPN Node with resolved upstream credentials.
+type AgentSetForwardRequest struct {
+	Kind          string     `json:"kind"` // "fleet" | "custom"
+	Label         string     `json:"label,omitempty"`
+	TargetNodeID  string     `json:"target_node_id,omitempty"`
+	TargetPort    int        `json:"target_port,omitempty"`
+	Scheme        string     `json:"scheme"` // "socks5" | "http"
+	Addr          string     `json:"addr"`
+	Username      string     `json:"username,omitempty"`
+	Password      string     `json:"password,omitempty"`
+	AllowLoopback bool       `json:"allow_loopback,omitempty"`
+	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+}
+
+// PortForwardOverride stores the full per-port forward configuration in node.db
+// (with upstream credentials encrypted via node-master.key in creds_enc).
+type PortForwardOverride struct {
+	Port          int        `json:"port"`
+	Kind          string     `json:"kind"` // "fleet" | "custom"
+	Label         string     `json:"label,omitempty"`
+	TargetNodeID  string     `json:"target_node_id,omitempty"`
+	TargetPort    int        `json:"target_port,omitempty"`
+	Scheme        string     `json:"scheme"` // "socks5" | "http"
+	Addr          string     `json:"addr"`
+	Username      string     `json:"username,omitempty"`
+	Password      string     `json:"password,omitempty"`
+	AllowLoopback bool       `json:"allow_loopback,omitempty"`
+	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+}
+
+// PublicInfo returns the non-secret summary mirrored to proxies/outbox/Hub.
+func (o PortForwardOverride) PublicInfo() *ProxyForwardInfo {
+	return &ProxyForwardInfo{
+		Kind:         o.Kind,
+		Label:        o.Label,
+		TargetNodeID: o.TargetNodeID,
+		TargetPort:   o.TargetPort,
+		Scheme:       o.Scheme,
+		Addr:         o.Addr,
+		ExpiresAt:    o.ExpiresAt,
+	}
 }
 
 // RelayAttachment links a NAT Exit Node to a public Relay Node for direct QUIC/TCP data tunneling.

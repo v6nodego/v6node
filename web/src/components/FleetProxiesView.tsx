@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Download, Layers, Search, Send, Eye, EyeOff, Copy, Check } from 'lucide-react';
+import { ArrowLeftRight, Download, Layers, Search, Send, Eye, EyeOff, Copy, Check, Undo2 } from 'lucide-react';
 import { apiFetch, formatBytes } from '../api';
 import {
   COPY_FORMAT_OPTIONS,
@@ -14,6 +14,7 @@ import {
 } from '../proxyFormat';
 import { HubMirrorProxy } from '../types';
 import { Toast } from './Toast';
+import { VPNSourceForwardModal, formatForwardRemaining } from './VPNSourceForwardModal';
 
 export const FleetProxiesView: React.FC = () => {
   const [proxies, setProxies] = useState<HubMirrorProxy[]>([]);
@@ -33,6 +34,7 @@ export const FleetProxiesView: React.FC = () => {
 
   // Fleet Allocate modal
   const [showAlloc, setShowAlloc] = useState(false);
+  const [switchForwardPort, setSwitchForwardPort] = useState<HubMirrorProxy | null>(null);
   const [allocCount, setAllocCount] = useState(5);
   const [allocTags, setAllocTags] = useState('');
   const [allocProto, setAllocProto] = useState('mixed');
@@ -118,6 +120,16 @@ export const FleetProxiesView: React.FC = () => {
       await load();
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Cấp phát thất bại');
+    }
+  };
+
+  const handleClearForward = async (p: HubMirrorProxy) => {
+    try {
+      await apiFetch(`/api/v1/nodes/${p.node_id}/proxies/${p.port}/forward`, { method: 'DELETE' });
+      notify('ok', `Đã gỡ Forward trên ${p.node_name || p.node_id}:${p.port} — đang quay về VPN gốc`);
+      await load();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Gỡ Forward thất bại');
     }
   };
 
@@ -288,9 +300,23 @@ export const FleetProxiesView: React.FC = () => {
                       <td className="px-4 py-2.5 text-emerald-300">
                         <div>{p.exit_ip || p.egress_ip || '—'}</div>
                         {p.backend === 'vpn' && (
-                          <div className="text-[10px] text-violet-300 font-sans">
-                            VPN · {p.vpn_state || 'starting'} · {p.vpn_location || p.vpn_provider}
-                          </div>
+                          p.forward_target ? (
+                            <div className="text-[10px] font-sans space-y-0.5 mt-0.5">
+                              <div className="inline-flex flex-wrap items-center gap-1 rounded bg-cyan-500/15 border border-cyan-500/35 px-1.5 py-0.5 text-cyan-200 font-medium">
+                                <span>
+                                  FORWARD → {p.forward_target.label || p.forward_target.addr} ({p.forward_target.scheme.toUpperCase()})
+                                  {p.forward_target.expires_at ? ` · ${formatForwardRemaining(p.forward_target.expires_at)}` : ''}
+                                </span>
+                              </div>
+                              <div className="text-slate-500">
+                                VPN gốc: {p.vpn_provider?.toUpperCase()} · {p.vpn_location || '—'}
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="text-[10px] text-violet-300 font-sans">
+                              VPN · {p.vpn_state || 'starting'} · {p.vpn_location || p.vpn_provider}
+                            </div>
+                          )
                         )}
                         {p.backend === 'relay' && (
                           <div className="text-[10px] text-cyan-300 font-sans flex flex-wrap items-center gap-1">
@@ -313,7 +339,33 @@ export const FleetProxiesView: React.FC = () => {
                       <td className="px-4 py-2.5 text-slate-400">
                         {p.active_conns} conn · ↓{formatBytes(p.bytes_out)} ↑{formatBytes(p.bytes_in)}
                       </td>
-                      <td className="px-4 py-2.5 text-right">
+                      <td className="px-4 py-2.5 text-right whitespace-nowrap space-x-1.5">
+                        {p.backend === 'vpn' && (
+                          <>
+                            <button
+                              onClick={() => setSwitchForwardPort(p)}
+                              disabled={!p.node_online}
+                              title="Đổi nguồn VPN / Vị trí Geo / Forward tạm thời (giữ nguyên user:pass & port)"
+                              className={`rounded border p-1.5 disabled:opacity-40 cursor-pointer ${
+                                p.forward_target
+                                  ? 'border-cyan-500/60 bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300'
+                                  : 'border-slate-700 bg-slate-900 hover:bg-slate-800 text-cyan-300'
+                              }`}
+                            >
+                              <ArrowLeftRight className="h-3.5 w-3.5" />
+                            </button>
+                            {p.forward_target && (
+                              <button
+                                onClick={() => void handleClearForward(p)}
+                                disabled={!p.node_online}
+                                title="Gỡ Forward ngay — quay về VPN gốc"
+                                className="rounded border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 disabled:opacity-40 p-1.5 text-amber-300 cursor-pointer"
+                              >
+                                <Undo2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </>
+                        )}
                         <span className="relative inline-block">
                           <button
                             onClick={() => void handleCopyOne(p)}
@@ -459,6 +511,19 @@ export const FleetProxiesView: React.FC = () => {
             </form>
           </div>
         </div>
+      )}
+
+      {/* VPN Live Source Switch & Temporary Upstream Forward Modal */}
+      {switchForwardPort && (
+        <VPNSourceForwardModal
+          proxy={switchForwardPort}
+          onClose={() => setSwitchForwardPort(null)}
+          onDone={(text) => {
+            setSwitchForwardPort(null);
+            notify('ok', text);
+            void load();
+          }}
+        />
       )}
     </div>
   );

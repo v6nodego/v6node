@@ -1,25 +1,33 @@
 package proxyengine
 
 import (
+	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
+	"strconv"
+	"strings"
+	"syscall"
 	"time"
 )
 
-// UpstreamTarget specifies an upstream VPN transport that a VPN-backed port chains through.
+// UpstreamTarget specifies an upstream VPN or temporary forward proxy transport that a port chains through.
 // When DialContext is set, ChainDialer dials host:port directly through an in-process VPN tunnel
 // (e.g. Pure-Go WireGuard + netstack with 0 sing-box child processes).
-// Otherwise Addr (+ optional Username/Password) points to a loopback SOCKS5 server (sing-box / MicroWARP sidecar).
+// Otherwise Addr (+ optional Username/Password) points to an upstream SOCKS5 (default) or HTTP CONNECT server.
 type UpstreamTarget struct {
-	Addr        string // e.g. "127.66.0.1:19080"
-	Username    string // random per-process auth (M2)
-	Password    string
-	DialContext func(ctx context.Context, host string, port int) (net.Conn, error)
+	Scheme              string // "" | "socks5" (default) | "http" (HTTP CONNECT)
+	Addr                string // e.g. "127.66.0.1:19080" or "1.2.3.4:60001"
+	Username            string // random per-process auth (M2) or upstream proxy user
+	Password            string
+	EnforceUpstreamSSRF bool // true for external/remote forward upstreams (blocks loopback/private/local IPs at Dialer.Control)
+	DialContext         func(ctx context.Context, host string, port int) (net.Conn, error)
 }
 
 // ChainDialer dials an upstream VPN transport WITHOUT ever resolving domain names on the VPS host
@@ -80,16 +88,88 @@ func (d *ChainDialer) DialThrough(ctx context.Context, upstream *UpstreamTarget,
 		Timeout:   d.ConnectTimeout,
 		KeepAlive: d.KeepAlive,
 	}
-	conn, err := dialer.DialContext(ctx, "tcp4", upstream.Addr)
+	if upstream.EnforceUpstreamSSRF && d.SSRF != nil {
+		dialer.Control = func(network, address string, c syscall.RawConn) error {
+			return d.SSRF.CheckRawAddr(address)
+		}
+	}
+	conn, err := dialer.DialContext(ctx, "tcp", upstream.Addr)
 	if err != nil {
 		return nil, fmt.Errorf("dial vpn upstream %s: %w", upstream.Addr, err)
 	}
 
-	if err := socks5ClientHandshake(ctx, conn, upstream.Username, upstream.Password, host, port, d.ConnectTimeout); err != nil {
+	switch strings.ToLower(strings.TrimSpace(upstream.Scheme)) {
+	case "", "socks5":
+		if err := socks5ClientHandshake(ctx, conn, upstream.Username, upstream.Password, host, port, d.ConnectTimeout); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		return conn, nil
+	case "http":
+		wrapped, err := httpConnectClientHandshake(ctx, conn, upstream.Username, upstream.Password, host, port, d.ConnectTimeout)
+		if err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		return wrapped, nil
+	default:
 		_ = conn.Close()
-		return nil, err
+		return nil, fmt.Errorf("unsupported upstream proxy scheme %q", upstream.Scheme)
 	}
-	return conn, nil
+}
+
+func httpConnectClientHandshake(ctx context.Context, c net.Conn, user, pass, dstHost string, dstPort int, timeout time.Duration) (net.Conn, error) {
+	if strings.ContainsAny(dstHost, "\r\n \t") {
+		return nil, errors.New("invalid destination host for HTTP CONNECT")
+	}
+	dl := time.Now().Add(timeout)
+	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+		dl = ctxDL
+	}
+	_ = c.SetDeadline(dl)
+
+	// Pass domain names verbatim (ZERO host DNS resolution on the VPN node).
+	authority := net.JoinHostPort(dstHost, strconv.Itoa(dstPort))
+	var req strings.Builder
+	req.Grow(128 + len(authority))
+	req.WriteString("CONNECT ")
+	req.WriteString(authority)
+	req.WriteString(" HTTP/1.1\r\nHost: ")
+	req.WriteString(authority)
+	req.WriteString("\r\n")
+	if user != "" || pass != "" {
+		cred := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
+		req.WriteString("Proxy-Authorization: Basic ")
+		req.WriteString(cred)
+		req.WriteString("\r\n")
+	}
+	req.WriteString("Proxy-Connection: Keep-Alive\r\n\r\n")
+
+	if _, err := io.WriteString(c, req.String()); err != nil {
+		return nil, fmt.Errorf("upstream http connect write: %w", err)
+	}
+
+	br := bufio.NewReader(c)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		return nil, fmt.Errorf("upstream http connect reply: %w", err)
+	}
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusProxyAuthRequired {
+			return nil, errors.New("upstream http proxy auth failed (407)")
+		}
+		if resp.StatusCode == http.StatusForbidden {
+			return nil, fmt.Errorf("%w: blocked by upstream http proxy (403)", ErrSSRFBlocked)
+		}
+		return nil, fmt.Errorf("upstream http connect failed (HTTP %d)", resp.StatusCode)
+	}
+	_ = c.SetDeadline(time.Time{})
+	if br.Buffered() > 0 {
+		return &bufConn{Conn: c, br: br}, nil
+	}
+	return c, nil
 }
 
 func socks5ClientHandshake(ctx context.Context, c net.Conn, user, pass, dstHost string, dstPort int, timeout time.Duration) error {

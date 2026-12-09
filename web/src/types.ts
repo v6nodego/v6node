@@ -45,6 +45,16 @@ export interface HubNode {
   created_at: string;
 }
 
+export interface ProxyForwardInfo {
+  kind: 'fleet' | 'custom' | string;
+  label?: string;
+  target_node_id?: string;
+  target_port?: number;
+  scheme: 'socks5' | 'http' | string;
+  addr?: string;
+  expires_at?: string;
+}
+
 export interface HubMirrorProxy {
   node_id: string;
   node_kind?: 'ipv6' | 'vpn' | 'relay' | 'exit';
@@ -73,6 +83,7 @@ export interface HubMirrorProxy {
   vpn_rotate_scope?: 'same_location' | 'same_country' | 'any_geo' | 'pool' | string;
   vpn_rotate_pool?: string[];
   vpn_state?: string;
+  forward_target?: ProxyForwardInfo;
   relay_exit_node_id?: string;
   relay_exit_node_name?: string;
   relay_exit_slot_id?: string;

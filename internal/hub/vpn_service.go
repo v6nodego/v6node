@@ -5,11 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 
 	"v6node/internal/model"
+	"v6node/internal/proxyengine"
 	"v6node/internal/vpnbackend/providers/expressvpn"
 	fileprovider "v6node/internal/vpnbackend/providers/file"
 	"v6node/internal/vpnbackend/providers/hma"
@@ -527,4 +531,225 @@ func (s *Service) syncAffectedVPNNodesAsync(nodeIDs []string) {
 			}
 		}()
 	}
+}
+
+// SwitchVPNProxySource delegates live VPN source/provider/location switching to a VPN Node
+// and waits for outbox mirror convergence.
+func (s *Service) SwitchVPNProxySource(ctx context.Context, node *model.HubNode, port int, req model.SwitchVPNSourceRequest) (*model.MutationResponse, int, error) {
+	if node == nil {
+		return nil, http.StatusNotFound, errors.New("không tìm thấy node")
+	}
+	if node.NodeKind != model.NodeKindVPN {
+		return nil, http.StatusBadRequest, errors.New("chỉ hỗ trợ đổi nguồn VPN trên VPN Node (v6node-vpn)")
+	}
+	var mut model.MutationResponse
+	code, err := s.CallNodeJSON(ctx, node.ID, http.MethodPost, fmt.Sprintf("/agent/v1/vpn/proxies/%d/source", port), req, &mut)
+	if err != nil {
+		return nil, code, err
+	}
+	_ = s.WaitForAppliedRev(ctx, node.ID, mut.Rev)
+	return &mut, http.StatusOK, nil
+}
+
+// SetVPNProxyForward orchestrates temporary upstream forwarding for a VPN proxy port:
+//   - mode="fleet": resolves target proxy credentials internally from Hub Mirror DB (never leaked to caller),
+//     enforces dual-node access control, blocks self-loop & multi-hop forward cycles, and uses 127.0.0.1 fast-path
+//     when source and target nodes share the same VPS host.
+//   - mode="custom": validates scheme/host:port and strictly blocks private/loopback/metadata SSRF targets.
+func (s *Service) SetVPNProxyForward(ctx context.Context, sourceNode *model.HubNode, port int, req model.SetProxyForwardRequest, checkTargetAccess func(*model.HubNode) bool) (*model.MutationResponse, int, error) {
+	if sourceNode == nil {
+		return nil, http.StatusNotFound, errors.New("không tìm thấy node")
+	}
+	if sourceNode.NodeKind != model.NodeKindVPN {
+		return nil, http.StatusBadRequest, errors.New("chỉ hỗ trợ gắn Forward tạm thời trên VPN Node (v6node-vpn)")
+	}
+	if req.TTLMinutes < 0 || req.TTLMinutes > 43200 {
+		return nil, http.StatusBadRequest, errors.New("ttl_minutes phải nằm trong khoảng 0 đến 43200 (tối đa 30 ngày)")
+	}
+
+	var expiresAt *time.Time
+	if req.TTLMinutes > 0 {
+		t := time.Now().UTC().Add(time.Duration(req.TTLMinutes) * time.Minute)
+		expiresAt = &t
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	var agentReq model.AgentSetForwardRequest
+
+	switch mode {
+	case "fleet":
+		targetNodeID := strings.TrimSpace(req.TargetNodeID)
+		if targetNodeID == "" || req.TargetPort < 1 || req.TargetPort > 65535 {
+			return nil, http.StatusBadRequest, errors.New("target_node_id và target_port là bắt buộc khi forward sang proxy trong Fleet")
+		}
+		if targetNodeID == sourceNode.ID && req.TargetPort == port {
+			return nil, http.StatusBadRequest, errors.New("không thể forward proxy về chính cổng của nó")
+		}
+		targetNode, err := s.repo.GetNode(ctx, targetNodeID)
+		if err != nil {
+			return nil, http.StatusInternalServerError, err
+		}
+		if targetNode == nil {
+			return nil, http.StatusNotFound, errors.New("không tìm thấy node đích")
+		}
+		if checkTargetAccess != nil && !checkTargetAccess(targetNode) {
+			return nil, http.StatusForbidden, errors.New("API key không có quyền truy cập node đích")
+		}
+		if targetNode.NodeKind == model.NodeKindExit {
+			return nil, http.StatusBadRequest, errors.New("NAT Exit Node không mở cổng proxy trực tiếp — hãy chọn cổng trên Relay Node tương ứng")
+		}
+
+		// Decrypt target credentials internally inside Hub (never returned in HTTP response).
+		targetProxy, err := s.repo.GetMirroredProxy(ctx, targetNode.ID, req.TargetPort, true)
+		if err != nil {
+			return nil, http.StatusInternalServerError, err
+		}
+		if targetProxy == nil {
+			return nil, http.StatusNotFound, fmt.Errorf("không tìm thấy proxy port %d trên node %q", req.TargetPort, targetNode.Name)
+		}
+		if !targetProxy.Enabled {
+			return nil, http.StatusBadRequest, fmt.Errorf("proxy đích %s:%d hiện đang bị tắt", targetNode.Name, req.TargetPort)
+		}
+
+		// Detect direct & multi-hop forward cycles (A -> B -> ... -> A) up to depth 8.
+		visited := map[string]bool{
+			fmt.Sprintf("%s:%d", sourceNode.ID, port): true,
+		}
+		curNodeID, curPort, curProxy := targetNode.ID, req.TargetPort, targetProxy
+		for depth := 0; depth < 8; depth++ {
+			key := fmt.Sprintf("%s:%d", curNodeID, curPort)
+			if visited[key] {
+				return nil, http.StatusBadRequest, errors.New("phát hiện vòng lặp Forward (A → B → A) — không thể forward sang proxy đích này")
+			}
+			visited[key] = true
+			if curProxy == nil || curProxy.ForwardTarget == nil || curProxy.ForwardTarget.Kind != "fleet" {
+				break
+			}
+			nextNodeID := curProxy.ForwardTarget.TargetNodeID
+			nextPort := curProxy.ForwardTarget.TargetPort
+			if nextNodeID == "" || nextPort <= 0 {
+				break
+			}
+			if visited[fmt.Sprintf("%s:%d", nextNodeID, nextPort)] {
+				return nil, http.StatusBadRequest, errors.New("phát hiện vòng lặp Forward (A → B → A) — không thể forward sang proxy đích này")
+			}
+			nextP, _ := s.repo.GetMirroredProxy(ctx, nextNodeID, nextPort, false)
+			curNodeID, curPort, curProxy = nextNodeID, nextPort, nextP
+		}
+
+		scheme := "socks5"
+		if targetProxy.Protocol == model.ProtoHTTP {
+			scheme = "http"
+		}
+
+		// Same-VPS fast-path: scope by (HostID + IPv4Public) so cloned VPS templates never collide.
+		sameHost := sourceNode.ID == targetNode.ID ||
+			(sourceNode.HostID != "" && sourceNode.HostID == targetNode.HostID && sourceNode.IPv4Public == targetNode.IPv4Public)
+
+		var (
+			resolvedAddr  string
+			allowLoopback bool
+		)
+		if sameHost {
+			resolvedAddr = fmt.Sprintf("127.0.0.1:%d", targetProxy.Port)
+			allowLoopback = true
+		} else {
+			host := strings.TrimSpace(targetNode.IPv4Public)
+			if host == "" {
+				host = strings.TrimSpace(targetNode.FQDN)
+			}
+			if host == "" {
+				return nil, http.StatusBadRequest, fmt.Errorf("node đích %q chưa có IPv4 public hoặc domain để kết nối", targetNode.Name)
+			}
+			resolvedAddr = net.JoinHostPort(host, strconv.Itoa(targetProxy.Port))
+			allowLoopback = false
+		}
+
+		label := strings.TrimSpace(req.Label)
+		if label == "" {
+			label = fmt.Sprintf("%s:%d", targetNode.Name, targetProxy.Port)
+		}
+
+		agentReq = model.AgentSetForwardRequest{
+			Kind:          "fleet",
+			Label:         label,
+			TargetNodeID:  targetNode.ID,
+			TargetPort:    targetProxy.Port,
+			Scheme:        scheme,
+			Addr:          resolvedAddr,
+			Username:      targetProxy.Username,
+			Password:      targetProxy.Password,
+			AllowLoopback: allowLoopback,
+			ExpiresAt:     expiresAt,
+		}
+
+	case "custom":
+		scheme := strings.ToLower(strings.TrimSpace(req.Scheme))
+		if scheme == "" {
+			scheme = "socks5"
+		}
+		if scheme != "socks5" && scheme != "http" {
+			return nil, http.StatusBadRequest, errors.New("scheme upstream chỉ hỗ trợ socks5 hoặc http")
+		}
+		addr := strings.TrimSpace(req.Addr)
+		host, portStr, err := net.SplitHostPort(addr)
+		if err != nil || strings.TrimSpace(host) == "" {
+			return nil, http.StatusBadRequest, errors.New("địa chỉ upstream không hợp lệ (cần dạng host:port)")
+		}
+		uPort, err := strconv.Atoi(portStr)
+		if err != nil || uPort < 1 || uPort > 65535 {
+			return nil, http.StatusBadRequest, errors.New("cổng upstream không hợp lệ (1-65535)")
+		}
+		if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
+			return nil, http.StatusBadRequest, errors.New("địa chỉ upstream custom bị chặn bởi chính sách SSRF")
+		}
+		if ip, perr := netip.ParseAddr(host); perr == nil {
+			ssrf := proxyengine.NewSSRFGuard(true)
+			if cerr := ssrf.CheckAddr(ip.Unmap(), uPort); cerr != nil {
+				return nil, http.StatusBadRequest, fmt.Errorf("địa chỉ upstream custom bị chặn bởi chính sách SSRF: %w", cerr)
+			}
+		}
+		label := strings.TrimSpace(req.Label)
+		if label == "" {
+			label = addr
+		}
+		agentReq = model.AgentSetForwardRequest{
+			Kind:          "custom",
+			Label:         label,
+			Scheme:        scheme,
+			Addr:          addr,
+			Username:      req.Username,
+			Password:      req.Password,
+			AllowLoopback: false,
+			ExpiresAt:     expiresAt,
+		}
+
+	default:
+		return nil, http.StatusBadRequest, errors.New("mode chỉ hỗ trợ 'fleet' hoặc 'custom'")
+	}
+
+	var mut model.MutationResponse
+	code, err := s.CallNodeJSON(ctx, sourceNode.ID, http.MethodPut, fmt.Sprintf("/agent/v1/vpn/proxies/%d/forward", port), agentReq, &mut)
+	if err != nil {
+		return nil, code, err
+	}
+	_ = s.WaitForAppliedRev(ctx, sourceNode.ID, mut.Rev)
+	return &mut, http.StatusOK, nil
+}
+
+// ClearVPNProxyForward disables temporary upstream forwarding on a VPN proxy port and restores its original VPN tunnel.
+func (s *Service) ClearVPNProxyForward(ctx context.Context, node *model.HubNode, port int) (*model.MutationResponse, int, error) {
+	if node == nil {
+		return nil, http.StatusNotFound, errors.New("không tìm thấy node")
+	}
+	if node.NodeKind != model.NodeKindVPN {
+		return nil, http.StatusBadRequest, errors.New("chỉ hỗ trợ gỡ Forward trên VPN Node (v6node-vpn)")
+	}
+	var mut model.MutationResponse
+	code, err := s.CallNodeJSON(ctx, node.ID, http.MethodDelete, fmt.Sprintf("/agent/v1/vpn/proxies/%d/forward", port), nil, &mut)
+	if err != nil {
+		return nil, code, err
+	}
+	_ = s.WaitForAppliedRev(ctx, node.ID, mut.Rev)
+	return &mut, http.StatusOK, nil
 }

@@ -1100,6 +1100,79 @@ func (s *Service) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, mut)
 	}))
 
+	mux.HandleFunc("POST /api/v1/nodes/{id}/proxies/{port}/source", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		port, err := strconv.Atoi(r.PathValue("port"))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid port")
+			return
+		}
+		var req model.SwitchVPNSourceRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		mut, code, err := s.SwitchVPNProxySource(r.Context(), node, port, req)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		if !p.canReadSecrets() && mut.Proxy != nil {
+			mut.Proxy.Password = ""
+		}
+		writeJSON(w, http.StatusOK, mut)
+	}))
+
+	mux.HandleFunc("PUT /api/v1/nodes/{id}/proxies/{port}/forward", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		port, err := strconv.Atoi(r.PathValue("port"))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid port")
+			return
+		}
+		var req model.SetProxyForwardRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		mut, code, err := s.SetVPNProxyForward(r.Context(), node, port, req, p.canAccessNode)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		if !p.canReadSecrets() && mut.Proxy != nil {
+			mut.Proxy.Password = ""
+		}
+		writeJSON(w, http.StatusOK, mut)
+	}))
+
+	mux.HandleFunc("DELETE /api/v1/nodes/{id}/proxies/{port}/forward", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		port, err := strconv.Atoi(r.PathValue("port"))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid port")
+			return
+		}
+		mut, code, err := s.ClearVPNProxyForward(r.Context(), node, port)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		if !p.canReadSecrets() && mut.Proxy != nil {
+			mut.Proxy.Password = ""
+		}
+		writeJSON(w, http.StatusOK, mut)
+	}))
+
 	mux.HandleFunc("POST /api/v1/nodes/{id}/proxies/{port}/check", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
 		if !s.checkLimiter.Allow(tunnel.ExtractClientIP(r)) {
 			writeErr(w, http.StatusTooManyRequests, "check rate limit exceeded")
@@ -1521,6 +1594,17 @@ func (s *Service) handleQuickRotate(w http.ResponseWriter, r *http.Request) {
 
 	node, _ := s.repo.GetNode(r.Context(), rec.NodeID)
 	isVPN := node != nil && node.NodeKind == model.NodeKindVPN
+
+	if isVPN {
+		if mp, _ := s.repo.GetMirroredProxy(r.Context(), rec.NodeID, rec.Port, false); mp != nil && mp.ForwardTarget != nil {
+			label := mp.ForwardTarget.Label
+			if label == "" {
+				label = mp.ForwardTarget.Addr
+			}
+			writeErr(w, http.StatusConflict, fmt.Sprintf("port %d đang bật Forward tạm thời sang %s — hãy gỡ Forward trước khi xoay IP VPN", rec.Port, label))
+			return
+		}
+	}
 
 	// Atomically check & claim cooldown per port: 15s for IPv6, 45s for VPN (H3)
 	cooldown := s.cfg.QuickRotateCD

@@ -282,6 +282,7 @@ func OpenHubRepo(path string, cipher *auth.CipherBox) (*HubRepo, error) {
 		{"relay_tag_filter_json", "TEXT NOT NULL DEFAULT ''"},
 		{"relay_failback_mode", "TEXT NOT NULL DEFAULT ''"},
 		{"relay_rotate_mode", "TEXT NOT NULL DEFAULT ''"},
+		{"forward_json", "TEXT NOT NULL DEFAULT ''"},
 	}
 	if err := EnsureColumns(sqldb, "hub_node_proxies", proxyCols); err != nil {
 		_ = sqldb.Close()
@@ -1111,17 +1112,23 @@ func (r *HubRepo) ApplyOutboxEvents(ctx context.Context, nodeID, dbEpoch string,
 					relayTagJSON = string(b)
 				}
 			}
+			forwardJSON := ""
+			if p.ForwardTarget != nil {
+				if b, merr := json.Marshal(p.ForwardTarget); merr == nil {
+					forwardJSON = string(b)
+				}
+			}
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO hub_node_proxies(
 					node_id, port, backend, protocol, username, password_enc, egress_ip, egress_family,
 					ipv4_fallback, shared_base, enabled, auto_rotate_min, idle_disconnect_min, generation,
 					note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
-					vpn_rotate_scope, vpn_rotate_pool_json,
+					vpn_rotate_scope, vpn_rotate_pool_json, forward_json,
 					relay_exit_node_id, relay_exit_slot_id,
 					relay_strategy, relay_pool_scope, relay_exit_pool_json, relay_tag_filter_json,
 					relay_failback_mode, relay_rotate_mode,
 					last_rotated_at, updated_at
-				) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT(node_id, port) DO UPDATE SET
 					backend=excluded.backend,
 					protocol=excluded.protocol,
@@ -1142,6 +1149,7 @@ func (r *HubRepo) ApplyOutboxEvents(ctx context.Context, nodeID, dbEpoch string,
 					vpn_server_ip=excluded.vpn_server_ip,
 					vpn_rotate_scope=excluded.vpn_rotate_scope,
 					vpn_rotate_pool_json=excluded.vpn_rotate_pool_json,
+					forward_json=excluded.forward_json,
 					relay_exit_node_id=excluded.relay_exit_node_id,
 					relay_exit_slot_id=excluded.relay_exit_slot_id,
 					relay_strategy=excluded.relay_strategy,
@@ -1156,7 +1164,7 @@ func (r *HubRepo) ApplyOutboxEvents(ctx context.Context, nodeID, dbEpoch string,
 				boolInt(p.IPv4Fallback), boolInt(p.SharedBase), boolInt(p.Enabled),
 				p.AutoRotateMin, p.IdleDisconnectMin, p.Generation, p.Note,
 				p.VPNLeaseID, p.VPNProvider, p.VPNLocation, p.VPNServerIP,
-				p.VPNRotateScope, poolJSON,
+				p.VPNRotateScope, poolJSON, forwardJSON,
 				p.RelayExitNodeID, p.RelayExitSlotID,
 				p.RelayStrategy, p.RelayPoolScope, relayPoolJSON, relayTagJSON,
 				p.RelayFailbackMode, p.RelayRotateMode,
@@ -1235,17 +1243,23 @@ func (r *HubRepo) InsertSnapshotStaging(ctx context.Context, syncID, nodeID stri
 				relayTagJSON = string(b)
 			}
 		}
+		forwardJSON := ""
+		if p.ForwardTarget != nil {
+			if b, merr := json.Marshal(p.ForwardTarget); merr == nil {
+				forwardJSON = string(b)
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO hub_node_proxies_staging(
 				sync_id, node_id, port, backend, protocol, username, password_enc, egress_ip, egress_family,
 				ipv4_fallback, shared_base, enabled, auto_rotate_min, idle_disconnect_min, generation,
 				note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
-				vpn_rotate_scope, vpn_rotate_pool_json,
+				vpn_rotate_scope, vpn_rotate_pool_json, forward_json,
 				relay_exit_node_id, relay_exit_slot_id,
 				relay_strategy, relay_pool_scope, relay_exit_pool_json, relay_tag_filter_json,
 				relay_failback_mode, relay_rotate_mode,
 				last_rotated_at, updated_at
-			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(sync_id, node_id, port) DO UPDATE SET
 				backend=excluded.backend, protocol=excluded.protocol, username=excluded.username, password_enc=excluded.password_enc,
 				egress_ip=excluded.egress_ip, egress_family=excluded.egress_family,
@@ -1256,6 +1270,7 @@ func (r *HubRepo) InsertSnapshotStaging(ctx context.Context, syncID, nodeID stri
 				vpn_lease_id=excluded.vpn_lease_id, vpn_provider=excluded.vpn_provider,
 				vpn_location=excluded.vpn_location, vpn_server_ip=excluded.vpn_server_ip,
 				vpn_rotate_scope=excluded.vpn_rotate_scope, vpn_rotate_pool_json=excluded.vpn_rotate_pool_json,
+				forward_json=excluded.forward_json,
 				relay_exit_node_id=excluded.relay_exit_node_id, relay_exit_slot_id=excluded.relay_exit_slot_id,
 				relay_strategy=excluded.relay_strategy, relay_pool_scope=excluded.relay_pool_scope,
 				relay_exit_pool_json=excluded.relay_exit_pool_json, relay_tag_filter_json=excluded.relay_tag_filter_json,
@@ -1265,7 +1280,7 @@ func (r *HubRepo) InsertSnapshotStaging(ctx context.Context, syncID, nodeID stri
 			boolInt(p.IPv4Fallback), boolInt(p.SharedBase), boolInt(p.Enabled),
 			p.AutoRotateMin, p.IdleDisconnectMin, p.Generation, p.Note,
 			p.VPNLeaseID, p.VPNProvider, p.VPNLocation, p.VPNServerIP,
-			p.VPNRotateScope, poolJSON,
+			p.VPNRotateScope, poolJSON, forwardJSON,
 			p.RelayExitNodeID, p.RelayExitSlotID,
 			p.RelayStrategy, p.RelayPoolScope, relayPoolJSON, relayTagJSON,
 			p.RelayFailbackMode, p.RelayRotateMode,
@@ -1292,7 +1307,7 @@ func (r *HubRepo) CommitSnapshotStaging(ctx context.Context, syncID, nodeID, dbE
 			node_id, port, backend, protocol, username, password_enc, egress_ip, egress_family,
 			ipv4_fallback, shared_base, enabled, auto_rotate_min, idle_disconnect_min, generation,
 			note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
-			vpn_rotate_scope, vpn_rotate_pool_json,
+			vpn_rotate_scope, vpn_rotate_pool_json, forward_json,
 			relay_exit_node_id, relay_exit_slot_id,
 			relay_strategy, relay_pool_scope, relay_exit_pool_json, relay_tag_filter_json,
 			relay_failback_mode, relay_rotate_mode,
@@ -1301,7 +1316,7 @@ func (r *HubRepo) CommitSnapshotStaging(ctx context.Context, syncID, nodeID, dbE
 		SELECT node_id, port, backend, protocol, username, password_enc, egress_ip, egress_family,
 		       ipv4_fallback, shared_base, enabled, auto_rotate_min, idle_disconnect_min, generation,
 		       note, vpn_lease_id, vpn_provider, vpn_location, vpn_server_ip,
-		       vpn_rotate_scope, vpn_rotate_pool_json,
+		       vpn_rotate_scope, vpn_rotate_pool_json, forward_json,
 		       relay_exit_node_id, relay_exit_slot_id,
 		       relay_strategy, relay_pool_scope, relay_exit_pool_json, relay_tag_filter_json,
 		       relay_failback_mode, relay_rotate_mode,
@@ -1370,8 +1385,8 @@ func (r *HubRepo) QueryFleetProxies(ctx context.Context, f ProxyQueryFilter) ([]
 	}
 	if f.Search != "" {
 		q := "%" + f.Search + "%"
-		where = append(where, "(CAST(p.port AS TEXT) LIKE ? OR p.username LIKE ? OR p.egress_ip LIKE ? OR p.note LIKE ? OR p.vpn_location LIKE ? OR p.vpn_provider LIKE ? OR n.name LIKE ? OR n.ipv4_public LIKE ? OR n.fqdn LIKE ? OR COALESCE(ex.name, '') LIKE ?)")
-		args = append(args, q, q, q, q, q, q, q, q, q, q)
+		where = append(where, "(CAST(p.port AS TEXT) LIKE ? OR p.username LIKE ? OR p.egress_ip LIKE ? OR p.note LIKE ? OR p.vpn_location LIKE ? OR p.vpn_provider LIKE ? OR p.forward_json LIKE ? OR n.name LIKE ? OR n.ipv4_public LIKE ? OR n.fqdn LIKE ? OR COALESCE(ex.name, '') LIKE ?)")
+		args = append(args, q, q, q, q, q, q, q, q, q, q, q)
 	}
 
 	query := `
@@ -1379,7 +1394,7 @@ func (r *HubRepo) QueryFleetProxies(ctx context.Context, f ProxyQueryFilter) ([]
 		       p.port, p.backend, p.protocol, p.username, p.password_enc, p.egress_ip, p.egress_family,
 		       p.ipv4_fallback, p.shared_base, p.enabled, p.auto_rotate_min, p.idle_disconnect_min, p.generation,
 		       p.note, p.vpn_lease_id, p.vpn_provider, p.vpn_location, p.vpn_server_ip,
-		       p.vpn_rotate_scope, p.vpn_rotate_pool_json,
+		       p.vpn_rotate_scope, p.vpn_rotate_pool_json, p.forward_json,
 		       p.relay_exit_node_id, COALESCE(ex.name, ''), p.relay_exit_slot_id,
 		       p.relay_strategy, p.relay_pool_scope, p.relay_exit_pool_json, p.relay_tag_filter_json,
 		       p.relay_failback_mode, p.relay_rotate_mode,
@@ -1407,7 +1422,7 @@ func (r *HubRepo) QueryFleetProxies(ctx context.Context, f ProxyQueryFilter) ([]
 	var out []model.HubMirrorProxy
 	for rows.Next() {
 		var m model.HubMirrorProxy
-		var encPass, updated, poolJSON, relayPoolJSON, relayTagJSON string
+		var encPass, updated, poolJSON, forwardJSON, relayPoolJSON, relayTagJSON string
 		var lastRot sql.NullString
 		var v4fb, shared, enabled, hasQR int
 		if err := rows.Scan(
@@ -1415,7 +1430,7 @@ func (r *HubRepo) QueryFleetProxies(ctx context.Context, f ProxyQueryFilter) ([]
 			&m.Port, &m.Backend, &m.Protocol, &m.Username, &encPass, &m.EgressIP, &m.EgressFamily,
 			&v4fb, &shared, &enabled, &m.AutoRotateMin, &m.IdleDisconnectMin, &m.Generation,
 			&m.Note, &m.VPNLeaseID, &m.VPNProvider, &m.VPNLocation, &m.VPNServerIP,
-			&m.VPNRotateScope, &poolJSON,
+			&m.VPNRotateScope, &poolJSON, &forwardJSON,
 			&m.RelayExitNodeID, &m.RelayExitNodeName, &m.RelayExitSlotID,
 			&m.RelayStrategy, &m.RelayPoolScope, &relayPoolJSON, &relayTagJSON,
 			&m.RelayFailbackMode, &m.RelayRotateMode,
@@ -1425,6 +1440,12 @@ func (r *HubRepo) QueryFleetProxies(ctx context.Context, f ProxyQueryFilter) ([]
 		}
 		if poolJSON != "" {
 			_ = json.Unmarshal([]byte(poolJSON), &m.VPNRotatePool)
+		}
+		if forwardJSON != "" {
+			var ft model.ProxyForwardInfo
+			if json.Unmarshal([]byte(forwardJSON), &ft) == nil && (ft.Kind != "" || ft.Addr != "") {
+				m.ForwardTarget = &ft
+			}
 		}
 		if relayPoolJSON != "" {
 			_ = json.Unmarshal([]byte(relayPoolJSON), &m.RelayExitPool)
@@ -1490,6 +1511,7 @@ func (r *HubRepo) GetNodeProxiesDecrypted(ctx context.Context, nodeID string) ([
 			VPNServerIP:    m.VPNServerIP,
 			VPNRotateScope:    m.VPNRotateScope,
 			VPNRotatePool:     m.VPNRotatePool,
+			ForwardTarget:     m.ForwardTarget,
 			RelayExitNodeID:   m.RelayExitNodeID,
 			RelayExitSlotID:   m.RelayExitSlotID,
 			RelayStrategy:     m.RelayStrategy,
@@ -1503,6 +1525,24 @@ func (r *HubRepo) GetNodeProxiesDecrypted(ctx context.Context, nodeID string) ([
 		})
 	}
 	return out, nil
+}
+
+// GetMirroredProxy fetches a single mirrored proxy by (nodeID, port), optionally decrypting its password.
+func (r *HubRepo) GetMirroredProxy(ctx context.Context, nodeID string, port int, includeSecrets bool) (*model.HubMirrorProxy, error) {
+	list, err := r.QueryFleetProxies(ctx, ProxyQueryFilter{
+		NodeIDs:        []string{nodeID},
+		IncludeSecrets: includeSecrets,
+	})
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		if list[i].Port == port {
+			m := list[i]
+			return &m, nil
+		}
+	}
+	return nil, nil
 }
 
 // --- Quick Rotate Tokens (128-bit token, SHA-256 stored, 1 per port) ---
