@@ -239,7 +239,7 @@ export const VPNAccountsView: React.FC = () => {
         <div>
           <h2 className="text-2xl font-bold text-white">Tài khoản VPN & Phân bổ Lease</h2>
           <p className="text-sm text-slate-400">
-            Quản lý tài khoản HMA, NordVPN, ExpressVPN, ZoogVPN, Surfshark, Cloudflare WARP, MicroWARP Sidecar hoặc file WireGuard/OpenVPN (.conf/.ovpn) và cấp seat budget độc lập cho từng VPN Node.
+            Quản lý tài khoản dùng chung toàn cụm (HMA, NordVPN, ExpressVPN, ZoogVPN, Surfshark, Cloudflare WARP+ / Key hoặc file <code>.conf/.ovpn</code>) và cấp seat budget độc lập cho từng VPN Node. Riêng <strong>Cloudflare WARP Free (tự khởi tạo)</strong> và <strong>MicroWARP Sidecar (cục bộ)</strong> tạo trực tiếp 1-click ngay trong từng VPN Node mà không cần tạo tài khoản ở đây.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -475,8 +475,7 @@ export const VPNAccountsView: React.FC = () => {
                   { id: 'expressvpn', label: 'ExpressVPN (OVPN)', seats: 8, active: 'border-rose-500 bg-rose-500/15 text-rose-200' },
                   { id: 'zoogvpn', label: 'ZoogVPN (OVPN)', seats: 5, active: 'border-emerald-500 bg-emerald-500/15 text-emerald-200' },
                   { id: 'surfshark', label: 'Surfshark (WG)', seats: 10, active: 'border-cyan-500 bg-cyan-500/15 text-cyan-200' },
-                  { id: 'warp', label: 'Cloudflare WARP', seats: 5, active: 'border-orange-500 bg-orange-500/15 text-orange-200' },
-                  { id: 'microwarp', label: 'MicroWARP Sidecar', seats: 50, active: 'border-teal-500 bg-teal-500/15 text-teal-200' },
+                  { id: 'warp', label: 'WARP+ / Key', seats: 5, active: 'border-orange-500 bg-orange-500/15 text-orange-200' },
                   { id: 'file', label: 'File (.conf / .ovpn)', seats: 1, active: 'border-violet-500 bg-violet-500/15 text-violet-200' },
                 ] as const
               ).map((tab) => (

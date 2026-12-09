@@ -125,6 +125,11 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   const [vpnIdleDisc, setVpnIdleDisc] = useState(-1);
   const [vpnRotateScope, setVpnRotateScope] = useState<'' | 'same_location' | 'same_country' | 'any_geo'>('');
   const [vpnWarpEndpoint, setVpnWarpEndpoint] = useState('');
+  const [vpnMwSocksAddr, setVpnMwSocksAddr] = useState('127.0.0.1:1080');
+  const [vpnMwProtocol, setVpnMwProtocol] = useState<'masque' | 'wg'>('masque');
+  const [vpnMwUser, setVpnMwUser] = useState('');
+  const [vpnMwPass, setVpnMwPass] = useState('');
+  const [vpnMwCopied, setVpnMwCopied] = useState(false);
   const [vpnLocLoading, setVpnLocLoading] = useState(false);
 
   // Node-level default rotation & idle-sleep policies (VPN defaults to 15 min idle sleep + Wake-on-Demand)
@@ -266,9 +271,14 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
     setVpnLeaseId(initialSource);
     setVpnLocFilter('');
     setVpnWarpEndpoint('');
+    setVpnMwSocksAddr('127.0.0.1:1080');
+    setVpnMwProtocol('masque');
+    setVpnMwUser('');
+    setVpnMwPass('');
+    setVpnMwCopied(false);
     setVpnCount(1);
     setShowCreateVPN(true);
-    if (initialSource !== 'auto-warp') {
+    if (initialSource !== 'auto-warp' && initialSource !== 'local-microwarp') {
       void loadLocationsForLease(initialSource, vpnLeases);
     } else {
       setVpnLocations([]);
@@ -279,7 +289,9 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   const handleCreateVPN = async (e: React.FormEvent) => {
     e.preventDefault();
     const isAutoWarp = vpnLeaseId === 'auto-warp';
-    if (!vpnLeaseId || (!isAutoWarp && !vpnLocKey)) return;
+    const isLocalMW = vpnLeaseId === 'local-microwarp';
+    const isLocalMode = isAutoWarp || isLocalMW;
+    if (!vpnLeaseId || (!isLocalMode && !vpnLocKey)) return;
     setBusy(true);
     try {
       await apiFetch(`/api/v1/nodes/${nodeId}/vpn/proxies`, {
@@ -294,6 +306,19 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
               password: vpnPass,
               auto_rotate_min: Number(vpnAutoRot),
               idle_disconnect_min: Number(vpnIdleDisc),
+            }
+          : isLocalMW
+          ? {
+              local_microwarp: true,
+              microwarp_socks_addr: vpnMwSocksAddr.trim() || '127.0.0.1:1080',
+              microwarp_protocol: vpnMwProtocol,
+              microwarp_username: vpnMwUser.trim() || undefined,
+              microwarp_password: vpnMwPass || undefined,
+              count: Number(vpnCount),
+              protocol: vpnProto,
+              username: vpnUser.trim(),
+              password: vpnPass,
+              auto_rotate_min: Number(vpnAutoRot),
             }
           : {
               lease_id: vpnLeaseId,
@@ -312,6 +337,8 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         'ok',
         isAutoWarp
           ? `Đã khởi tạo ${vpnCount} Cloudflare WARP proxy (Node đang tự đăng ký thiết bị & xác minh Exit IP)...`
+          : isLocalMW
+          ? `Đã khởi tạo ${vpnCount} MicroWARP Sidecar proxy (đang nối 127.0.0.1 & xác minh Exit IP)...`
           : `Đã khởi tạo ${vpnCount} VPN proxy (đang kết nối & xác minh Exit IP)...`
       );
       await loadAll();
@@ -2788,8 +2815,8 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
 
       {/* Create VPN Proxy Modal */}
       {showCreateVPN && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <div className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl space-y-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 overflow-y-auto">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl space-y-4 my-auto">
             <h3 className="text-lg font-bold text-white">Tạo VPN Geo-IPv4 Proxy trên {node.name}</h3>
             <form onSubmit={handleCreateVPN} className="space-y-3">
               <div>
@@ -2800,7 +2827,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                   onChange={(e) => {
                     const val = e.target.value;
                     setVpnLeaseId(val);
-                    if (val === 'auto-warp') {
+                    if (val === 'auto-warp' || val === 'local-microwarp') {
                       setVpnLocations([]);
                       setVpnLocKey('');
                     } else {
@@ -2812,6 +2839,9 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                   <option value="auto-warp">
                     ⚡ Cloudflare WARP Free (Tự khởi tạo từng port — 0 cần Lease, 0 sing-box)
                   </option>
+                  <option value="local-microwarp">
+                    🐳 MicroWARP Sidecar (Cục bộ trên Node — 127.0.0.1:1080, 0 sing-box)
+                  </option>
                   {vpnLeases.map((l) => (
                     <option key={l.id} value={l.id}>
                       {l.account_name} ({l.provider.toUpperCase()}) · budget {l.seat_budget} seats · partition #{l.partition_index + 1}/{l.partition_total}
@@ -2820,7 +2850,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                 </select>
                 {vpnLeases.length === 0 && (
                   <p className="mt-1 text-[11px] text-slate-400">
-                    Muốn dùng HMA / NordVPN / ExpressVPN / ZoogVPN / Surfshark / WARP+ / MicroWARP? Vào mục <strong>Tài khoản VPN</strong> để thêm &amp; cấp Lease cho node này.
+                    Muốn dùng HMA / NordVPN / ExpressVPN / ZoogVPN / Surfshark / WARP+ License / file <code>.conf/.ovpn</code>? Vào mục <strong>Tài khoản VPN</strong> để thêm &amp; cấp Lease cho node này.
                   </p>
                 )}
               </div>
@@ -2843,6 +2873,94 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                       className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-mono text-white"
                     />
                   </div>
+                </div>
+              ) : vpnLeaseId === 'local-microwarp' ? (
+                <div className="space-y-2.5">
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs text-slate-300 mb-1">Địa chỉ SOCKS5 cục bộ *</label>
+                      <input
+                        type="text"
+                        required
+                        placeholder="127.0.0.1:1080"
+                        value={vpnMwSocksAddr}
+                        onChange={(e) => setVpnMwSocksAddr(e.target.value)}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-mono text-teal-300"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-300 mb-1">Chế độ MicroWARP</label>
+                      <select
+                        value={vpnMwProtocol}
+                        onChange={(e) => setVpnMwProtocol(e.target.value as 'masque' | 'wg')}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                      >
+                        <option value="masque">MASQUE HTTP/3 (khuyến nghị — vượt chặn UDP)</option>
+                        <option value="wg">Kernel WireGuard (~800KB RAM, mở UDP 2408)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">Upstream SOCKS5 User (tùy chọn)</label>
+                      <input
+                        type="text"
+                        placeholder="(trống = ALLOW_NO_AUTH=1)"
+                        value={vpnMwUser}
+                        onChange={(e) => setVpnMwUser(e.target.value)}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">Upstream SOCKS5 Pass (tùy chọn)</label>
+                      <input
+                        type="password"
+                        placeholder="(trống = ALLOW_NO_AUTH=1)"
+                        value={vpnMwPass}
+                        onChange={(e) => setVpnMwPass(e.target.value)}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                      />
+                    </div>
+                  </div>
+                  {(() => {
+                    const mwPort = vpnMwSocksAddr.includes(':') ? vpnMwSocksAddr.split(':').pop()?.trim() || '1080' : '1080';
+                    const mwName = mwPort === '1080' ? 'microwarp' : `microwarp-${mwPort}`;
+                    const mwVol = mwPort === '1080' ? 'microwarp-data' : `microwarp-data-${mwPort}`;
+                    const sq = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
+                    const authFlags =
+                      vpnMwUser.trim() && vpnMwPass
+                        ? `-e SOCKS_USER=${sq(vpnMwUser.trim())} -e SOCKS_PASS=${sq(vpnMwPass)}`
+                        : '-e ALLOW_NO_AUTH=1';
+                    const mwCmd =
+                      vpnMwProtocol === 'masque'
+                        ? `docker run -d --name ${mwName} --restart unless-stopped -p 127.0.0.1:${mwPort}:1080 -e TUNNEL_PROTOCOL=masque ${authFlags} -v ${mwVol}:/var/lib/microwarp ghcr.io/ccbkkb/microwarp:latest`
+                        : `docker run -d --name ${mwName} --restart unless-stopped --cap-add NET_ADMIN --sysctl net.ipv4.conf.all.src_valid_mark=1 -p 127.0.0.1:${mwPort}:1080 ${authFlags} -v ${mwVol}:/var/lib/microwarp ghcr.io/ccbkkb/microwarp:latest`;
+                    return (
+                      <div className="rounded-lg border border-teal-500/30 bg-teal-500/10 p-2.5 space-y-1.5 text-[11px] text-teal-100">
+                        <div className="flex items-center justify-between">
+                          <span className="font-semibold">Lệnh chạy container MicroWARP trên {node.name}:</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.clipboard.writeText(mwCmd);
+                              setVpnMwCopied(true);
+                              setTimeout(() => setVpnMwCopied(false), 1800);
+                            }}
+                            className="inline-flex items-center gap-1 rounded border border-teal-400/40 bg-teal-950/60 px-2 py-0.5 text-[10px] text-teal-200 hover:bg-teal-900/70 cursor-pointer"
+                          >
+                            {vpnMwCopied ? <Check className="h-3 w-3 text-emerald-300" /> : <Copy className="h-3 w-3" />}
+                            {vpnMwCopied ? 'Đã copy' : 'Copy'}
+                          </button>
+                        </div>
+                        <pre className="rounded bg-slate-950/90 border border-slate-800 p-2 text-[10px] font-mono text-teal-300 overflow-x-auto whitespace-pre-wrap">
+                          {mwCmd}
+                        </pre>
+                        <p className="text-teal-200/80 text-[10px]">
+                          Nối thẳng <code>ChainDialer → 127.0.0.1:{mwPort}</code> với <strong>0 sing-box</strong> (~0MB RAM thêm/port). Nếu đổi giữa Kernel WG và MASQUE, xóa container &amp; volume cũ trước (<code>docker rm -f {mwName} &amp;&amp; docker volume rm {mwVol}</code>).
+                        </p>
+                      </div>
+                    );
+                  })()}
                 </div>
               ) : (
                 <div>
@@ -2920,7 +3038,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                   </div>
                 </div>
 
-                <div className={`grid ${vpnLeaseId === 'auto-warp' ? 'grid-cols-2' : 'grid-cols-3'} gap-2.5`}>
+                <div className={`grid ${vpnLeaseId === 'local-microwarp' ? 'grid-cols-1' : vpnLeaseId === 'auto-warp' ? 'grid-cols-2' : 'grid-cols-3'} gap-2.5`}>
                   <div>
                     <label className="block text-[11px] text-slate-400 mb-1">Tự xoay (phút, -1=mặc định Node)</label>
                     <input
@@ -2931,17 +3049,19 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                       className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
                     />
                   </div>
-                  <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">Ngắt rảnh (phút, -1=Node)</label>
-                    <input
-                      type="number"
-                      min={-1}
-                      value={vpnIdleDisc}
-                      onChange={(e) => setVpnIdleDisc(Number(e.target.value))}
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
-                    />
-                  </div>
-                  {vpnLeaseId !== 'auto-warp' && (
+                  {vpnLeaseId !== 'local-microwarp' && (
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">Ngắt rảnh (phút, -1=Node)</label>
+                      <input
+                        type="number"
+                        min={-1}
+                        value={vpnIdleDisc}
+                        onChange={(e) => setVpnIdleDisc(Number(e.target.value))}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
+                      />
+                    </div>
+                  )}
+                  {vpnLeaseId !== 'auto-warp' && vpnLeaseId !== 'local-microwarp' && (
                     <div>
                       <label className="block text-[11px] text-slate-400 mb-1">Chiến lược xoay IP</label>
                       <select
@@ -2972,7 +3092,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                   </button>
                   <button
                     type="submit"
-                    disabled={busy || (vpnLeaseId !== 'auto-warp' && !vpnLocKey)}
+                    disabled={busy || (vpnLeaseId !== 'auto-warp' && vpnLeaseId !== 'local-microwarp' && !vpnLocKey)}
                     className="rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
                   >
                     {busy ? 'Đang khởi tạo...' : 'Tạo VPN Proxy'}

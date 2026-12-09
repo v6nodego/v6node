@@ -2099,3 +2099,184 @@ func TestHubAutoWARPNoLeaseE2E(t *testing.T) {
 		t.Fatalf("expected auto-warp:61920 deleted and auto-warp:61921 retained, got leases=%+v", leasesAfter)
 	}
 }
+
+// TestHubLocalMicroWARPNoLeaseE2E verifies per-node Local MicroWARP Sidecar (Plan 008):
+//   - Zero Hub VPN accounts and zero Hub leases required.
+//   - Rejects non-loopback microwarp_socks_addr (SSRF guard).
+//   - Creates local node-owned lease "local-microwarp:<port>" with 0 sing-box child processes.
+//   - Preserves lease across empty Hub lease sync and cleans up local lease on port delete.
+func TestHubLocalMicroWARPNoLeaseE2E(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 1. In-process loopback SOCKS5 server simulating local ccbkkb/MicroWARP sidecar (exit IP 104.28.200.88)
+	mwLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock local microwarp: %v", err)
+	}
+	defer mwLn.Close()
+	go func() {
+		for {
+			c, err := mwLn.Accept()
+			if err != nil {
+				return
+			}
+			go serveFakeSingBoxSOCKS5(c, "", "", "104.28.200.88")
+		}
+	}()
+
+	// 2. Boot Hub + VPN Agent (NO Hub VPN accounts, NO Hub leases!)
+	hubDir := t.TempDir()
+	hubSvc, err := hub.NewService(hub.Config{
+		DataDir:       hubDir,
+		MasterKeyPath: filepath.Join(hubDir, "master.key"),
+		AdminUser:     "admin",
+		AdminPass:     "AdminLocalMW123!",
+	})
+	if err != nil {
+		t.Fatalf("NewService hub: %v", err)
+	}
+	defer hubSvc.Close()
+
+	ts := httptest.NewServer(hubSvc.Handler())
+	defer ts.Close()
+	cli := ts.Client()
+
+	resp, raw := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/auth/login", "", nil, "", map[string]string{
+		"username": "admin", "password": "AdminLocalMW123!",
+	})
+	var sessCookie *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == "v6node_session" {
+			sessCookie = c
+		}
+	}
+	var loginBody struct{ CSRFToken string `json:"csrf_token"` }
+	_ = json.Unmarshal(raw, &loginBody)
+	csrf := loginBody.CSRFToken
+
+	_, rawTok := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/enroll-token", "", sessCookie, csrf, map[string]any{
+		"name": "vps-localmw-01", "node_kind": "vpn", "port_start": 61930, "max_proxies": 10,
+	})
+	var tokResp struct{ Token string `json:"token"` }
+	_ = json.Unmarshal(rawTok, &tokResp)
+
+	runner := &fakeSingBoxRunner{serverToExitIP: map[string]string{}}
+	prober := vpnbackend.NewProber(proxyengine.NewSSRFGuard(true))
+	prober.Connectivity = "http://connectivity.example.com/generate_204"
+	prober.FallbackEchos = []string{"http://ipify.example.com/json"}
+
+	vpnDir := t.TempDir()
+	vpnAgent, err := agent.NewVPNService(ctx, agent.VPNConfig{
+		DataDir:          vpnDir,
+		ListenHost:       "127.0.0.1",
+		PortStart:        61930,
+		MaxProxies:       10,
+		GraceDrainSec:    1,
+		ProcessRunner:    runner,
+		Prober:           prober,
+		StartQueue:       vpnbackend.NewStartQueue(4, 0, 0),
+		HealthInterval:   5 * time.Second,
+		StartupTimeout:   5 * time.Second,
+		MemAvailFn:       func() int64 { return 512 },
+		SkipVersionCheck: true,
+	})
+	if err != nil {
+		t.Fatalf("NewVPNService: %v", err)
+	}
+	defer vpnAgent.Close()
+	if err := vpnAgent.Start(ctx); err != nil {
+		t.Fatalf("start vpn: %v", err)
+	}
+	enr, err := vpnAgent.Enroll(ctx, ts.URL, tokResp.Token)
+	if err != nil {
+		t.Fatalf("enroll vpn: %v", err)
+	}
+	for dl := time.Now().Add(4 * time.Second); time.Now().Before(dl) && !hubSvc.Broker().IsOnline(enr.NodeID); {
+		time.Sleep(40 * time.Millisecond)
+	}
+
+	// 3. Reject non-loopback microwarp_socks_addr (SSRF guard)
+	respBad, _ := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+enr.NodeID+"/vpn/proxies", "", sessCookie, csrf, model.CreateVPNProxyRequest{
+		LocalMicroWARP:     true,
+		MicroWARPSocksAddr: "8.8.8.8:1080",
+	})
+	if respBad.StatusCode < 400 {
+		t.Fatalf("expected 4xx rejecting non-loopback local microwarp_socks_addr, got %d", respBad.StatusCode)
+	}
+
+	// 4. Create valid Local MicroWARP proxy directly on Node with 0 Hub accounts / 0 leases!
+	respCr, rawCr := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+enr.NodeID+"/vpn/proxies", "", sessCookie, csrf, model.CreateVPNProxyRequest{
+		LocalMicroWARP:     true,
+		MicroWARPSocksAddr: mwLn.Addr().String(),
+		MicroWARPProtocol:  "masque",
+		Count:              1,
+		Protocol:           model.ProtoMixed,
+		Username:           "lmw",
+		Password:           "lmwpass",
+	})
+	if respCr.StatusCode != http.StatusCreated {
+		t.Fatalf("create local microwarp proxy failed: %d %s", respCr.StatusCode, string(rawCr))
+	}
+
+	var mwProxy model.HubMirrorProxy
+	for dl := time.Now().Add(5 * time.Second); time.Now().Before(dl); {
+		_, prRaw := doJSON(t, cli, http.MethodGet, ts.URL+"/api/v1/nodes/"+enr.NodeID+"/proxies", "", sessCookie, "", nil)
+		var list []model.HubMirrorProxy
+		_ = json.Unmarshal(prRaw, &list)
+		for _, p := range list {
+			if p.Port == 61930 && p.VPNState == model.VPNStateOnline && p.ExitIP == "104.28.200.88" {
+				mwProxy = p
+			}
+		}
+		if mwProxy.Port == 61930 {
+			break
+		}
+		time.Sleep(60 * time.Millisecond)
+	}
+	if mwProxy.Port != 61930 || mwProxy.VPNLeaseID != "local-microwarp:61930" || mwProxy.VPNProvider != model.VPNProviderMicroWARP {
+		t.Fatalf("local microwarp proxy did not reach online cleanly: %+v", mwProxy)
+	}
+
+	// Verify 0 sing-box processes spawned!
+	if _, _, sbStarts := runner.Stats(); sbStarts != 0 {
+		t.Fatalf("expected 0 sing-box processes for local microwarp, got %d", sbStarts)
+	}
+
+	// Verify Hub empty lease sync NEVER revokes node-owned local-microwarp lease!
+	if err := vpnAgent.SyncHubLeases(ctx, nil); err != nil {
+		t.Fatalf("SyncHubLeases(nil): %v", err)
+	}
+
+	// Verify real HTTP traffic through port 61930 -> ChainDialer -> local MicroWARP (ATYP=0x03)!
+	c, err := net.DialTimeout("tcp4", "127.0.0.1:61930", 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial local microwarp port 61930: %v", err)
+	}
+	authHdr := base64.StdEncoding.EncodeToString([]byte("lmw:lmwpass"))
+	_, _ = fmt.Fprintf(c, "GET http://local-mw.example.com/ok HTTP/1.1\r\nHost: local-mw.example.com\r\nProxy-Authorization: Basic %s\r\nConnection: close\r\n\r\n", authHdr)
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	respBytes, _ := io.ReadAll(c)
+	_ = c.Close()
+	if !strings.Contains(string(respBytes), "104.28.200.88") || !strings.Contains(string(respBytes), `"host":"local-mw.example.com"`) {
+		t.Fatalf("expected tunneled local microwarp response, got: %s", string(respBytes))
+	}
+
+	// 5. Delete port 61930 -> verify local-microwarp:61930 lease is deleted from node.db!
+	respDel, rawDel := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+enr.NodeID+"/proxies/delete", "", sessCookie, csrf, map[string]any{
+		"ports": []int{61930},
+		"force": true,
+	})
+	if respDel.StatusCode != http.StatusOK {
+		t.Fatalf("delete local microwarp port 61930 failed: %d %s", respDel.StatusCode, string(rawDel))
+	}
+	var leasesAfter []model.VPNAccountLease
+	if _, err := hubSvc.CallNodeJSON(ctx, enr.NodeID, http.MethodGet, "/agent/v1/vpn/leases", nil, &leasesAfter); err != nil {
+		t.Fatalf("GET /agent/v1/vpn/leases: %v", err)
+	}
+	for _, l := range leasesAfter {
+		if l.ID == "local-microwarp:61930" {
+			t.Fatalf("expected local-microwarp:61930 lease to be cleaned up after delete")
+		}
+	}
+}

@@ -827,11 +827,18 @@ func (s *VPNService) CreateVPNProxies(ctx context.Context, req model.CreateVPNPr
 	defer s.applyMu.Unlock()
 
 	isAutoWARP := req.AutoWARP || strings.EqualFold(strings.TrimSpace(req.LeaseID), model.AutoWARPLeaseSentinel)
+	isLocalMicroWARP := req.LocalMicroWARP || strings.EqualFold(strings.TrimSpace(req.LeaseID), model.LocalMicroWARPLeaseSentinel)
+	if isAutoWARP && isLocalMicroWARP {
+		return nil, errors.New("không thể bật đồng thời auto_warp và local_microwarp")
+	}
+	isLocalManaged := isAutoWARP || isLocalMicroWARP
 
 	var (
-		lease        *model.VPNAccountLease
-		autoWARPEp   string
-		err          error
+		lease          *model.VPNAccountLease
+		autoWARPEp     string
+		localMWSec     *microwarp.MicroWARPSecret
+		localMWSecJSON string
+		err            error
 	)
 	if isAutoWARP {
 		rawEp := strings.TrimSpace(req.WARPEndpoint)
@@ -852,9 +859,27 @@ func (s *VPNService) CreateVPNProxies(ctx context.Context, req model.CreateVPNPr
 				}
 			}
 		}
+	} else if isLocalMicroWARP {
+		socksAddr := strings.TrimSpace(req.MicroWARPSocksAddr)
+		if socksAddr == "" {
+			socksAddr = strings.TrimSpace(req.ServerIP)
+		}
+		mwProto := strings.TrimSpace(req.MicroWARPProtocol)
+		if mwProto == "" {
+			mwProto = "masque"
+		}
+		localMWSec, err = microwarp.Validate(socksAddr, req.MicroWARPUsername, req.MicroWARPPassword, mwProto, "CF", "MicroWARP Sidecar")
+		if err != nil {
+			return nil, err
+		}
+		b, merr := json.Marshal(localMWSec)
+		if merr != nil {
+			return nil, merr
+		}
+		localMWSecJSON = string(b)
 	} else {
 		if req.LeaseID == "" {
-			return nil, errors.New("lease_id là bắt buộc (hoặc bật auto_warp để tự khởi tạo Cloudflare WARP Free)")
+			return nil, errors.New("lease_id là bắt buộc (hoặc chọn auto_warp / local_microwarp)")
 		}
 		lease, err = s.repo.GetVPNLease(ctx, req.LeaseID)
 		if err != nil {
@@ -894,7 +919,7 @@ func (s *VPNService) CreateVPNProxies(ctx context.Context, req model.CreateVPNPr
 	usedServers := make(map[string]bool)
 	for _, p := range existing {
 		usedPorts[p.Port] = struct{}{}
-		if !isAutoWARP && lease != nil {
+		if !isLocalManaged && lease != nil {
 			if p.Enabled && p.VPNLeaseID == lease.ID {
 				usedSeats++
 			}
@@ -905,13 +930,13 @@ func (s *VPNService) CreateVPNProxies(ctx context.Context, req model.CreateVPNPr
 			usedServers[p.VPNServerIP] = true
 		}
 	}
-	if !isAutoWARP && usedSeats+count > lease.SeatBudget {
+	if !isLocalManaged && usedSeats+count > lease.SeatBudget {
 		return nil, fmt.Errorf("vượt quá seat_budget của lease (%d/%d slot đang dùng, yêu cầu thêm %d)", usedSeats, lease.SeatBudget, count)
 	}
 
 	// Resolve location default for single-pool providers (file, warp, microwarp)
 	locKey := strings.TrimSpace(req.LocationKey)
-	if !isAutoWARP {
+	if !isLocalManaged {
 		if locKey == "" {
 			switch lease.Provider {
 			case model.VPNProviderFile:
@@ -1030,6 +1055,28 @@ func (s *VPNService) CreateVPNProxies(ctx context.Context, req model.CreateVPNPr
 					srvIP = picked
 				}
 			}
+		} else if isLocalMicroWARP {
+			portLeaseID = fmt.Sprintf("%s%d", model.LocalMicroWARPLeasePrefix, port)
+			portProvider = model.VPNProviderMicroWARP
+			portLocKey = fmt.Sprintf("microwarp:%s", portLeaseID)
+			srvIP = localMWSec.SocksAddr
+			localLease := model.VPNAccountLease{
+				ID:                portLeaseID,
+				AccountID:         portLeaseID,
+				AccountName:       fmt.Sprintf("MicroWARP %s", localMWSec.SocksAddr),
+				Provider:          model.VPNProviderMicroWARP,
+				SeatBudget:        2,
+				PartitionIndex:    0,
+				PartitionTotal:    1,
+				Owner:             "node",
+				Meta:              map[string]string{"mode": "local-microwarp", "protocol": localMWSec.Protocol, "socks_addr": localMWSec.SocksAddr},
+				DerivedSecretJSON: localMWSecJSON,
+			}
+			if uerr := s.repo.UpsertLocalVPNLease(ctx, localLease); uerr != nil {
+				cleanupCreated()
+				return nil, fmt.Errorf("tạo local-microwarp lease cho port %d thất bại: %w", port, uerr)
+			}
+			createdLocalLeases = append(createdLocalLeases, portLeaseID)
 		} else {
 			portLeaseID = lease.ID
 			portProvider = lease.Provider
@@ -1287,7 +1334,7 @@ func (s *VPNService) DeleteProxies(ctx context.Context, ports []int, force bool)
 		if err != nil {
 			return nil, err
 		}
-		if strings.HasPrefix(p.VPNLeaseID, model.AutoWARPLeasePrefix) {
+		if strings.HasPrefix(p.VPNLeaseID, model.AutoWARPLeasePrefix) || strings.HasPrefix(p.VPNLeaseID, model.LocalMicroWARPLeasePrefix) {
 			_ = s.repo.DeleteLocalVPNLease(ctx, p.VPNLeaseID)
 		}
 		s.rtMu.Lock()
@@ -3318,13 +3365,15 @@ func (s *VPNService) RestoreFromHub(ctx context.Context, hubURL, nodeID, restore
 	}
 
 	restored := make([]model.Proxy, 0, len(out.Proxies))
-	var autoWARPToStart []model.Proxy
+	var localManagedToStart []model.Proxy
 	sort.Slice(out.Proxies, func(i, j int) bool { return out.Proxies[i].Port < out.Proxies[j].Port })
 	for _, p := range out.Proxies {
 		if p.Backend == "" {
 			p.Backend = model.BackendVPN
 		}
+		isLocalLease := false
 		if strings.HasPrefix(p.VPNLeaseID, model.AutoWARPLeasePrefix) {
+			isLocalLease = true
 			_ = s.repo.UpsertLocalVPNLease(ctx, model.VPNAccountLease{
 				ID:             p.VPNLeaseID,
 				AccountID:      p.VPNLeaseID,
@@ -3336,14 +3385,32 @@ func (s *VPNService) RestoreFromHub(ctx context.Context, hubURL, nodeID, restore
 				Owner:          "node",
 				Meta:           map[string]string{"mode": "auto-warp"},
 			})
+		} else if strings.HasPrefix(p.VPNLeaseID, model.LocalMicroWARPLeasePrefix) {
+			if mwSec, verr := microwarp.Validate(p.VPNServerIP, "", "", "masque", "CF", "MicroWARP Sidecar"); verr == nil {
+				if rawSec, merr := json.Marshal(mwSec); merr == nil {
+					isLocalLease = true
+					_ = s.repo.UpsertLocalVPNLease(ctx, model.VPNAccountLease{
+						ID:                p.VPNLeaseID,
+						AccountID:         p.VPNLeaseID,
+						AccountName:       fmt.Sprintf("MicroWARP %s", mwSec.SocksAddr),
+						Provider:          model.VPNProviderMicroWARP,
+						SeatBudget:        2,
+						PartitionIndex:    0,
+						PartitionTotal:    1,
+						Owner:             "node",
+						Meta:              map[string]string{"mode": "local-microwarp", "protocol": mwSec.Protocol, "socks_addr": mwSec.SocksAddr},
+						DerivedSecretJSON: string(rawSec),
+					})
+				}
+			}
 		}
 		if p.Enabled {
 			if err := s.engine.UpsertProxyWithUpstream(p, nil); err != nil {
 				s.logger.Warn("vpn restore bind port failed", "port", p.Port, "err", err)
 			}
-			if strings.HasPrefix(p.VPNLeaseID, model.AutoWARPLeasePrefix) {
+			if isLocalLease {
 				s.setRuntimeState(p.Port, model.VPNStateQueued, "", "", 0, "", nil)
-				autoWARPToStart = append(autoWARPToStart, p)
+				localManagedToStart = append(localManagedToStart, p)
 			} else {
 				s.setRuntimeState(p.Port, model.VPNStateStopped, "", "", 0, "đang chờ Hub đồng bộ lease VPN...", nil)
 			}
@@ -3353,7 +3420,7 @@ func (s *VPNService) RestoreFromHub(ctx context.Context, hubURL, nodeID, restore
 	if _, err := s.repo.UpsertProxiesBatch(ctx, restored); err != nil {
 		return nil, err
 	}
-	for _, p := range autoWARPToStart {
+	for _, p := range localManagedToStart {
 		s.launchPortSupervisor(p)
 	}
 	_ = s.StartTunnelIfEnrolled(context.Background())

@@ -80,6 +80,11 @@ const (
 	// stored encrypted in node.db (owner='node') without requiring a Hub VPN account or lease.
 	AutoWARPLeasePrefix   = "auto-warp:"
 	AutoWARPLeaseSentinel = "auto-warp"
+
+	// LocalMicroWARPLeasePrefix identifies node-owned per-port local MicroWARP sidecar leases
+	// stored encrypted in node.db (owner='node') pointing to loopback 127.0.0.1:<port>.
+	LocalMicroWARPLeasePrefix   = "local-microwarp:"
+	LocalMicroWARPLeaseSentinel = "local-microwarp"
 )
 
 // VPN rotation strategies (per-port).
@@ -790,10 +795,15 @@ type CreateVPNProxyRequest struct {
 	Protocol       string   `json:"protocol,omitempty"`
 	Username       string   `json:"username,omitempty"`
 	Password       string   `json:"password,omitempty"`
-	LeaseID           string   `json:"lease_id,omitempty"`
-	AutoWARP          bool     `json:"auto_warp,omitempty"`
-	WARPEndpoint      string   `json:"warp_endpoint,omitempty"`
-	LocationKey       string   `json:"location_key,omitempty"`
+	LeaseID            string   `json:"lease_id,omitempty"`
+	AutoWARP           bool     `json:"auto_warp,omitempty"`
+	WARPEndpoint       string   `json:"warp_endpoint,omitempty"`
+	LocalMicroWARP     bool     `json:"local_microwarp,omitempty"`
+	MicroWARPSocksAddr string   `json:"microwarp_socks_addr,omitempty"`
+	MicroWARPProtocol  string   `json:"microwarp_protocol,omitempty"`
+	MicroWARPUsername  string   `json:"microwarp_username,omitempty"`
+	MicroWARPPassword  string   `json:"microwarp_password,omitempty"`
+	LocationKey        string   `json:"location_key,omitempty"`
 	ServerIP          string   `json:"server_ip,omitempty"`
 	AutoRotateMin     *int     `json:"auto_rotate_min,omitempty"`
 	IdleDisconnectMin *int     `json:"idle_disconnect_min,omitempty"`
