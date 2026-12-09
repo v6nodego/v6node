@@ -19,15 +19,17 @@ func Handler() http.Handler {
 	fileServer := http.FileServer(http.FS(sub))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := strings.TrimPrefix(r.URL.Path, "/")
-		if p == "" {
-			p = "index.html"
+		if p != "" && p != "index.html" {
+			if f, err := sub.Open(p); err == nil {
+				stat, statErr := f.Stat()
+				_ = f.Close()
+				if statErr == nil && !stat.IsDir() {
+					fileServer.ServeHTTP(w, r)
+					return
+				}
+			}
 		}
-		if f, err := sub.Open(p); err == nil {
-			_ = f.Close()
-			fileServer.ServeHTTP(w, r)
-			return
-		}
-		// SPA fallback
+		// SPA fallback (serves index.html for /, /proxies, /vpn, /nodes/:id, etc.)
 		indexBytes, err := fs.ReadFile(sub, "index.html")
 		if err != nil {
 			http.NotFound(w, r)

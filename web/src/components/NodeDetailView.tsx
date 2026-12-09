@@ -1138,6 +1138,22 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   };
 
   if (!node) {
+    if (msg?.type === 'err') {
+      return (
+        <div className="space-y-4">
+          <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-5 text-sm text-rose-200 space-y-3">
+            <div className="font-semibold">Không tải được thông tin Node ({nodeId})</div>
+            <div className="text-xs text-rose-300/90">{msg.text}</div>
+            <button
+              onClick={onBack}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 px-3.5 py-2 text-xs font-medium text-white cursor-pointer"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" /> Quay lại Tổng quan Fleet
+            </button>
+          </div>
+        </div>
+      );
+    }
     return <div className="text-slate-400">Đang tải thông tin Node...</div>;
   }
 
