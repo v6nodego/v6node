@@ -11,3 +11,6 @@ import (
 func Run(ctx context.Context, cb Callbacks) error {
 	return errors.New("system tray chỉ hỗ trợ trên Windows")
 }
+
+// DetachConsoleIfOwned is a no-op on non-Windows platforms.
+func DetachConsoleIfOwned() {}

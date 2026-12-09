@@ -22,12 +22,17 @@ var (
 	modShell32  = windows.NewLazySystemDLL("shell32.dll")
 	modKernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
-	procGetModuleHandleW        = modKernel32.NewProc("GetModuleHandleW")
-	procRegisterClassExW        = modUser32.NewProc("RegisterClassExW")
-	procCreateWindowExW         = modUser32.NewProc("CreateWindowExW")
-	procDestroyWindow           = modUser32.NewProc("DestroyWindow")
-	procDefWindowProcW          = modUser32.NewProc("DefWindowProcW")
-	procGetMessageW             = modUser32.NewProc("GetMessageW")
+	procGetModuleHandleW         = modKernel32.NewProc("GetModuleHandleW")
+	procGetConsoleWindow         = modKernel32.NewProc("GetConsoleWindow")
+	procGetConsoleProcessList    = modKernel32.NewProc("GetConsoleProcessList")
+	procFreeConsole              = modKernel32.NewProc("FreeConsole")
+	procRegisterClassExW         = modUser32.NewProc("RegisterClassExW")
+	procRegisterWindowMessageW   = modUser32.NewProc("RegisterWindowMessageW")
+	procCreateWindowExW          = modUser32.NewProc("CreateWindowExW")
+	procDestroyWindow            = modUser32.NewProc("DestroyWindow")
+	procDefWindowProcW           = modUser32.NewProc("DefWindowProcW")
+	procShowWindow               = modUser32.NewProc("ShowWindow")
+	procGetMessageW              = modUser32.NewProc("GetMessageW")
 	procTranslateMessage        = modUser32.NewProc("TranslateMessage")
 	procDispatchMessageW        = modUser32.NewProc("DispatchMessageW")
 	procPostQuitMessage         = modUser32.NewProc("PostQuitMessage")
@@ -134,10 +139,11 @@ type notifyIconDataW struct {
 }
 
 type trayRunner struct {
-	ctx   context.Context
-	cb    Callbacks
-	hwnd  windows.Handle
-	icons [3]windows.Handle
+	ctx              context.Context
+	cb               Callbacks
+	hwnd             windows.Handle
+	icons            [3]windows.Handle
+	wmTaskbarCreated uint32
 
 	mu            sync.RWMutex
 	snap          Snapshot
@@ -149,6 +155,24 @@ var (
 	activeTrayMu sync.Mutex
 	activeTray   *trayRunner
 )
+
+// DetachConsoleIfOwned hides and detaches the Windows console window when this process
+// owns its console (e.g. launched via Registry Run, Startup shortcut, or double-click)
+// so no terminal / Windows Terminal window hangs open alongside the System Tray.
+// When run interactively inside an existing PowerShell/cmd window (process count > 1),
+// the parent console is left untouched.
+func DetachConsoleIfOwned() {
+	hwnd, _, _ := procGetConsoleWindow.Call()
+	if hwnd == 0 {
+		return
+	}
+	var pids [2]uint32
+	n, _, _ := procGetConsoleProcessList.Call(uintptr(unsafe.Pointer(&pids[0])), 2)
+	if n <= 1 {
+		_, _, _ = procShowWindow.Call(hwnd, 0) // SW_HIDE
+		_, _, _ = procFreeConsole.Call()
+	}
+}
 
 // Run starts a pure-Go native Win32 System Tray icon loop (CGO_ENABLED=0) until ctx is cancelled or user quits.
 func Run(ctx context.Context, cb Callbacks) error {
@@ -189,6 +213,9 @@ func runMessageLoop(ctx context.Context, cb Callbacks) error {
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	className, _ := windows.UTF16PtrFromString("V6NodeExitTrayClass")
 	winTitle, _ := windows.UTF16PtrFromString("v6node-exit-tray")
+	tbMsgName, _ := windows.UTF16PtrFromString("TaskbarCreated")
+	tbMsg, _, _ := procRegisterWindowMessageW.Call(uintptr(unsafe.Pointer(tbMsgName)))
+	r.wmTaskbarCreated = uint32(tbMsg)
 
 	activeTrayMu.Lock()
 	activeTray = r
@@ -225,15 +252,17 @@ func runMessageLoop(ctx context.Context, cb Callbacks) error {
 		_, _, _ = procDestroyWindow.Call(uintptr(r.hwnd))
 	}()
 
-	if cb.FetchStatus != nil {
-		r.setSnap(cb.FetchStatus(ctx))
-	}
+	// Show tray icon immediately so boot never appears stuck while daemon/network initializes
 	r.addOrModifyIcon(nimAdd, "", "")
 
 	// Background status refresher & context shutdown watcher
 	pollDone := make(chan struct{})
 	go func() {
 		defer close(pollDone)
+		if cb.FetchStatus != nil && ctx.Err() == nil {
+			r.setSnap(cb.FetchStatus(ctx))
+			_, _, _ = procPostMessageW.Call(uintptr(r.hwnd), wmTrayRefresh, 0, 0)
+		}
 		t := time.NewTicker(4 * time.Second)
 		defer t.Stop()
 		for {
@@ -439,6 +468,10 @@ func trayWndProc(hwnd windows.Handle, uMsg uint32, wParam, lParam uintptr) uintp
 	activeTrayMu.Unlock()
 
 	if r != nil {
+		if r.wmTaskbarCreated != 0 && uMsg == r.wmTaskbarCreated {
+			r.addOrModifyIcon(nimAdd, "", "")
+			return 0
+		}
 		switch uMsg {
 		case wmTrayIcon:
 			if lParam == wmRButtonUp || lParam == wmLButtonUp {

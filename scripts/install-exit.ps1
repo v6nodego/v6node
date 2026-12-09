@@ -216,11 +216,19 @@ if (-not $PortableMode) {
         }
     }
 
-    # Dang ky tu mo System Tray Companion khi dang nhap Windows & khoi chay ngay
+    # Dang ky tu mo System Tray Companion an hoan toan (khong mo cua so terminal) & khoi chay ngay
     $TrayArgStr = "tray -data-dir `"$DataDir`" -socket `"$SocketAddr`""
-    $TrayCmd = "`"$ExePath`" $TrayArgStr"
-    Set-ItemProperty -Path $RunRegPath -Name 'v6nodeExitTray' -Value $TrayCmd
-    Start-Process -FilePath $ExePath -ArgumentList $TrayArgStr -WindowStyle Hidden
+    $ConhostPath = Join-Path $env:SystemRoot 'System32\conhost.exe'
+    if (Test-Path $ConhostPath) {
+        $HeadlessArgs = "--headless `"$ExePath`" $TrayArgStr"
+        $TrayCmd = "`"$ConhostPath`" $HeadlessArgs"
+        Set-ItemProperty -Path $RunRegPath -Name 'v6nodeExitTray' -Value $TrayCmd
+        Start-Process -FilePath $ConhostPath -ArgumentList $HeadlessArgs -WindowStyle Hidden
+    } else {
+        $TrayCmd = "`"$ExePath`" $TrayArgStr"
+        Set-ItemProperty -Path $RunRegPath -Name 'v6nodeExitTray' -Value $TrayCmd
+        Start-Process -FilePath $ExePath -ArgumentList $TrayArgStr -WindowStyle Hidden
+    }
 
     Write-Host ""
     Write-Host "======================================================================" -ForegroundColor Green
@@ -245,14 +253,20 @@ if (-not $PortableMode) {
         $BaseArgParts += '-allow-insecure-hub'
     }
     $RunArgStr = $BaseArgParts -join ' '
-    $RunCmd = "`"$ExePath`" $RunArgStr"
-    Set-ItemProperty -Path $RunRegPath -Name 'v6nodeExitTray' -Value $RunCmd
-
     $LaunchArgStr = $RunArgStr
     if ($EnrollToken -ne '') {
         $LaunchArgStr = "$LaunchArgStr -enroll-token `"$EnrollToken`""
     }
-    Start-Process -FilePath $ExePath -ArgumentList $LaunchArgStr -WindowStyle Hidden
+    $ConhostPath = Join-Path $env:SystemRoot 'System32\conhost.exe'
+    if (Test-Path $ConhostPath) {
+        $RunCmd = "`"$ConhostPath`" --headless `"$ExePath`" $RunArgStr"
+        Set-ItemProperty -Path $RunRegPath -Name 'v6nodeExitTray' -Value $RunCmd
+        Start-Process -FilePath $ConhostPath -ArgumentList "--headless `"$ExePath`" $LaunchArgStr" -WindowStyle Hidden
+    } else {
+        $RunCmd = "`"$ExePath`" $RunArgStr"
+        Set-ItemProperty -Path $RunRegPath -Name 'v6nodeExitTray' -Value $RunCmd
+        Start-Process -FilePath $ExePath -ArgumentList $LaunchArgStr -WindowStyle Hidden
+    }
 
     Write-Host ""
     Write-Host "======================================================================" -ForegroundColor Green

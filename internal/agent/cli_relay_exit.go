@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -146,7 +147,16 @@ func cmdExitAgent(args []string) error {
 		*socketPath = defaultExitSocketPath(*dataDir)
 	}
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	useTray := *withTray && runtime.GOOS == "windows"
+	if useTray {
+		// Detach console immediately before any network/DB init so no terminal window ever hangs on boot
+		tray.DetachConsoleIfOwned()
+		EnsureTrayStartupHeadless()
+	}
+
+	logger, closeLog := newExitLogger(*dataDir, useTray)
+	defer closeLog()
+
 	cfg := ExitConfig{
 		DataDir:            *dataDir,
 		SocketPath:         *socketPath,
@@ -176,6 +186,78 @@ func cmdExitAgent(args []string) error {
 	if err != nil {
 		return err
 	}
+
+	if useTray {
+		// Start network probing, local socket, and Hub/Relay tunnels in the background
+		// so the System Tray icon appears instantaneously even when offline at Windows boot!
+		startDone := make(chan struct{})
+		go func() {
+			defer close(startDone)
+			if serr := svc.Start(ctx); serr != nil {
+				logger.Error("exit-agent start failed", "err", serr)
+				return
+			}
+			if _, serr := svc.ServeLocalSocket(ctx, *socketPath); serr != nil {
+				logger.Warn("exit local socket warning", "err", serr)
+			}
+			if *enrollToken != "" && *hubURL != "" {
+				st := svc.Status(ctx)
+				if !st.Enrolled {
+					enr, eerr := svc.Enroll(ctx, *hubURL, *enrollToken)
+					if eerr != nil {
+						logger.Error("đăng ký NAT Exit Node thất bại", "err", eerr)
+					} else {
+						logger.Info("enrolled exit node", "node_id", enr.NodeID, "name", enr.Name)
+					}
+				}
+			}
+			st := svc.Status(ctx)
+			logger.Info("v6node exit-agent running (portable tray)",
+				"version", Version,
+				"os", st.OSType,
+				"driver", st.Driver,
+				"ipv6_multi_ready", st.IPv6MultiReady,
+				"ipv6_subnet", st.IPv6Subnet,
+			)
+		}()
+
+		var closeSvcOnce sync.Once
+		closeSvc := func() {
+			closeSvcOnce.Do(func() {
+				_ = svc.Close()
+			})
+		}
+
+		defer func() {
+			cancel()
+			<-startDone
+			closeSvc()
+		}()
+
+		return tray.Run(ctx, tray.Callbacks{
+			FetchStatus: func(c context.Context) tray.Snapshot {
+				return formatExitTraySnapshot(svc.TrayStatus(c), "Dừng Exit Agent & Thoát")
+			},
+			OnProbeIPv6: func(c context.Context) string {
+				caps := svc.ProbeCapabilities(c)
+				if caps.IPv6MultiReady {
+					return fmt.Sprintf("Đa IPv6 SẴN SÀNG (%s trên %s)!", caps.IPv6Subnet, caps.Iface)
+				}
+				return "Chưa bật đa IPv6: " + caps.IPv6MultiReason
+			},
+			OnUninstall: func() (bool, error) {
+				// Release in-process ExitService first (without cancelling tray message loop yet)
+				select {
+				case <-startDone:
+				case <-time.After(2 * time.Second):
+				}
+				closeSvc()
+				return UninstallWindowsExitAll(*dataDir, true)
+			},
+			OnQuit: func() { cancel() },
+		})
+	}
+
 	defer svc.Close()
 
 	if err := svc.Start(ctx); err != nil {
@@ -205,30 +287,28 @@ func cmdExitAgent(args []string) error {
 		"ipv6_subnet", st.IPv6Subnet,
 	)
 
-	if *withTray && runtime.GOOS == "windows" {
-		return tray.Run(ctx, tray.Callbacks{
-			FetchStatus: func(c context.Context) tray.Snapshot {
-				return formatExitTraySnapshot(svc.TrayStatus(c), "Dừng Exit Agent & Thoát")
-			},
-			OnProbeIPv6: func(c context.Context) string {
-				caps := svc.ProbeCapabilities(c)
-				if caps.IPv6MultiReady {
-					return fmt.Sprintf("Đa IPv6 SẴN SÀNG (%s trên %s)!", caps.IPv6Subnet, caps.Iface)
-				}
-				return "Chưa bật đa IPv6: " + caps.IPv6MultiReason
-			},
-			OnUninstall: func() (bool, error) {
-				// Release in-process ExitService first so managed IPv6 addresses & SQLite lock close cleanly
-				_ = svc.Close()
-				return UninstallWindowsExitAll(*dataDir, true)
-			},
-			OnQuit: func() { cancel() },
-		})
-	}
-
 	<-ctx.Done()
 	logger.Info("v6node exit-agent shutting down")
 	return nil
+}
+
+// newExitLogger writes structured logs to <dataDir>/exit-agent.log when running headless/tray/service
+// (so users can inspect logs from the tray menu and nothing writes to a detached console).
+func newExitLogger(dataDir string, toFile bool) (*slog.Logger, func()) {
+	if !toFile || strings.TrimSpace(dataDir) == "" {
+		return slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})), func() {}
+	}
+	_ = os.MkdirAll(dataDir, 0o700)
+	logPath := filepath.Join(dataDir, "exit-agent.log")
+	// Keep log file compact across reboots (truncate if > 5 MiB)
+	if fi, err := os.Stat(logPath); err == nil && fi.Size() > 5<<20 {
+		_ = os.Truncate(logPath, 0)
+	}
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelInfo})), func() {}
+	}
+	return slog.New(slog.NewTextHandler(f, &slog.HandlerOptions{Level: slog.LevelInfo})), func() { _ = f.Close() }
 }
 
 // cmdTray launches the lightweight Windows System Tray Companion connected to the background v6node-exit Service.
@@ -239,6 +319,10 @@ func cmdTray(args []string) error {
 		socketPath = fs.String("socket", "tcp://127.0.0.1:18039", "Địa chỉ loopback control socket của v6node-exit Service")
 	)
 	_ = fs.Parse(args)
+
+	// Immediately hide/detach console window if launched standalone (e.g. Windows Startup)
+	tray.DetachConsoleIfOwned()
+	EnsureTrayStartupHeadless()
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()

@@ -50,7 +50,12 @@ func (h *exitSvcHandler) Execute(args []string, r <-chan svc.ChangeRequest, s ch
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	svcInst, err := NewExitService(ctx, h.cfg)
+	logInst, closeLog := newExitLogger(h.cfg.DataDir, true)
+	defer closeLog()
+	cfg := h.cfg
+	cfg.Logger = logInst
+
+	svcInst, err := NewExitService(ctx, cfg)
 	if err != nil {
 		s <- svc.Status{State: svc.Stopped}
 		return true, 1
@@ -204,6 +209,45 @@ func removeTrayStartupRegistry() {
 	}
 	defer k.Close()
 	_ = k.DeleteValue(trayRunRegistryValue)
+}
+
+// EnsureTrayStartupHeadless upgrades an existing HKCU\...\Run\v6nodeExitTray entry
+// from direct `"v6node.exe" ...` to `"C:\Windows\System32\conhost.exe" --headless "v6node.exe" ...`
+// so Windows never opens or flashes a console/Windows Terminal window on login.
+func EnsureTrayStartupHeadless() {
+	sysRoot := strings.TrimSpace(os.Getenv("SystemRoot"))
+	if sysRoot == "" {
+		sysRoot = `C:\Windows`
+	}
+	conhostPath := filepath.Join(sysRoot, "System32", "conhost.exe")
+	if _, err := os.Stat(conhostPath); err != nil {
+		return
+	}
+	k, err := registry.OpenKey(registry.CURRENT_USER, trayRunRegistryPath, registry.QUERY_VALUE|registry.SET_VALUE)
+	if err != nil {
+		return
+	}
+	defer k.Close()
+	cur, _, err := k.GetStringValue(trayRunRegistryValue)
+	if err != nil {
+		return
+	}
+	trimmed := strings.TrimSpace(cur)
+	if trimmed == "" || strings.Contains(strings.ToLower(trimmed), "conhost.exe") {
+		return
+	}
+	exePath, err := os.Executable()
+	if err != nil {
+		return
+	}
+	exePath, _ = filepath.Abs(exePath)
+	quotedExe := `"` + exePath + `"`
+	if !strings.HasPrefix(strings.ToLower(trimmed), strings.ToLower(quotedExe)) &&
+		!strings.HasPrefix(strings.ToLower(trimmed), strings.ToLower(exePath)) {
+		return
+	}
+	newVal := fmt.Sprintf(`"%s" --headless %s`, conhostPath, trimmed)
+	_ = k.SetStringValue(trayRunRegistryValue, newVal)
 }
 
 func isProtectedInstallPath(p string) bool {
