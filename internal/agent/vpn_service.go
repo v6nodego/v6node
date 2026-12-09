@@ -1431,42 +1431,70 @@ func (s *VPNService) EditProxy(ctx context.Context, port int, req model.EditProx
 	}, nil
 }
 
-// DeleteProxies stops sing-box children, removes listeners, and deletes DB rows cleanly.
+// DeleteProxies stops sing-box/WARP runtimes concurrently (bounded 8 workers), removes listeners,
+// and deletes DB rows cleanly in a single atomic SQLite batch TX + single outbox event.
 func (s *VPNService) DeleteProxies(ctx context.Context, ports []int, force bool) (*model.MutationResponse, error) {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 
-	var deleted []int
-	var lastRev int64
+	var (
+		targets      []model.Proxy
+		targetPorts  []int
+		localLeases  []string
+	)
 	for _, port := range ports {
 		p, err := s.repo.GetProxy(ctx, port)
 		if err != nil || p == nil {
 			continue
 		}
-		s.stopPortRuntime(port, true, model.VPNStateStopped, "")
-		s.engine.RemoveProxy(port, force)
-		rev, err := s.repo.DeleteProxy(ctx, port)
-		if err != nil {
-			return nil, err
-		}
+		targets = append(targets, *p)
+		targetPorts = append(targetPorts, port)
 		if strings.HasPrefix(p.VPNLeaseID, model.AutoWARPLeasePrefix) || strings.HasPrefix(p.VPNLeaseID, model.LocalMicroWARPLeasePrefix) {
-			_ = s.repo.DeleteLocalVPNLease(ctx, p.VPNLeaseID)
+			localLeases = append(localLeases, p.VPNLeaseID)
 		}
-		s.rtMu.Lock()
+	}
+	if len(targets) == 0 {
+		curRev, _ := s.repo.CurrentRev(ctx)
+		return &model.MutationResponse{Rev: curRev, DBEpoch: s.repo.DBEpoch()}, nil
+	}
+
+	// Stop runtimes concurrently with bounded concurrency (max 8 workers) so deleting 50+ sing-box ports stays fast!
+	sem := make(chan struct{}, 8)
+	var stopWG sync.WaitGroup
+	for _, p := range targets {
+		port := p.Port
+		sem <- struct{}{}
+		stopWG.Add(1)
+		go func() {
+			defer func() {
+				<-sem
+				stopWG.Done()
+			}()
+			s.stopPortRuntime(port, true, model.VPNStateStopped, "")
+			s.engine.RemoveProxy(port, force)
+		}()
+	}
+	stopWG.Wait()
+
+	rev, deleted, err := s.repo.DeleteProxiesBatch(ctx, targetPorts)
+	if err != nil {
+		return nil, err
+	}
+	for _, lid := range localLeases {
+		_ = s.repo.DeleteLocalVPNLease(ctx, lid)
+	}
+	s.rtMu.Lock()
+	for _, port := range deleted {
 		delete(s.runtimes, port)
-		s.rtMu.Unlock()
-		lastRev = rev
-		deleted = append(deleted, port)
 	}
-	if lastRev == 0 {
-		lastRev, _ = s.repo.CurrentRev(ctx)
-	}
+	s.rtMu.Unlock()
+
 	if len(deleted) > 0 {
 		s.notifyHubOutbox()
 		go s.pushVPNStats(context.Background(), true)
 	}
 	return &model.MutationResponse{
-		Rev:     lastRev,
+		Rev:     rev,
 		DBEpoch: s.repo.DBEpoch(),
 		Deleted: deleted,
 	}, nil

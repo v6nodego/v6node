@@ -499,6 +499,50 @@ func (r *NodeRepo) DeleteProxy(ctx context.Context, port int) (int64, error) {
 	return rev, nil
 }
 
+// DeleteProxiesBatch deletes multiple proxies and port_forward_overrides in a single SQLite TX
+// and emits ONE EventProxyDeleteBatch outbox event (instead of N individual TXs & events).
+func (r *NodeRepo) DeleteProxiesBatch(ctx context.Context, ports []int) (int64, []int, error) {
+	if len(ports) == 0 {
+		rev, err := r.CurrentRev(ctx)
+		return rev, nil, err
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer tx.Rollback()
+
+	deleted := make([]int, 0, len(ports))
+	seen := make(map[int]bool, len(ports))
+	for _, port := range ports {
+		if port <= 0 || seen[port] {
+			continue
+		}
+		seen[port] = true
+		res, err := tx.ExecContext(ctx, `DELETE FROM proxies WHERE port = ?`, port)
+		if err != nil {
+			return 0, nil, err
+		}
+		_, _ = tx.ExecContext(ctx, `DELETE FROM port_forward_overrides WHERE port = ?`, port)
+		if n, _ := res.RowsAffected(); n > 0 {
+			deleted = append(deleted, port)
+		}
+	}
+	if len(deleted) == 0 {
+		_ = tx.Rollback()
+		rev, err := r.CurrentRev(ctx)
+		return rev, nil, err
+	}
+	rev, err := r.appendOutboxTx(ctx, tx, model.EventProxyDeleteBatch, map[string][]int{"ports": deleted})
+	if err != nil {
+		return 0, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, nil, err
+	}
+	return rev, deleted, nil
+}
+
 // GetProxy returns a single proxy by port.
 func (r *NodeRepo) GetProxy(ctx context.Context, port int) (*model.Proxy, error) {
 	row := r.db.QueryRowContext(ctx, `
@@ -621,6 +665,51 @@ func (r *NodeRepo) RecordRotation(ctx context.Context, p model.Proxy, oldIP, rea
 	return rev, nil
 }
 
+// RotationBatchEntry pairs a rotated proxy with its previous IPv6 for batch persistence.
+type RotationBatchEntry struct {
+	Proxy model.Proxy
+	OldIP string
+}
+
+// RecordRotationsBatch persists multiple rotated proxies, rotation_logs, and outbox events in ONE SQLite TX.
+func (r *NodeRepo) RecordRotationsBatch(ctx context.Context, items []RotationBatchEntry, reason string) (int64, error) {
+	if len(items) == 0 {
+		return r.CurrentRev(ctx)
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	now := time.Now().UTC()
+	nowStr := now.Format(time.RFC3339Nano)
+	var lastRev int64
+	for _, item := range items {
+		p := item.Proxy
+		p.LastRotatedAt = &now
+		p.UpdatedAt = now
+		if err := upsertProxyTx(ctx, tx, p); err != nil {
+			return 0, err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO rotation_logs(port, old_ip, new_ip, reason, created_at) VALUES(?, ?, ?, ?, ?)`,
+			p.Port, item.OldIP, p.EgressIP, reason, nowStr,
+		); err != nil {
+			return 0, err
+		}
+		rev, err := r.appendOutboxTx(ctx, tx, model.EventProxyUpsert, p)
+		if err != nil {
+			return 0, err
+		}
+		lastRev = rev
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return lastRev, nil
+}
+
 // GetCredentialHistory fetches last saved credentials for a port (Credential Vault).
 func (r *NodeRepo) GetCredentialHistory(ctx context.Context, port int) (*model.CredentialHistory, error) {
 	var c model.CredentialHistory
@@ -715,6 +804,81 @@ func (r *NodeRepo) UpsertManagedAddr(ctx context.Context, addr model.ManagedAddr
 func (r *NodeRepo) DeleteManagedAddr(ctx context.Context, ip string) error {
 	_, err := r.db.ExecContext(ctx, `DELETE FROM managed_addrs WHERE ip = ?`, ip)
 	return err
+}
+
+// UpsertManagedAddrsBatch commits N managed_addrs rows in a single SQLite transaction (implements netmgr.BatchManagedAddrStore).
+func (r *NodeRepo) UpsertManagedAddrsBatch(ctx context.Context, addrs []model.ManagedAddr) error {
+	if len(addrs) == 0 {
+		return nil
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	stmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO managed_addrs(ip, port, state, delete_at, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?)
+		ON CONFLICT(ip) DO UPDATE SET
+			port=excluded.port,
+			state=excluded.state,
+			delete_at=excluded.delete_at,
+			updated_at=excluded.updated_at
+	`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	now := time.Now().UTC()
+	for _, addr := range addrs {
+		var delAt any
+		if addr.DeleteAt != nil {
+			delAt = addr.DeleteAt.UTC().Format(time.RFC3339Nano)
+		}
+		cAt := addr.CreatedAt
+		if cAt.IsZero() {
+			cAt = now
+		}
+		uAt := addr.UpdatedAt
+		if uAt.IsZero() {
+			uAt = now
+		}
+		if _, err := stmt.ExecContext(ctx,
+			addr.IP, addr.Port, addr.State, delAt,
+			cAt.UTC().Format(time.RFC3339Nano),
+			uAt.UTC().Format(time.RFC3339Nano),
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// DeleteManagedAddrsBatch deletes N managed_addrs rows in a single SQLite transaction (implements netmgr.BatchManagedAddrStore).
+func (r *NodeRepo) DeleteManagedAddrsBatch(ctx context.Context, ips []string) error {
+	if len(ips) == 0 {
+		return nil
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	stmt, err := tx.PrepareContext(ctx, `DELETE FROM managed_addrs WHERE ip = ?`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	for _, ip := range ips {
+		if _, err := stmt.ExecContext(ctx, ip); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // Outbox operations for Hub mirror replication

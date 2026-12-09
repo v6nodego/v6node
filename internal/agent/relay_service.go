@@ -1022,27 +1022,27 @@ func (s *RelayService) runDueExitAutoRotations(ctx context.Context) {
 	}
 }
 
-// DeleteProxies closes listeners and removes ports from the Relay Node DB.
+// DeleteProxies closes listeners and removes ports from the Relay Node DB in a single batch TX.
 func (s *RelayService) DeleteProxies(ctx context.Context, ports []int) (*model.MutationResponse, error) {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-	var deleted []int
-	var lastRev int64
+
 	for _, port := range ports {
+		if port <= 0 {
+			continue
+		}
 		s.engine.RemoveProxy(port, true)
 		s.router.RemovePort(port)
-		rev, err := s.repo.DeleteProxy(ctx, port)
-		if err != nil {
-			return nil, err
-		}
-		lastRev = rev
-		deleted = append(deleted, port)
 	}
-	if lastRev == 0 {
-		lastRev, _ = s.repo.CurrentRev(ctx)
+	rev, deleted, err := s.repo.DeleteProxiesBatch(ctx, ports)
+	if err != nil {
+		return nil, err
 	}
-	s.notifyHubOutbox()
-	return &model.MutationResponse{Rev: lastRev, DBEpoch: s.repo.DBEpoch(), Deleted: deleted}, nil
+	if len(deleted) > 0 {
+		s.notifyHubOutbox()
+		go s.pushStatsOnce(s.ctx)
+	}
+	return &model.MutationResponse{Rev: rev, DBEpoch: s.repo.DBEpoch(), Deleted: deleted}, nil
 }
 
 // HubRPCHandler builds the HTTP handler exposed over the Hub <-> Relay yamux tunnel.

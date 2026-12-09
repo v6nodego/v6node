@@ -764,6 +764,15 @@ func (s *Service) Handler() http.Handler {
 				return
 			}
 		}
+		if req.Count > IPv6CreateSyncLimit || req.Async {
+			job, code, err := s.EnqueueIPv6BulkCreate(r.Context(), node, req)
+			if err != nil {
+				writeErr(w, code, err.Error())
+				return
+			}
+			writeAsyncJob(w, job)
+			return
+		}
 		var mut model.MutationResponse
 		code, err := s.CallNodeJSON(r.Context(), node.ID, http.MethodPost, "/agent/v1/proxies/bulk", req, &mut)
 		if err != nil {
@@ -793,6 +802,20 @@ func (s *Service) Handler() http.Handler {
 			req.Reason = "hub"
 		}
 		if node.NodeKind == model.NodeKindRelay {
+			plan, perr := s.planRelayRotation(r.Context(), node.ID, req)
+			if perr != nil {
+				writeErr(w, http.StatusInternalServerError, perr.Error())
+				return
+			}
+			if plan.totalTargets > 0 && (req.Async || plan.ipv6SlotCount > RelayRotateSyncLimit || plan.totalTargets > IPv6RotateSyncLimit) {
+				job, code, err := s.EnqueueRelayRotate(r.Context(), node.ID, req, plan)
+				if err != nil {
+					writeErr(w, code, err.Error())
+					return
+				}
+				writeAsyncJob(w, job)
+				return
+			}
 			res, code, err := s.RotateRelayPorts(r.Context(), node.ID, req)
 			if err != nil {
 				writeErr(w, code, err.Error())
@@ -811,6 +834,28 @@ func (s *Service) Handler() http.Handler {
 			}
 			writeJSON(w, http.StatusAccepted, asyncRes)
 			return
+		}
+		if req.Async || req.All || len(req.Ports) > IPv6RotateSyncLimit {
+			var targetPorts []int
+			if req.All {
+				if list, lerr := s.repo.QueryFleetProxies(r.Context(), db.ProxyQueryFilter{NodeIDs: []string{node.ID}}); lerr == nil {
+					targetPorts = make([]int, 0, len(list))
+					for _, mp := range list {
+						targetPorts = append(targetPorts, mp.Port)
+					}
+				}
+			} else {
+				targetPorts = dedupePositivePorts(req.Ports)
+			}
+			if len(targetPorts) > 0 && (req.Async || len(targetPorts) > IPv6RotateSyncLimit) {
+				job, code, err := s.EnqueueIPv6Rotate(r.Context(), node, req, targetPorts)
+				if err != nil {
+					writeErr(w, code, err.Error())
+					return
+				}
+				writeAsyncJob(w, job)
+				return
+			}
 		}
 		var res model.RotateResponse
 		code, err := s.CallNodeJSON(r.Context(), node.ID, http.MethodPost, "/agent/v1/proxies/rotate", req, &res)
@@ -1083,6 +1128,15 @@ func (s *Service) Handler() http.Handler {
 			writeErr(w, http.StatusBadRequest, "chỉ Relay Node hoặc NAT Exit Node mới hỗ trợ tạo Relay Proxy")
 			return
 		}
+		if req.Count > RelayCreateSyncLimit || req.Async {
+			job, code, err := s.EnqueueRelayCreate(r.Context(), relayID, exitID, req)
+			if err != nil {
+				writeErr(w, code, err.Error())
+				return
+			}
+			writeAsyncJob(w, job)
+			return
+		}
 		mut, code, err := s.CreateRelayProxies(r.Context(), relayID, exitID, req)
 		if err != nil {
 			writeErr(w, code, err.Error())
@@ -1120,9 +1174,29 @@ func (s *Service) Handler() http.Handler {
 		var req struct {
 			Ports []int `json:"ports"`
 			Force bool  `json:"force"`
+			Async bool  `json:"async"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		uniquePorts := dedupePositivePorts(req.Ports)
+		if len(uniquePorts) > DeleteSyncLimit || (req.Async && len(uniquePorts) > 0) {
+			var (
+				job  *model.HubJob
+				code int
+				err  error
+			)
+			if node.NodeKind == model.NodeKindRelay {
+				job, code, err = s.EnqueueRelayDelete(r.Context(), node.ID, uniquePorts)
+			} else {
+				job, code, err = s.EnqueueNodeDelete(r.Context(), node, uniquePorts, req.Force)
+			}
+			if err != nil {
+				writeErr(w, code, err.Error())
+				return
+			}
+			writeAsyncJob(w, job)
 			return
 		}
 		if node.NodeKind == model.NodeKindRelay {
@@ -1152,6 +1226,16 @@ func (s *Service) Handler() http.Handler {
 		var req model.BulkEgressModeRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		uniquePorts := dedupePositivePorts(req.Ports)
+		if len(uniquePorts) > EgressModeSyncLimit || (req.Async && len(uniquePorts) > 0) {
+			job, code, err := s.EnqueueEgressModeBatch(r.Context(), node, req)
+			if err != nil {
+				writeErr(w, code, err.Error())
+				return
+			}
+			writeAsyncJob(w, job)
 			return
 		}
 		var mut model.MutationResponse
@@ -1421,6 +1505,15 @@ func (s *Service) Handler() http.Handler {
 			return
 		}
 		allowed := s.accessibleNodeSet(r.Context(), p)
+		if req.Count > FleetAllocateSyncLimit || req.Async {
+			job, code, err := s.EnqueueFleetAllocate(r.Context(), req, allowed)
+			if err != nil {
+				writeErr(w, code, err.Error())
+				return
+			}
+			writeAsyncJob(w, job)
+			return
+		}
 		list, err := s.FleetAllocate(r.Context(), req, allowed)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -1435,6 +1528,82 @@ func (s *Service) Handler() http.Handler {
 			"allocated": len(list),
 			"proxies":   list,
 		})
+	}))
+
+	// --- Hub Async Jobs (Plan 011) ---
+
+	mux.HandleFunc("GET /api/v1/jobs", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		reqNodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		if limit <= 0 || limit > 100 {
+			limit = 20
+		}
+		allowed := s.accessibleNodeSet(r.Context(), p)
+		if allowed != nil && reqNodeID != "" && !allowed[reqNodeID] {
+			writeErr(w, http.StatusForbidden, "API key không có quyền truy cập node này")
+			return
+		}
+		list, err := s.repo.ListHubJobs(r.Context(), reqNodeID, limit)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if allowed != nil {
+			filtered := make([]model.HubJob, 0, len(list))
+			for _, j := range list {
+				if (j.NodeID != "" && allowed[j.NodeID]) || (j.TargetNodeID != "" && allowed[j.TargetNodeID]) {
+					filtered = append(filtered, j)
+				}
+			}
+			list = filtered
+		}
+		if list == nil {
+			list = []model.HubJob{}
+		}
+		writeJSON(w, http.StatusOK, list)
+	}))
+
+	mux.HandleFunc("GET /api/v1/jobs/{id}", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		j, err := s.repo.GetHubJob(r.Context(), r.PathValue("id"))
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if j == nil {
+			writeErr(w, http.StatusNotFound, "không tìm thấy tác vụ")
+			return
+		}
+		if allowed := s.accessibleNodeSet(r.Context(), p); allowed != nil {
+			if !((j.NodeID != "" && allowed[j.NodeID]) || (j.TargetNodeID != "" && allowed[j.TargetNodeID])) {
+				writeErr(w, http.StatusForbidden, "API key không có quyền xem tác vụ này")
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, j)
+	}))
+
+	mux.HandleFunc("POST /api/v1/jobs/{id}/cancel", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		existing, err := s.repo.GetHubJob(r.Context(), r.PathValue("id"))
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if existing == nil {
+			writeErr(w, http.StatusNotFound, "không tìm thấy tác vụ")
+			return
+		}
+		if allowed := s.accessibleNodeSet(r.Context(), p); allowed != nil {
+			if !((existing.NodeID != "" && allowed[existing.NodeID]) || (existing.TargetNodeID != "" && allowed[existing.TargetNodeID])) {
+				writeErr(w, http.StatusForbidden, "API key không có quyền hủy tác vụ này")
+				return
+			}
+		}
+		j, code, err := s.jobs.CancelJob(r.Context(), existing.ID)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, j)
 	}))
 
 	mux.HandleFunc("GET /api/v1/fleet/export", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
@@ -1653,6 +1822,17 @@ func (s *Service) Handler() http.Handler {
 			r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
 		}
 		mux.ServeHTTP(w, r)
+	})
+}
+
+func writeAsyncJob(w http.ResponseWriter, job *model.HubJob) {
+	writeJSON(w, http.StatusAccepted, model.AsyncJobResponse{
+		Accepted: true,
+		JobID:    job.ID,
+		Status:   job.Status,
+		Total:    job.Total,
+		Message:  job.Message,
+		Job:      job,
 	})
 }
 

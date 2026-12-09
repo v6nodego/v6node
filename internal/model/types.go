@@ -150,9 +150,30 @@ const (
 
 // Outbox event types.
 const (
-	EventProxyUpsert = "proxy.upsert"
-	EventProxyDelete = "proxy.delete"
-	EventNodeMeta    = "node.meta"
+	EventProxyUpsert      = "proxy.upsert"
+	EventProxyDelete      = "proxy.delete"
+	EventProxyDeleteBatch = "proxy.delete_batch"
+	EventNodeMeta         = "node.meta"
+)
+
+// Async Hub Job statuses and kinds (Plan 011).
+const (
+	JobStatusQueued    = "queued"
+	JobStatusRunning   = "running"
+	JobStatusCompleted = "completed"
+	JobStatusPartial   = "partial"
+	JobStatusFailed    = "failed"
+	JobStatusCancelled = "cancelled"
+
+	JobKindRelayCreate     = "relay_create"
+	JobKindRelayRotate     = "relay_rotate"
+	JobKindRelayDelete     = "relay_delete"
+	JobKindIPv6BulkCreate  = "ipv6_bulk_create"
+	JobKindIPv6Rotate      = "ipv6_rotate"
+	JobKindIPv6Delete      = "ipv6_delete"
+	JobKindVPNDelete       = "vpn_delete"
+	JobKindEgressModeBatch = "egress_mode_batch"
+	JobKindFleetAllocate   = "fleet_allocate"
 )
 
 // API Key scopes.
@@ -356,6 +377,7 @@ type BulkCreateRequest struct {
 	IPv4Fallback   *bool  `json:"ipv4_fallback,omitempty"`
 	AutoRotateMin  int    `json:"auto_rotate_min,omitempty"`
 	IncludeIPv4    bool   `json:"include_ipv4,omitempty"` // if true, first port is IPv4 egress
+	Async          bool   `json:"async,omitempty"`
 }
 
 // EditProxyRequest updates mutable proxy settings.
@@ -385,6 +407,7 @@ type EditProxyRequest struct {
 type BulkEgressModeRequest struct {
 	Ports      []int  `json:"ports"`
 	EgressMode string `json:"egress_mode"` // "64" | "6" | "4" | "46"
+	Async      bool   `json:"async,omitempty"`
 }
 
 // RotateRequest rotates egress IPv6 for specified ports (or all if All=true).
@@ -393,6 +416,7 @@ type RotateRequest struct {
 	All    bool   `json:"all,omitempty"`
 	Force  bool   `json:"force,omitempty"` // deadline=0 immediate drop
 	Reason string `json:"reason,omitempty"`
+	Async  bool   `json:"async,omitempty"`
 }
 
 // RotateResult describes the result of rotating one port.
@@ -748,6 +772,7 @@ type FleetAllocateRequest struct {
 	IPv4Fallback   *bool    `json:"ipv4_fallback,omitempty"`
 	AutoRotateMin  int      `json:"auto_rotate_min,omitempty"`
 	HostMode       string   `json:"host_mode,omitempty"` // ipv4 | fqdn
+	Async          bool     `json:"async,omitempty"`
 }
 
 // HubAlert records security/operational events (clone attempts, DDNS changes, etc.).
@@ -1012,6 +1037,7 @@ type CreateRelayProxyRequest struct {
 	RelayFailbackMode string   `json:"relay_failback_mode,omitempty"` // auto | sticky
 	RelayRotateMode   string   `json:"relay_rotate_mode,omitempty"`   // ipv6_then_exit | switch_exit | same_exit_only
 	Note              string   `json:"note,omitempty"`
+	Async             bool     `json:"async,omitempty"`
 }
 
 // RelayProxyBindSpec is sent from Hub to Relay Node to bind public ports (>=1024) to Exit slots & routing strategies.
@@ -1108,6 +1134,34 @@ type CreateExitInstallerRequest struct {
 	InstallMode    string   `json:"install_mode,omitempty"`    // auto | service | portable
 	Tags           []string `json:"tags,omitempty"`
 	MaxUses        int      `json:"max_uses,omitempty"`       // 0 = unlimited
-	ExpiresHours   int      `json:"expires_hours,omitempty"`  // 0 = never expires
+	ExpiresHours   int      `json:"expires_hours,omitempty"`   // 0 = never expires
 	PublicDownload *bool    `json:"public_download,omitempty"` // default true
+}
+
+// HubJob tracks a queued/running/completed chunked async bulk operation on the Central Hub.
+type HubJob struct {
+	ID           string     `json:"id"`
+	Kind         string     `json:"kind"`
+	NodeID       string     `json:"node_id,omitempty"`
+	TargetNodeID string     `json:"target_node_id,omitempty"` // e.g. Exit Node ID for Relay jobs
+	Status       string     `json:"status"`                   // queued | running | completed | partial | failed | cancelled
+	Total        int        `json:"total"`
+	Done         int        `json:"done"`
+	Succeeded    int        `json:"succeeded"`
+	Failed       int        `json:"failed"`
+	Message      string     `json:"message,omitempty"`
+	LastError    string     `json:"last_error,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
+	FinishedAt   *time.Time `json:"finished_at,omitempty"`
+}
+
+// AsyncJobResponse is returned with HTTP 202 Accepted when a bulk operation is enqueued on Hub.
+type AsyncJobResponse struct {
+	Accepted bool    `json:"accepted"`
+	JobID    string  `json:"job_id"`
+	Status   string  `json:"status"`
+	Total    int     `json:"total"`
+	Message  string  `json:"message,omitempty"`
+	Job      *HubJob `json:"job,omitempty"`
 }

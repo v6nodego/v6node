@@ -402,6 +402,55 @@ func (d *LinuxNetlinkDriver) AddIP(ip netip.Addr) error {
 	return nil
 }
 
+// AddIPBatch adds multiple IPv6 addresses in onlink mode (instant no-op in routed AnyIP mode).
+func (d *LinuxNetlinkDriver) AddIPBatch(ctx context.Context, ips []netip.Addr) ([]netip.Addr, error) {
+	if len(ips) == 0 {
+		return nil, nil
+	}
+	if d.Mode() == model.DriverRouted {
+		added := make([]netip.Addr, len(ips))
+		for i, ip := range ips {
+			added[i] = ip.Unmap()
+		}
+		return added, nil
+	}
+	added := make([]netip.Addr, 0, len(ips))
+	for i, ip := range ips {
+		if i%64 == 0 {
+			if err := ctx.Err(); err != nil {
+				return added, err
+			}
+		}
+		if err := d.AddIP(ip); err != nil {
+			return added, err
+		}
+		added = append(added, ip.Unmap())
+	}
+	return added, nil
+}
+
+// DelIPBatch removes multiple IPv6 addresses in onlink mode (instant no-op in routed AnyIP mode).
+func (d *LinuxNetlinkDriver) DelIPBatch(ctx context.Context, ips []netip.Addr) error {
+	if len(ips) == 0 || d.Mode() == model.DriverRouted {
+		return nil
+	}
+	var firstErr error
+	for i, ip := range ips {
+		if i%64 == 0 {
+			if err := ctx.Err(); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				return firstErr
+			}
+		}
+		if err := d.DelIP(ip); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
 // DelIP removes an IPv6 proxy address idempotently in onlink mode.
 func (d *LinuxNetlinkDriver) DelIP(ip netip.Addr) error {
 	ip = ip.Unmap()

@@ -18,6 +18,19 @@ type ManagedAddrStore interface {
 	DeleteManagedAddr(ctx context.Context, ip string) error
 }
 
+// BatchManagedAddrStore is an optional batch extension of ManagedAddrStore that commits
+// N managed_addrs rows in a single SQLite transaction instead of N individual fsyncs.
+type BatchManagedAddrStore interface {
+	UpsertManagedAddrsBatch(ctx context.Context, addrs []model.ManagedAddr) error
+	DeleteManagedAddrsBatch(ctx context.Context, ips []string) error
+}
+
+// ManagedAddrAcquire pairs a port with an IPv6 address for batch acquire/draining operations.
+type ManagedAddrAcquire struct {
+	Port int
+	IP   netip.Addr
+}
+
 // Reconciler enforces desired-state Linux IPv6 address management (C2, F4, M4).
 // Write-ahead invariant:
 //   - AcquireIP: DB INSERT (pending) -> netlink AddIP -> DB UPDATE (active)
@@ -135,9 +148,152 @@ func (r *Reconciler) ReleaseIP(ctx context.Context, ip netip.Addr) error {
 	return nil
 }
 
+func (r *Reconciler) upsertBatch(ctx context.Context, addrs []model.ManagedAddr) error {
+	if len(addrs) == 0 {
+		return nil
+	}
+	if bs, ok := r.store.(BatchManagedAddrStore); ok {
+		return bs.UpsertManagedAddrsBatch(ctx, addrs)
+	}
+	for _, a := range addrs {
+		if err := r.store.UpsertManagedAddr(ctx, a); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Reconciler) deleteBatch(ctx context.Context, ips []string) error {
+	if len(ips) == 0 {
+		return nil
+	}
+	if bs, ok := r.store.(BatchManagedAddrStore); ok {
+		return bs.DeleteManagedAddrsBatch(ctx, ips)
+	}
+	for _, ip := range ips {
+		if err := r.store.DeleteManagedAddr(ctx, ip); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// AcquireIPBatch persists write-ahead pending intents in 1 SQLite TX, applies all IPv6 addresses
+// via pipelined AddIPs (outside r.mu so Reconciler/Tray never stall), then marks all active in 1 TX.
+func (r *Reconciler) AcquireIPBatch(ctx context.Context, entries []ManagedAddrAcquire) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	now := r.nowFunc().UTC()
+	pendingRows := make([]model.ManagedAddr, 0, len(entries))
+	ips := make([]netip.Addr, 0, len(entries))
+	ipStrs := make([]string, 0, len(entries))
+	for _, e := range entries {
+		ip := e.IP.Unmap()
+		if !ip.Is6() {
+			return fmt.Errorf("AcquireIPBatch requires IPv6, got %s", ip)
+		}
+		ips = append(ips, ip)
+		ipStrs = append(ipStrs, ip.String())
+		pendingRows = append(pendingRows, model.ManagedAddr{
+			IP:        ip.String(),
+			Port:      e.Port,
+			State:     model.AddrStatePending,
+			CreatedAt: now,
+			UpdatedAt: now,
+		})
+	}
+
+	// Step 1: Write-ahead batch pending in SQLite
+	if err := r.upsertBatch(ctx, pendingRows); err != nil {
+		return fmt.Errorf("write-ahead batch pending managed_addrs: %w", err)
+	}
+
+	// Step 2: Apply to OS driver via chunked pipelined batch (outside r.mu!)
+	added, addErr := AddIPs(ctx, r.driver, ips)
+	if addErr != nil {
+		rbCtx, rbCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer rbCancel()
+		if len(added) > 0 {
+			_ = DelIPs(rbCtx, r.driver, added)
+		}
+		_ = r.deleteBatch(rbCtx, ipStrs)
+		return fmt.Errorf("driver AddIPBatch: %w", addErr)
+	}
+
+	// Step 3: Mark batch active in SQLite
+	activeNow := r.nowFunc().UTC()
+	activeRows := make([]model.ManagedAddr, len(pendingRows))
+	for i, p := range pendingRows {
+		p.State = model.AddrStateActive
+		p.UpdatedAt = activeNow
+		activeRows[i] = p
+	}
+	if err := r.upsertBatch(ctx, activeRows); err != nil {
+		return fmt.Errorf("mark batch managed_addrs active: %w", err)
+	}
+	return nil
+}
+
+// MarkDrainingBatch transitions multiple IPv6 addresses to draining state in a single SQLite TX.
+func (r *Reconciler) MarkDrainingBatch(ctx context.Context, entries []ManagedAddrAcquire, deleteAt time.Time) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	dt := deleteAt.UTC()
+	now := r.nowFunc().UTC()
+	rows := make([]model.ManagedAddr, 0, len(entries))
+	for _, e := range entries {
+		ip := e.IP.Unmap()
+		if !ip.Is6() {
+			continue
+		}
+		rows = append(rows, model.ManagedAddr{
+			IP:        ip.String(),
+			Port:      e.Port,
+			State:     model.AddrStateDraining,
+			DeleteAt:  &dt,
+			CreatedAt: now,
+			UpdatedAt: now,
+		})
+	}
+	return r.upsertBatch(ctx, rows)
+}
+
+// ReleaseIPBatch removes multiple IPv6 addresses from the OS FIRST (never removing ipv6_base),
+// then deletes their managed_addrs tracking rows in a single SQLite TX.
+func (r *Reconciler) ReleaseIPBatch(ctx context.Context, ips []netip.Addr) error {
+	if len(ips) == 0 {
+		return nil
+	}
+	base := r.driver.Info().IPv6Base
+	toDel := make([]netip.Addr, 0, len(ips))
+	toDropRows := make([]string, 0, len(ips))
+	for _, raw := range ips {
+		ip := raw.Unmap()
+		if !ip.Is6() {
+			continue
+		}
+		toDropRows = append(toDropRows, ip.String())
+		if !base.IsValid() || ip != base {
+			toDel = append(toDel, ip)
+		}
+	}
+	if len(toDel) > 0 {
+		if err := DelIPs(ctx, r.driver, toDel); err != nil {
+			return fmt.Errorf("driver DelIPBatch: %w", err)
+		}
+	}
+	if err := r.deleteBatch(ctx, toDropRows); err != nil {
+		return fmt.Errorf("delete batch managed_addrs: %w", err)
+	}
+	return nil
+}
+
 // ReconcileOnce converges kernel state with managed_addrs:
-//   - desired = active U {draining | now < delete_at} -> ensure present via AddIP (AddrReplace)
-//   - expired = {draining | now >= delete_at} U stale pending -> DelIP then DeleteManagedAddr
+//   - Snapshots currently present OS IPv6s ONCE via ListGlobalIPv6() so healthy active IPs incur ZERO syscalls!
+//   - desired missing = (active U {draining | now < delete_at}) \ presentSet -> AddIPs batch
+//   - expired = {draining | now >= delete_at} U stale pending (>120s) -> DelIPs batch then DeleteManagedAddrsBatch
 // Never touches IPs outside managed_addrs or ipv6_base.
 func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 	r.mu.Lock()
@@ -147,16 +303,36 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list managed_addrs: %w", err)
 	}
+	if len(addrs) == 0 {
+		return nil
+	}
+
+	// Snapshot currently present global IPv6s once to avoid redundant AddIP syscalls on healthy NICs.
+	var presentSet map[netip.Addr]struct{}
+	if r.driver.Mode() != model.DriverRouted {
+		if curIPs, lerr := r.driver.ListGlobalIPv6(); lerr == nil {
+			presentSet = make(map[netip.Addr]struct{}, len(curIPs))
+			for _, cip := range curIPs {
+				presentSet[cip.Unmap()] = struct{}{}
+			}
+		}
+	}
 
 	now := r.nowFunc().UTC()
 	base := r.driver.Info().IPv6Base
-	var firstErr error
+	var (
+		firstErr       error
+		invalidRows    []string
+		missingActive  []netip.Addr
+		expiredDelIPs  []netip.Addr
+		expiredDelRows []string
+	)
 
 	for _, ma := range addrs {
 		ip, err := netip.ParseAddr(ma.IP)
 		if err != nil {
 			r.logger.Warn("invalid IP in managed_addrs, removing", "ip", ma.IP)
-			_ = r.store.DeleteManagedAddr(ctx, ma.IP)
+			invalidRows = append(invalidRows, ma.IP)
 			continue
 		}
 		ip = ip.Unmap()
@@ -166,50 +342,65 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 			if base.IsValid() && ip == base {
 				continue
 			}
-			if err := r.driver.AddIP(ip); err != nil {
-				r.logger.Error("reconcile AddIP failed", "ip", ip, "err", err)
-				if firstErr == nil {
-					firstErr = err
+			if presentSet != nil {
+				if _, exists := presentSet[ip]; exists {
+					continue
 				}
 			}
+			missingActive = append(missingActive, ip)
 
 		case model.AddrStateDraining:
 			expired := ma.DeleteAt == nil || !now.Before(*ma.DeleteAt)
 			if expired {
 				if !base.IsValid() || ip != base {
-					if err := r.driver.DelIP(ip); err != nil {
-						r.logger.Error("reconcile DelIP failed", "ip", ip, "err", err)
-						if firstErr == nil {
-							firstErr = err
-						}
+					expiredDelIPs = append(expiredDelIPs, ip)
+				}
+				expiredDelRows = append(expiredDelRows, ma.IP)
+			} else if !base.IsValid() || ip != base {
+				if presentSet != nil {
+					if _, exists := presentSet[ip]; exists {
 						continue
 					}
 				}
-				if err := r.store.DeleteManagedAddr(ctx, ma.IP); err != nil && firstErr == nil {
-					firstErr = err
-				}
-			} else if !base.IsValid() || ip != base {
-				if err := r.driver.AddIP(ip); err != nil && firstErr == nil {
-					firstErr = err
-				}
+				missingActive = append(missingActive, ip)
 			}
 
 		case model.AddrStatePending:
 			// A pending row left over from an earlier crash (>30s old) is cleaned up safely.
 			if now.Sub(ma.UpdatedAt) >= 30*time.Second {
 				if !base.IsValid() || ip != base {
-					if err := r.driver.DelIP(ip); err != nil {
-						r.logger.Error("reconcile cleanup pending DelIP failed", "ip", ip, "err", err)
-						if firstErr == nil {
-							firstErr = err
-						}
-						continue
-					}
+					expiredDelIPs = append(expiredDelIPs, ip)
 				}
-				if err := r.store.DeleteManagedAddr(ctx, ma.IP); err != nil && firstErr == nil {
-					firstErr = err
-				}
+				expiredDelRows = append(expiredDelRows, ma.IP)
 			}
+		}
+	}
+
+	if len(invalidRows) > 0 {
+		_ = r.deleteBatch(ctx, invalidRows)
+	}
+	if len(missingActive) > 0 {
+		if _, err := AddIPs(ctx, r.driver, missingActive); err != nil {
+			r.logger.Error("reconcile AddIPBatch failed", "count", len(missingActive), "err", err)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if len(expiredDelIPs) > 0 {
+		if err := DelIPs(ctx, r.driver, expiredDelIPs); err != nil {
+			r.logger.Error("reconcile DelIPBatch failed", "count", len(expiredDelIPs), "err", err)
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else if len(expiredDelRows) > 0 {
+			if derr := r.deleteBatch(ctx, expiredDelRows); derr != nil && firstErr == nil {
+				firstErr = derr
+			}
+		}
+	} else if len(expiredDelRows) > 0 {
+		if derr := r.deleteBatch(ctx, expiredDelRows); derr != nil && firstErr == nil {
+			firstErr = derr
 		}
 	}
 	return firstErr

@@ -40,6 +40,7 @@ import {
   saveCopyHostMode,
 } from '../proxyFormat';
 import {
+  AsyncJobResponse,
   AsyncRotateResponse,
   ExitCapabilities,
   HubDomain,
@@ -53,6 +54,7 @@ import {
   VPNLocation,
 } from '../types';
 import { Toast } from './Toast';
+import { JobProgressBanner } from './JobProgressBanner';
 import { VPNSourceForwardModal, formatForwardRemaining } from './VPNSourceForwardModal';
 import { ProxyCredentialsModal } from './ProxyCredentialsModal';
 import {
@@ -86,6 +88,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   const toastTimerRef = useRef<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [probingExit, setProbingExit] = useState(false);
+  const [jobRefreshKey, setJobRefreshKey] = useState(0);
 
   // Create Relay Proxy modal (for Relay Node & NAT Exit Node)
   const [showCreateRelay, setShowCreateRelay] = useState(false);
@@ -399,7 +402,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
     }
     setBusy(true);
     try {
-      await apiFetch(`/api/v1/nodes/${nodeId}/proxies/bulk`, {
+      const res = await apiFetch<Partial<AsyncJobResponse>>(`/api/v1/nodes/${nodeId}/proxies/bulk`, {
         method: 'POST',
         body: {
           count: Number(bulkCount),
@@ -413,8 +416,13 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         },
       });
       setShowBulk(false);
-      notify('ok', `Đã tạo thành công ${bulkCount} proxy!`);
-      await loadAll();
+      if (res?.accepted) {
+        setJobRefreshKey((k) => k + 1);
+        notify('ok', res.message || `Đã đưa yêu cầu tạo ${bulkCount} proxy vào hàng đợi xử lý nền!`);
+      } else {
+        notify('ok', `Đã tạo thành công ${bulkCount} proxy!`);
+        await loadAll();
+      }
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Lỗi tạo proxy');
     } finally {
@@ -560,13 +568,18 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         relay_failback_mode: relayFailbackMode,
         relay_rotate_mode: relayRotateMode,
       };
-      await apiFetch(`/api/v1/nodes/${nodeId}/relay/proxies`, {
+      const res = await apiFetch<Partial<AsyncJobResponse>>(`/api/v1/nodes/${nodeId}/relay/proxies`, {
         method: 'POST',
         body,
       });
       setShowCreateRelay(false);
-      notify('ok', `Đã tạo thành công ${relayCount} Relay Proxy!`);
-      await loadAll();
+      if (res?.accepted) {
+        setJobRefreshKey((k) => k + 1);
+        notify('ok', res.message || `Đã đưa yêu cầu tạo ${relayCount} Relay Proxy vào hàng đợi xử lý theo từng đợt!`);
+      } else {
+        notify('ok', `Đã tạo thành công ${relayCount} Relay Proxy!`);
+        await loadAll();
+      }
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Tạo Relay Proxy thất bại');
     } finally {
@@ -642,19 +655,27 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         }
         let okTotal = 0;
         let total = 0;
+        let queuedJobs = 0;
         let lastErr = '';
         for (const [rid, ports] of byRelay.entries()) {
-          const res = await apiFetch<{ results?: { port: number; error?: string }[] }>(
+          const res = await apiFetch<{ results?: { port: number; error?: string }[] } & Partial<AsyncJobResponse>>(
             `/api/v1/nodes/${rid}/proxies/rotate`,
             { method: 'POST', body: { ports, all: false, force, reason: 'hub-ui' } }
           );
+          if (res?.accepted) {
+            queuedJobs++;
+            continue;
+          }
           const items = res.results || [];
           total += items.length;
           okTotal += items.filter((r) => !r.error).length;
           const errItem = items.find((r) => r.error);
           if (errItem?.error) lastErr = errItem.error;
         }
-        if (okTotal === 0 && lastErr) {
+        if (queuedJobs > 0) {
+          setJobRefreshKey((k) => k + 1);
+          notify('ok', `Đã đưa ${queuedJobs} tác vụ xoay Relay Proxy hàng loạt vào hàng đợi xử lý nền!`);
+        } else if (okTotal === 0 && lastErr) {
           notify('err', lastErr);
         } else {
           notify('ok', `Đã xoay IP / chuyển Exit thành công cho ${okTotal}/${total} Relay port`);
@@ -665,7 +686,9 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
       }
 
       const ports = targetProxies.map((p) => p.port);
-      const res = await apiFetch<{ results?: { port: number; new_ip?: string; error?: string }[] } & Partial<AsyncRotateResponse>>(
+      const res = await apiFetch<
+        { results?: { port: number; new_ip?: string; error?: string }[] } & Partial<AsyncRotateResponse> & Partial<AsyncJobResponse>
+      >(
         `/api/v1/nodes/${nodeId}/proxies/rotate`,
         {
           method: 'POST',
@@ -673,9 +696,14 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         }
       );
       if (res.accepted) {
-        notify('ok', res.message || `Đã gửi lệnh xoay nền VPN cho ${res.ports?.length ?? 0} port (đang cập nhật Exit IP...)`);
+        if (res.job) {
+          setJobRefreshKey((k) => k + 1);
+          notify('ok', res.message || `Đã đưa yêu cầu xoay ${res.total ?? ports.length} proxy vào hàng đợi xử lý nền!`);
+        } else {
+          notify('ok', res.message || `Đã gửi lệnh xoay nền VPN cho ${res.ports?.length ?? 0} port (đang cập nhật Exit IP...)`);
+          window.setTimeout(() => void loadAll(), 2000);
+        }
         setSelectedKeys([]);
-        window.setTimeout(() => void loadAll(), 2000);
       } else {
         const list = res.results || [];
         const okCount = list.filter((r) => !r.error).length;
@@ -923,8 +951,10 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
 
   const handleDeleteProxies = async (targetProxies: HubMirrorProxy[]) => {
     if (targetProxies.length === 0) return;
-    const portListStr = targetProxies.map((p) => p.port).join(', ');
-    if (!confirm(`Xóa ${targetProxies.length} proxy port (${portListStr})?`)) return;
+    const previewPorts = targetProxies.slice(0, 12).map((p) => p.port).join(', ');
+    const portSummary =
+      targetProxies.length > 12 ? `${previewPorts}, ... (+${targetProxies.length - 12} port khác)` : previewPorts;
+    if (!confirm(`Xóa ${targetProxies.length} proxy port (${portSummary})?`)) return;
     setBusy(true);
     try {
       const byNode = new Map<string, number[]>();
@@ -934,15 +964,24 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         arr.push(p.port);
         byNode.set(nid, arr);
       }
+      let queuedAny = false;
       for (const [nid, ports] of byNode.entries()) {
-        await apiFetch(`/api/v1/nodes/${nid}/proxies/delete`, {
+        const res = await apiFetch<Partial<AsyncJobResponse>>(`/api/v1/nodes/${nid}/proxies/delete`, {
           method: 'POST',
           body: { ports, force: true },
         });
+        if (res?.accepted) {
+          queuedAny = true;
+        }
       }
-      notify('ok', `Đã xóa ${targetProxies.length} proxy`);
+      if (queuedAny) {
+        setJobRefreshKey((k) => k + 1);
+        notify('ok', `Đã đưa yêu cầu xóa ${targetProxies.length} proxy vào hàng đợi xử lý nền!`);
+      } else {
+        notify('ok', `Đã xóa ${targetProxies.length} proxy`);
+        await loadAll();
+      }
       setSelectedKeys([]);
-      await loadAll();
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Xóa thất bại');
     } finally {
@@ -977,12 +1016,17 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
     if (!mode || ports.length === 0) return;
     setBusy(true);
     try {
-      await apiFetch(`/api/v1/nodes/${nodeId}/proxies/egress-mode`, {
+      const res = await apiFetch<Partial<AsyncJobResponse>>(`/api/v1/nodes/${nodeId}/proxies/egress-mode`, {
         method: 'POST',
         body: { ports, egress_mode: mode },
       });
-      notify('ok', `Đã đổi ${ports.length} port sang chế độ -${mode}`);
-      await loadAll();
+      if (res?.accepted) {
+        setJobRefreshKey((k) => k + 1);
+        notify('ok', res.message || `Đã đưa yêu cầu đổi chế độ -${mode} cho ${ports.length} port vào hàng đợi!`);
+      } else {
+        notify('ok', `Đã đổi ${ports.length} port sang chế độ -${mode}`);
+        await loadAll();
+      }
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Đổi chế độ hàng loạt thất bại');
     } finally {
@@ -1490,6 +1534,13 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
       </div>
 
       <Toast message={msg} onClose={() => setMsg(null)} />
+
+      <JobProgressBanner
+        nodeId={nodeId}
+        refreshSignal={jobRefreshKey}
+        onProgress={() => void loadAll()}
+        onNotify={notify}
+      />
 
       {/* Node Config Cards: DNS + Quota (hidden on NAT Exit Node) */}
       {!isExit && (

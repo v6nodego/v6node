@@ -145,7 +145,9 @@ func (b *HubBroker) HandleAgentWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	hc := &http.Client{
-		Timeout: 30 * time.Second,
+		// Per-request deadlines are controlled via request ctx (e.g. 30s normal RPC, 60s batch RPC)
+		// so large batch chunks are never truncated by a fixed client-wide timeout.
+		Timeout: 0,
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return sess.Open()

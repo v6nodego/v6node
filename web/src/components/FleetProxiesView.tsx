@@ -12,8 +12,9 @@ import {
   saveCopyFormat,
   saveCopyHostMode,
 } from '../proxyFormat';
-import { HubMirrorProxy } from '../types';
+import { AsyncJobResponse, HubMirrorProxy } from '../types';
 import { Toast } from './Toast';
+import { JobProgressBanner } from './JobProgressBanner';
 import { VPNSourceForwardModal, formatForwardRemaining } from './VPNSourceForwardModal';
 
 export const FleetProxiesView: React.FC = () => {
@@ -39,6 +40,7 @@ export const FleetProxiesView: React.FC = () => {
   const [allocTags, setAllocTags] = useState('');
   const [allocProto, setAllocProto] = useState('mixed');
   const [allocUser, setAllocUser] = useState('fleet');
+  const [jobRefreshKey, setJobRefreshKey] = useState(0);
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -105,7 +107,7 @@ export const FleetProxiesView: React.FC = () => {
   const handleAllocate = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      const res = await apiFetch<{ allocated: number }>('/api/v1/fleet/allocate', {
+      const res = await apiFetch<{ allocated?: number } & Partial<AsyncJobResponse>>('/api/v1/fleet/allocate', {
         method: 'POST',
         body: {
           count: Number(allocCount),
@@ -116,8 +118,13 @@ export const FleetProxiesView: React.FC = () => {
         },
       });
       setShowAlloc(false);
-      notify('ok', `Đã tự động cấp phát ${res.allocated} proxy trên Fleet!`);
-      await load();
+      if (res?.accepted) {
+        setJobRefreshKey((k) => k + 1);
+        notify('ok', res.message || `Đã đưa yêu cầu cấp phát ${allocCount} proxy Fleet vào hàng đợi!`);
+      } else {
+        notify('ok', `Đã tự động cấp phát ${res.allocated ?? allocCount} proxy trên Fleet!`);
+        await load();
+      }
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Cấp phát thất bại');
     }
@@ -160,6 +167,13 @@ export const FleetProxiesView: React.FC = () => {
       </div>
 
       <Toast message={msg} onClose={() => setMsg(null)} />
+
+      <JobProgressBanner
+        fleetOnly
+        refreshSignal={jobRefreshKey}
+        onProgress={() => void load()}
+        onNotify={notify}
+      />
 
       <div className="flex flex-wrap items-center gap-2.5">
         <div className="relative flex-1 min-w-60">

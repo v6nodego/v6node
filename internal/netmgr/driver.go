@@ -34,6 +34,58 @@ type NetDriver interface {
 	Close() error
 }
 
+// BatchNetDriver is an optional interface implemented by OS drivers capable of pipelined
+// chunked IPv6 additions/deletions (avoiding serial per-IP DAD sleeps on Windows).
+type BatchNetDriver interface {
+	AddIPBatch(ctx context.Context, ips []netip.Addr) ([]netip.Addr, error)
+	DelIPBatch(ctx context.Context, ips []netip.Addr) error
+}
+
+// AddIPs adds a batch of IPv6 addresses using BatchNetDriver if supported, otherwise sequentially.
+// Returns the exact slice of addresses that were added before any error so callers can roll back cleanly.
+func AddIPs(ctx context.Context, drv NetDriver, ips []netip.Addr) ([]netip.Addr, error) {
+	if len(ips) == 0 {
+		return nil, nil
+	}
+	if bd, ok := drv.(BatchNetDriver); ok {
+		return bd.AddIPBatch(ctx, ips)
+	}
+	added := make([]netip.Addr, 0, len(ips))
+	for _, ip := range ips {
+		if err := ctx.Err(); err != nil {
+			return added, err
+		}
+		if err := drv.AddIP(ip); err != nil {
+			return added, err
+		}
+		added = append(added, ip.Unmap())
+	}
+	return added, nil
+}
+
+// DelIPs removes a batch of IPv6 addresses using BatchNetDriver if supported, otherwise sequentially.
+func DelIPs(ctx context.Context, drv NetDriver, ips []netip.Addr) error {
+	if len(ips) == 0 {
+		return nil
+	}
+	if bd, ok := drv.(BatchNetDriver); ok {
+		return bd.DelIPBatch(ctx, ips)
+	}
+	var firstErr error
+	for _, ip := range ips {
+		if err := ctx.Err(); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			return firstErr
+		}
+		if err := drv.DelIP(ip); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
 // MockNetDriver is a thread-safe in-memory NetDriver for Windows dev, demos, and unit tests.
 type MockNetDriver struct {
 	mu            sync.RWMutex

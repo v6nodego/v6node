@@ -89,14 +89,34 @@ type Service struct {
 	statsMu sync.RWMutex
 	stats   map[string]*nodeStatsBucket
 
-	// Per-node serialization mutexes (for FleetAllocate and Mirror sync)
-	nodeMuMap sync.Map // nodeID -> *sync.Mutex
-	syncMuMap sync.Map // nodeID -> *sync.Mutex
+	// Lifecycle context for Hub background workers (Telegram queue, async jobs, coalesced sync)
+	ctx    context.Context
+	cancel context.CancelFunc
+	bgWG   sync.WaitGroup
 
-	// Read-your-writes sync waiters (F5): notified whenever last_applied_rev advances for a node
-	revCondMu sync.Mutex
-	revConds  map[string]*sync.Cond
-	revLatest map[string]int64
+	// Per-node serialization mutexes (for FleetAllocate, Mirror sync, and Exit pending cleanup)
+	nodeMuMap    sync.Map // nodeID -> *sync.Mutex
+	syncMuMap    sync.Map // nodeID -> *sync.Mutex
+	cleanupMuMap sync.Map // exitNodeID -> *sync.Mutex
+
+	// Coalesced outbox sync state per node (prevents /_tunnel/notify goroutine storms)
+	syncStateMu sync.Mutex
+	syncRunning map[string]bool
+	syncPending map[string]bool
+
+	// Bounded concurrency pool for OnNodeConnected (anti-thundering-herd on Hub restart)
+	connectSem chan struct{}
+
+	// Bounded Telegram notification queue with ~1.1s pacing (anti-429 & bounded goroutines)
+	tgCh chan string
+
+	// Hub-side Async Job Queue for large bulk mutations (Plan 011)
+	jobs *HubJobManager
+
+	// Read-your-writes sync waiters (F5): event-driven channel wakeup whenever last_applied_rev advances
+	revWaitMu  sync.Mutex
+	revWaiters map[string]map[chan struct{}]struct{}
+	revLatest  map[string]int64
 
 	// Rate limiters
 	loginLimiter    *auth.BoundedLimiter
@@ -187,6 +207,8 @@ func NewService(cfg Config) (*Service, error) {
 		surfCat = surfshark.NewCatalog(filepath.Join(cfg.DataDir, "surfshark-clusters.json"), nil)
 	}
 
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+
 	s := &Service{
 		cfg:              cfg,
 		logger:           cfg.Logger,
@@ -198,25 +220,45 @@ func NewService(cfg Config) (*Service, error) {
 		expressCatalog:   expressCat,
 		zoogCatalog:      zoogCat,
 		surfsharkCatalog: surfCat,
-		stats:         make(map[string]*nodeStatsBucket),
-		revConds:      make(map[string]*sync.Cond),
-		revLatest:     make(map[string]int64),
-		loginLimiter:    auth.NewBoundedLimiter(10000, 10, time.Minute, 5*time.Minute),
-		echoLimiter:     auth.NewBoundedLimiter(20000, 120, time.Minute, time.Minute),
-		rotateLimiter:   auth.NewBoundedLimiter(20000, 30, time.Minute, 2*time.Minute),
-		checkLimiter:    auth.NewBoundedLimiter(5000, 30, time.Minute, time.Minute),
-		enrollLimiter:   auth.NewBoundedLimiter(10000, 15, time.Minute, 5*time.Minute),
-		downloadLimiter: auth.NewBoundedLimiter(10000, 10, time.Minute, 5*time.Minute),
-		httpClient:    &http.Client{Timeout: 10 * time.Second},
+		ctx:              baseCtx,
+		cancel:           baseCancel,
+		stats:            make(map[string]*nodeStatsBucket),
+		syncRunning:      make(map[string]bool),
+		syncPending:      make(map[string]bool),
+		connectSem:       make(chan struct{}, 16),
+		tgCh:             make(chan string, 128),
+		revWaiters:       make(map[string]map[chan struct{}]struct{}),
+		revLatest:        make(map[string]int64),
+		loginLimiter:     auth.NewBoundedLimiter(10000, 10, time.Minute, 5*time.Minute),
+		echoLimiter:      auth.NewBoundedLimiter(20000, 120, time.Minute, time.Minute),
+		rotateLimiter:    auth.NewBoundedLimiter(20000, 30, time.Minute, 2*time.Minute),
+		checkLimiter:     auth.NewBoundedLimiter(5000, 30, time.Minute, time.Minute),
+		enrollLimiter:    auth.NewBoundedLimiter(10000, 15, time.Minute, 5*time.Minute),
+		downloadLimiter:  auth.NewBoundedLimiter(10000, 10, time.Minute, 5*time.Minute),
+		httpClient:       &http.Client{Timeout: 10 * time.Second},
 	}
+
+	s.jobs = newHubJobManager(s)
+	s.bgWG.Add(1)
+	go s.telegramWorker()
 
 	s.broker = tunnel.NewHubBroker(s, s.tunnelPushHandler(), cfg.Logger)
 	return s, nil
 }
 
-func (s *Service) Close() error              { return s.repo.Close() }
+func (s *Service) Close() error {
+	if s.cancel != nil {
+		s.cancel()
+	}
+	if s.jobs != nil {
+		s.jobs.Stop()
+	}
+	s.bgWG.Wait()
+	return s.repo.Close()
+}
 func (s *Service) Repo() *db.HubRepo         { return s.repo }
 func (s *Service) Broker() *tunnel.HubBroker { return s.broker }
+func (s *Service) Jobs() *HubJobManager      { return s.jobs }
 
 func (s *Service) getNodeMutex(nodeID string) *sync.Mutex {
 	v, _ := s.nodeMuMap.LoadOrStore(nodeID, &sync.Mutex{})
@@ -228,30 +270,105 @@ func (s *Service) getSyncMutex(nodeID string) *sync.Mutex {
 	return v.(*sync.Mutex)
 }
 
+func (s *Service) getCleanupMutex(exitNodeID string) *sync.Mutex {
+	v, _ := s.cleanupMuMap.LoadOrStore(exitNodeID, &sync.Mutex{})
+	return v.(*sync.Mutex)
+}
+
+// scheduleNodeSync coalesces bursty outbox notifications for a node so at most 1 sync
+// goroutine runs at a time plus 1 follow-up pass if more notifications arrived mid-sync.
+func (s *Service) scheduleNodeSync(nodeID string) {
+	if nodeID == "" || s.ctx.Err() != nil {
+		return
+	}
+	s.syncStateMu.Lock()
+	if s.syncRunning[nodeID] {
+		s.syncPending[nodeID] = true
+		s.syncStateMu.Unlock()
+		return
+	}
+	s.syncRunning[nodeID] = true
+	s.syncPending[nodeID] = false
+	s.syncStateMu.Unlock()
+
+	go func() {
+		for {
+			if s.ctx.Err() != nil {
+				s.syncStateMu.Lock()
+				delete(s.syncRunning, nodeID)
+				delete(s.syncPending, nodeID)
+				s.syncStateMu.Unlock()
+				return
+			}
+			syncCtx, cancel := context.WithTimeout(s.ctx, 45*time.Second)
+			_ = s.SyncNodeNow(syncCtx, nodeID)
+			cancel()
+
+			s.syncStateMu.Lock()
+			if s.syncPending[nodeID] && s.ctx.Err() == nil {
+				s.syncPending[nodeID] = false
+				s.syncStateMu.Unlock()
+				continue
+			}
+			delete(s.syncRunning, nodeID)
+			delete(s.syncPending, nodeID)
+			s.syncStateMu.Unlock()
+			return
+		}
+	}()
+}
+
 func (s *Service) broadcastAppliedRev(nodeID string, rev int64) {
-	s.revCondMu.Lock()
+	s.revWaitMu.Lock()
 	if rev > s.revLatest[nodeID] {
 		s.revLatest[nodeID] = rev
 	}
-	if cond := s.revConds[nodeID]; cond != nil {
-		cond.Broadcast()
+	for ch := range s.revWaiters[nodeID] {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
 	}
-	s.revCondMu.Unlock()
+	s.revWaitMu.Unlock()
 }
 
-// WaitForAppliedRev enforces F5 read-your-writes: waits until the Mirror DB has applied
-// outbox events up to targetRev (triggering an immediate pull if needed).
+// WaitForAppliedRev enforces F5 read-your-writes using event-driven channel wakeup
+// (zero 25ms SQLite busy-polling) until the Mirror DB has applied events up to targetRev.
 func (s *Service) WaitForAppliedRev(ctx context.Context, nodeID string, targetRev int64) error {
 	if targetRev <= 0 {
 		return nil
 	}
-	// Kick an immediate outbox pull so read-your-writes completes in milliseconds
-	go func() { _ = s.SyncNodeNow(context.Background(), nodeID) }()
+	if n, err := s.repo.GetNode(ctx, nodeID); err == nil && n != nil && n.LastAppliedRev >= targetRev {
+		return nil
+	}
+
+	ch := make(chan struct{}, 1)
+	s.revWaitMu.Lock()
+	if s.revWaiters[nodeID] == nil {
+		s.revWaiters[nodeID] = make(map[chan struct{}]struct{})
+	}
+	s.revWaiters[nodeID][ch] = struct{}{}
+	s.revWaitMu.Unlock()
+	defer func() {
+		s.revWaitMu.Lock()
+		delete(s.revWaiters[nodeID], ch)
+		if len(s.revWaiters[nodeID]) == 0 {
+			delete(s.revWaiters, nodeID)
+		}
+		s.revWaitMu.Unlock()
+	}()
+
+	// Kick an immediate coalesced outbox pull so read-your-writes completes in milliseconds.
+	s.scheduleNodeSync(nodeID)
 
 	deadline := time.Now().Add(5 * time.Second)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	fallback := time.NewTicker(250 * time.Millisecond)
+	defer fallback.Stop()
 
 	for {
 		n, err := s.repo.GetNode(ctx, nodeID)
@@ -261,13 +378,16 @@ func (s *Service) WaitForAppliedRev(ctx context.Context, nodeID string, targetRe
 		if n != nil && n.LastAppliedRev >= targetRev {
 			return nil
 		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("timed out waiting for mirror sync on node %s (target rev=%d)", nodeID, targetRev)
-		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(25 * time.Millisecond):
+		case <-timer.C:
+			return fmt.Errorf("timed out waiting for mirror sync on node %s (target rev=%d)", nodeID, targetRev)
+		case <-ch:
+			// Woken immediately by broadcastAppliedRev after SyncNodeNow committed
+		case <-fallback.C:
+			// Safety net in case an earlier sync pull transiently failed
+			s.scheduleNodeSync(nodeID)
 		}
 	}
 }
@@ -339,40 +459,63 @@ func (s *Service) AuthenticateNode(ctx context.Context, req model.TunnelAuthRequ
 }
 
 func (s *Service) OnNodeConnected(ctx context.Context, nodeID string, req model.TunnelAuthRequest, observedIP string) {
+	// Bounded concurrency pool (cap 16) prevents Hub SQLite & RPC thundering herd when many nodes reconnect at once.
+	select {
+	case s.connectSem <- struct{}{}:
+		defer func() { <-s.connectSem }()
+	case <-ctx.Done():
+		return
+	case <-s.ctx.Done():
+		return
+	}
+	connCtx, cancel := context.WithTimeout(s.ctx, 60*time.Second)
+	defer cancel()
+
 	s.logger.Info("node connected", "node_id", nodeID, "observed_ip", observedIP, "node_rev", req.Rev)
 	if req.IPv4Public != "" {
-		s.ProcessVerifiedIPv4(ctx, nodeID, req.IPv4Public, observedIP)
+		s.ProcessVerifiedIPv4(connCtx, nodeID, req.IPv4Public, observedIP)
 	}
-	if err := s.SyncNodeNow(ctx, nodeID); err != nil {
+	if err := s.SyncNodeNow(connCtx, nodeID); err != nil {
 		s.logger.Warn("initial node sync failed", "node_id", nodeID, "err", err)
 	}
-	if node, err := s.repo.GetNode(ctx, nodeID); err == nil && node != nil {
+	if node, err := s.repo.GetNode(connCtx, nodeID); err == nil && node != nil {
 		switch node.NodeKind {
 		case model.NodeKindVPN:
-			if err := s.SyncNodeVPNLeases(ctx, nodeID); err != nil {
+			if err := s.SyncNodeVPNLeases(connCtx, nodeID); err != nil {
 				s.logger.Warn("initial vpn lease sync failed", "node_id", nodeID, "err", err)
 			}
 		case model.NodeKindRelay:
-			if err := s.SyncRelayPeers(ctx, nodeID); err != nil {
+			if err := s.SyncRelayPeers(connCtx, nodeID); err != nil {
 				s.logger.Warn("initial relay peers sync failed", "node_id", nodeID, "err", err)
 			}
 			// Also refresh attached Exit Nodes in case Relay's public IPv4/relay_public_addr changed
-			if atts, aerr := s.repo.ListRelayAttachments(ctx, nodeID, ""); aerr == nil {
-				for _, att := range atts {
-					go func(eid string) { _ = s.SyncExitRelays(context.Background(), eid) }(att.ExitNodeID)
-				}
+			if atts, aerr := s.repo.ListRelayAttachments(connCtx, nodeID, ""); aerr == nil && len(atts) > 0 {
+				go func(list []model.RelayAttachment) {
+					for _, att := range list {
+						if s.ctx.Err() != nil {
+							return
+						}
+						eCtx, eCancel := context.WithTimeout(s.ctx, 15*time.Second)
+						_ = s.SyncExitRelays(eCtx, att.ExitNodeID)
+						eCancel()
+					}
+				}(atts)
 			}
 		case model.NodeKindExit:
-			if err := s.SyncExitRelays(ctx, nodeID); err != nil {
+			if err := s.SyncExitRelays(connCtx, nodeID); err != nil {
 				s.logger.Warn("initial exit relays sync failed", "node_id", nodeID, "err", err)
 			}
-			if err := s.SyncExitLimits(ctx, nodeID, node.ExitMaxConns); err != nil {
+			if err := s.SyncExitLimits(connCtx, nodeID, node.ExitMaxConns); err != nil {
 				s.logger.Warn("initial exit limits sync failed", "node_id", nodeID, "err", err)
 			}
-			if err := s.FlushPendingExitCleanups(ctx, nodeID); err != nil {
+			if err := s.FlushPendingExitCleanups(connCtx, nodeID); err != nil {
 				s.logger.Warn("flush pending exit cleanups failed", "node_id", nodeID, "err", err)
 			}
-			go s.SyncRelaysForExit(context.Background(), nodeID)
+			go func(eid string) {
+				rCtx, rCancel := context.WithTimeout(s.ctx, 30*time.Second)
+				defer rCancel()
+				s.SyncRelaysForExit(rCtx, eid)
+			}(nodeID)
 		}
 	}
 }
@@ -387,7 +530,7 @@ func (s *Service) tunnelPushHandler() http.Handler {
 	mux.HandleFunc("POST /_tunnel/notify", func(w http.ResponseWriter, r *http.Request) {
 		nodeID := r.Header.Get("X-V6Node-ID")
 		if nodeID != "" {
-			go func() { _ = s.SyncNodeNow(context.Background(), nodeID) }()
+			s.scheduleNodeSync(nodeID)
 		}
 		w.WriteHeader(http.StatusAccepted)
 	})
@@ -434,7 +577,7 @@ func (s *Service) tunnelPushHandler() http.Handler {
 				_ = s.repo.RecordAlert(r.Context(), "warning", "prefix", nodeID, alertMsg)
 				s.notifyTelegram(r.Context(), "🔄 "+alertMsg)
 			}
-			go func() { _ = s.SyncNodeNow(context.Background(), nodeID) }()
+			s.scheduleNodeSync(nodeID)
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -584,19 +727,23 @@ func (s *Service) SyncNodeNow(ctx context.Context, nodeID string) error {
 		return errors.New("node not found")
 	}
 
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet,
+	outboxCtx, outboxCancel := context.WithTimeout(ctx, 30*time.Second)
+	req, _ := http.NewRequestWithContext(outboxCtx, http.MethodGet,
 		fmt.Sprintf("/agent/v1/sync/outbox?since_rev=%d&limit=500", node.LastAppliedRev), nil)
-	resp, err := s.broker.DoNodeRequest(ctx, nodeID, req)
+	resp, err := s.broker.DoNodeRequest(outboxCtx, nodeID, req)
 	if err != nil {
+		outboxCancel()
 		return err
 	}
-	defer resp.Body.Close()
+	var out model.SyncOutboxResponse
+	decErr := json.NewDecoder(resp.Body).Decode(&out)
+	_ = resp.Body.Close()
+	outboxCancel()
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("sync outbox status %d", resp.StatusCode)
 	}
-	var out model.SyncOutboxResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return err
+	if decErr != nil {
+		return decErr
 	}
 
 	// Check if Snapshot Sync is needed (db_epoch mismatch, outbox gap, or rev regression after DB restore)
@@ -622,7 +769,7 @@ func (s *Service) SyncNodeNow(ctx context.Context, nodeID string) error {
 		}
 		// Keep draining if more than 500 events were pending
 		if len(out.Events) == 500 && appliedRev < out.CurrentRev {
-			go func() { _ = s.SyncNodeNow(context.Background(), nodeID) }()
+			s.scheduleNodeSync(nodeID)
 		}
 	}
 
@@ -630,20 +777,24 @@ func (s *Service) SyncNodeNow(ctx context.Context, nodeID string) error {
 
 	// Send ack(rev) so Node can prune outbox rows <= appliedRev
 	if appliedRev > 0 {
+		ackCtx, ackCancel := context.WithTimeout(ctx, 10*time.Second)
 		ackBody, _ := json.Marshal(map[string]int64{"rev": appliedRev})
-		ackReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "/agent/v1/sync/ack", bytes.NewReader(ackBody))
+		ackReq, _ := http.NewRequestWithContext(ackCtx, http.MethodPost, "/agent/v1/sync/ack", bytes.NewReader(ackBody))
 		ackReq.Header.Set("Content-Type", "application/json")
-		if ackResp, err := s.broker.DoNodeRequest(ctx, nodeID, ackReq); err == nil {
+		if ackResp, err := s.broker.DoNodeRequest(ackCtx, nodeID, ackReq); err == nil {
 			_, _ = io.Copy(io.Discard, ackResp.Body)
 			_ = ackResp.Body.Close()
 		}
+		ackCancel()
 	}
 	return nil
 }
 
 func (s *Service) runSnapshotSync(ctx context.Context, nodeID string) (int64, error) {
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "/agent/v1/sync/snapshot", nil)
-	resp, err := s.broker.DoNodeRequest(ctx, nodeID, req)
+	snapCtx, snapCancel := context.WithTimeout(ctx, 60*time.Second)
+	defer snapCancel()
+	req, _ := http.NewRequestWithContext(snapCtx, http.MethodGet, "/agent/v1/sync/snapshot", nil)
+	resp, err := s.broker.DoNodeRequest(snapCtx, nodeID, req)
 	if err != nil {
 		return 0, err
 	}
@@ -708,6 +859,18 @@ func (s *Service) runSnapshotSync(ctx context.Context, nodeID string) (int64, er
 // --- Node RPC Helpers (503 immediately if offline, read-your-writes on mutations) ---
 
 func (s *Service) CallNodeJSON(ctx context.Context, nodeID, method, path string, reqBody any, out any) (int, error) {
+	return s.CallNodeJSONWithTimeout(ctx, nodeID, method, path, reqBody, out, 30*time.Second)
+}
+
+// CallNodeJSONWithTimeout executes a JSON HTTP RPC to nodeID over yamux with a per-call timeout.
+// Batch chunk RPCs use 60s while regular interactive RPCs default to 30s.
+func (s *Service) CallNodeJSONWithTimeout(ctx context.Context, nodeID, method, path string, reqBody any, out any, timeout time.Duration) (int, error) {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	var body io.Reader
 	if reqBody != nil {
 		b, err := json.Marshal(reqBody)
@@ -716,14 +879,14 @@ func (s *Service) CallNodeJSON(ctx context.Context, nodeID, method, path string,
 		}
 		body = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, path, body)
+	req, err := http.NewRequestWithContext(callCtx, method, path, body)
 	if err != nil {
 		return http.StatusInternalServerError, err
 	}
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := s.broker.DoNodeRequest(ctx, nodeID, req)
+	resp, err := s.broker.DoNodeRequest(callCtx, nodeID, req)
 	if err != nil {
 		if errors.Is(err, tunnel.ErrNodeOffline) {
 			return http.StatusServiceUnavailable, tunnel.ErrNodeOffline
@@ -1264,29 +1427,61 @@ func (s *Service) UpdateNodeQuota(ctx context.Context, nodeID, name string, tags
 	return updated, http.StatusOK, nil
 }
 
-// notifyTelegram sends an async notification if Telegram Bot is configured at the Hub.
-func (s *Service) notifyTelegram(ctx context.Context, text string) {
-	token, _ := s.repo.GetSecretMeta(ctx, "telegram_bot_token")
-	chatID, _ := s.repo.GetMeta(ctx, "telegram_chat_id")
-	if token == "" || chatID == "" {
+// notifyTelegram enqueues an async notification onto the bounded Telegram worker queue (~1.1s pacing).
+func (s *Service) notifyTelegram(_ context.Context, text string) {
+	if text == "" || s.ctx.Err() != nil {
 		return
 	}
-	go func() {
-		body, _ := json.Marshal(map[string]string{
-			"chat_id": chatID,
-			"text":    text,
-		})
-		req, err := http.NewRequest(http.MethodPost, "https://api.telegram.org/bot"+token+"/sendMessage", bytes.NewReader(body))
-		if err != nil {
+	select {
+	case s.tgCh <- text:
+	default:
+		s.logger.Warn("telegram notification queue full, dropping alert")
+	}
+}
+
+func (s *Service) telegramWorker() {
+	defer s.bgWG.Done()
+	var lastSent time.Time
+	for {
+		select {
+		case <-s.ctx.Done():
 			return
+		case text := <-s.tgCh:
+			if s.ctx.Err() != nil {
+				return
+			}
+			token, _ := s.repo.GetSecretMeta(s.ctx, "telegram_bot_token")
+			chatID, _ := s.repo.GetMeta(s.ctx, "telegram_chat_id")
+			if token == "" || chatID == "" {
+				continue
+			}
+			if wait := 1100*time.Millisecond - time.Since(lastSent); wait > 0 {
+				t := time.NewTimer(wait)
+				select {
+				case <-s.ctx.Done():
+					t.Stop()
+					return
+				case <-t.C:
+				}
+			}
+			body, _ := json.Marshal(map[string]string{
+				"chat_id": chatID,
+				"text":    text,
+			})
+			reqCtx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "https://api.telegram.org/bot"+token+"/sendMessage", bytes.NewReader(body))
+			if err == nil {
+				req.Header.Set("Content-Type", "application/json")
+				resp, doErr := s.httpClient.Do(req)
+				if doErr == nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+				}
+			}
+			cancel()
+			lastSent = time.Now()
 		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := s.httpClient.Do(req)
-		if err == nil {
-			_, _ = io.Copy(io.Discard, resp.Body)
-			_ = resp.Body.Close()
-		}
-	}()
+	}
 }
 
 // SendTelegramExport sends an exported proxy list message/document to the configured Telegram chat.

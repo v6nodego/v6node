@@ -3,6 +3,7 @@ package netmgr
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -333,4 +334,128 @@ func FuzzParse3ProxyConfig(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data string) {
 		_, _ = Parse3ProxyConfig(strings.NewReader(data), netip.MustParseAddr("2001:db8::1"))
 	})
+}
+
+type countingBatchDriver struct {
+	*MockNetDriver
+	addCalls      int
+	delCalls      int
+	batchAddCalls int
+	batchDelCalls int
+	listCalls     int
+}
+
+func (d *countingBatchDriver) AddIP(ip netip.Addr) error {
+	d.addCalls++
+	return d.MockNetDriver.AddIP(ip)
+}
+
+func (d *countingBatchDriver) DelIP(ip netip.Addr) error {
+	d.delCalls++
+	return d.MockNetDriver.DelIP(ip)
+}
+
+func (d *countingBatchDriver) ListGlobalIPv6() ([]netip.Addr, error) {
+	d.listCalls++
+	return d.MockNetDriver.ListGlobalIPv6()
+}
+
+func (d *countingBatchDriver) AddIPBatch(_ context.Context, ips []netip.Addr) ([]netip.Addr, error) {
+	d.batchAddCalls++
+	added := make([]netip.Addr, 0, len(ips))
+	for _, ip := range ips {
+		if err := d.MockNetDriver.AddIP(ip); err != nil {
+			return added, err
+		}
+		added = append(added, ip)
+	}
+	return added, nil
+}
+
+func (d *countingBatchDriver) DelIPBatch(_ context.Context, ips []netip.Addr) error {
+	d.batchDelCalls++
+	for _, ip := range ips {
+		if err := d.MockNetDriver.DelIP(ip); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestReconcilerBatchAndZeroSyscallReconcile(t *testing.T) {
+	baseDrv, err := NewMockNetDriver("2001:db8:200::/64", "2001:db8:200::1", "10.0.0.2")
+	if err != nil {
+		t.Fatalf("NewMockNetDriver: %v", err)
+	}
+	drv := &countingBatchDriver{MockNetDriver: baseDrv}
+	store := newMemManagedStore()
+	rec := NewReconciler(drv, store, nil)
+	now := time.Now().UTC()
+	rec.SetNowFunc(func() time.Time { return now })
+	ctx := context.Background()
+
+	// 1. AcquireIPBatch with 40 IPs uses 1 batch call (0 individual AddIP calls)
+	entries := make([]ManagedAddrAcquire, 0, 40)
+	ips := make([]netip.Addr, 0, 40)
+	for i := 0; i < 40; i++ {
+		ip := netip.MustParseAddr(fmt.Sprintf("2001:db8:200::%x", 0x100+i))
+		entries = append(entries, ManagedAddrAcquire{Port: 60000 + i, IP: ip})
+		ips = append(ips, ip)
+	}
+	if err := rec.AcquireIPBatch(ctx, entries); err != nil {
+		t.Fatalf("AcquireIPBatch: %v", err)
+	}
+	if drv.batchAddCalls != 1 || drv.addCalls != 0 {
+		t.Fatalf("expected 1 AddIPBatch call and 0 AddIP calls, got batch=%d single=%d", drv.batchAddCalls, drv.addCalls)
+	}
+	for _, ip := range ips {
+		if !drv.HasIP(ip) {
+			t.Fatalf("expected %s to exist on NIC", ip)
+		}
+	}
+
+	// 2. Smart ReconcileOnce when all 40 active IPs are healthy -> 1 ListGlobalIPv6, 0 AddIP/AddIPBatch syscalls!
+	drv.batchAddCalls, drv.addCalls, drv.batchDelCalls, drv.delCalls, drv.listCalls = 0, 0, 0, 0, 0
+	if err := rec.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("ReconcileOnce healthy: %v", err)
+	}
+	if drv.listCalls != 1 || drv.batchAddCalls != 0 || drv.addCalls != 0 || drv.batchDelCalls != 0 || drv.delCalls != 0 {
+		t.Fatalf("expected 0 mutating syscalls on healthy reconcile, got list=%d addB=%d add=%d delB=%d del=%d",
+			drv.listCalls, drv.batchAddCalls, drv.addCalls, drv.batchDelCalls, drv.delCalls)
+	}
+
+	// 3. Simulate kernel dropping 5 IPs -> ReconcileOnce restores all 5 in ONE batch AddIPBatch call!
+	for i := 0; i < 5; i++ {
+		_ = drv.MockNetDriver.DelIP(ips[i])
+	}
+	drv.batchAddCalls, drv.addCalls = 0, 0
+	if err := rec.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("ReconcileOnce restore: %v", err)
+	}
+	if drv.batchAddCalls != 1 || drv.addCalls != 0 {
+		t.Fatalf("expected 1 AddIPBatch call to restore 5 missing IPs, got batch=%d single=%d", drv.batchAddCalls, drv.addCalls)
+	}
+	for i := 0; i < 5; i++ {
+		if !drv.HasIP(ips[i]) {
+			t.Fatalf("expected %s to be restored", ips[i])
+		}
+	}
+
+	// 4. MarkDrainingBatch -> ReconcileOnce deletes all expired draining IPs in ONE DelIPBatch call!
+	if err := rec.MarkDrainingBatch(ctx, entries[:10], now.Add(5*time.Second)); err != nil {
+		t.Fatalf("MarkDrainingBatch: %v", err)
+	}
+	now = now.Add(6 * time.Second)
+	drv.batchDelCalls, drv.delCalls = 0, 0
+	if err := rec.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("ReconcileOnce drain: %v", err)
+	}
+	if drv.batchDelCalls != 1 || drv.delCalls != 0 {
+		t.Fatalf("expected 1 DelIPBatch call for 10 expired IPs, got batch=%d single=%d", drv.batchDelCalls, drv.delCalls)
+	}
+	for i := 0; i < 10; i++ {
+		if drv.HasIP(ips[i]) {
+			t.Fatalf("expected drained IP %s to be removed", ips[i])
+		}
+	}
 }

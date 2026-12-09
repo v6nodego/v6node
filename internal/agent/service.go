@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"v6node/internal/auth"
@@ -83,9 +84,11 @@ type Service struct {
 	pendingV4  string
 	pendingHit int
 
-	tunnelMu    sync.RWMutex
-	tunnelCli   *tunnel.AgentClient
+	tunnelMu     sync.RWMutex
+	tunnelCli    *tunnel.AgentClient
 	tunnelCancel context.CancelFunc
+
+	ssrfDebounce atomic.Bool
 }
 
 // NewService initializes all components for a VPS Node.
@@ -496,6 +499,17 @@ func (s *Service) refreshSSRFLocalIPs() {
 		}
 	}
 	s.ssrf.SetLocalIPs(ips)
+}
+
+// scheduleSSRFLocalIPsRefresh coalesces bursty Grace Drain callbacks (e.g. 500-1000 rotations finishing together)
+// into a single OS interface scan every 500ms.
+func (s *Service) scheduleSSRFLocalIPsRefresh() {
+	if s.ssrfDebounce.CompareAndSwap(false, true) {
+		time.AfterFunc(500*time.Millisecond, func() {
+			s.ssrfDebounce.Store(false)
+			s.refreshSSRFLocalIPs()
+		})
+	}
 }
 
 func (s *Service) getQuota(ctx context.Context) (int, int) {
@@ -921,13 +935,16 @@ func (s *Service) BulkCreate(ctx context.Context, req model.BulkCreateRequest) (
 	}
 
 	created := make([]model.Proxy, 0, req.Count)
+	acquireEntries := make([]netmgr.ManagedAddrAcquire, 0, req.Count)
 	acquiredIPs := make([]netip.Addr, 0, req.Count)
 	rollback := func() {
 		for _, p := range created {
 			s.engine.RemoveProxy(p.Port, true)
 		}
-		for _, ip := range acquiredIPs {
-			_ = s.reconciler.ReleaseIP(ctx, ip)
+		if len(acquiredIPs) > 0 {
+			rbCtx, rbCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			_ = s.reconciler.ReleaseIPBatch(rbCtx, acquiredIPs)
+			rbCancel()
 		}
 	}
 
@@ -965,7 +982,6 @@ func (s *Service) BulkCreate(ctx context.Context, req model.BulkCreateRequest) (
 				user = fmt.Sprintf("%s%d", prefixUser, port)
 				randPass, rerr := auth.RandomStrongPassword(12)
 				if rerr != nil {
-					rollback()
 					return nil, fmt.Errorf("không thể sinh password ngẫu nhiên: %w", rerr)
 				}
 				pass = randPass
@@ -975,7 +991,6 @@ func (s *Service) BulkCreate(ctx context.Context, req model.BulkCreateRequest) (
 				if pass == "" {
 					randPass, rerr := auth.RandomStrongPassword(12)
 					if rerr != nil {
-						rollback()
 						return nil, fmt.Errorf("không thể sinh password ngẫu nhiên: %w", rerr)
 					}
 					pass = randPass
@@ -990,27 +1005,22 @@ func (s *Service) BulkCreate(ctx context.Context, req model.BulkCreateRequest) (
 				var nextOff uint64
 				chosen, nextOff, err = netmgr.GenerateSequential(info.IPv6Subnet, seqOffset, excl)
 				if err != nil {
-					rollback()
 					return nil, err
 				}
 				seqOffset = nextOff
 			} else {
 				chosen, err = netmgr.GenerateRandom(info.IPv6Subnet, excl)
 				if err != nil {
-					rollback()
 					return nil, err
 				}
 			}
 			excl[chosen] = struct{}{}
-			if err := s.reconciler.AcquireIP(ctx, port, chosen); err != nil {
-				rollback()
-				return nil, err
-			}
+			acquireEntries = append(acquireEntries, netmgr.ManagedAddrAcquire{Port: port, IP: chosen})
 			acquiredIPs = append(acquiredIPs, chosen)
 			egressIP = chosen.String()
 		}
 
-		p := model.Proxy{
+		created = append(created, model.Proxy{
 			Port:          port,
 			Protocol:      proto,
 			Username:      user,
@@ -1023,12 +1033,19 @@ func (s *Service) BulkCreate(ctx context.Context, req model.BulkCreateRequest) (
 			Generation:    1,
 			CreatedAt:     now,
 			UpdatedAt:     now,
+		})
+	}
+
+	if len(acquireEntries) > 0 {
+		if err := s.reconciler.AcquireIPBatch(ctx, acquireEntries); err != nil {
+			return nil, err
 		}
+	}
+	for _, p := range created {
 		if err := s.engine.UpsertProxy(p); err != nil {
 			rollback()
-			return nil, fmt.Errorf("bind port %d failed: %w", port, err)
+			return nil, fmt.Errorf("bind port %d failed: %w", p.Port, err)
 		}
-		created = append(created, p)
 	}
 
 	if isSeq {
@@ -1188,21 +1205,25 @@ func (s *Service) EditProxy(ctx context.Context, port int, req model.EditProxyRe
 	}, nil
 }
 
-// SetEgressModeBatch updates egress mode (-64, -6, -4, -46) for multiple ports in one atomic DB batch TX.
+// SetEgressModeBatch updates egress mode (-64, -6, -4, -46) for multiple ports in one atomic DB & OS batch.
 func (s *Service) SetEgressModeBatch(ctx context.Context, req model.BulkEgressModeRequest) (*model.MutationResponse, error) {
 	if len(req.Ports) == 0 {
 		return nil, errors.New("ports must not be empty")
 	}
-	if _, _, _, err := parseEgressMode(req.EgressMode); err != nil {
+	fam, fb, needsV6, err := parseEgressMode(req.EgressMode)
+	if err != nil {
 		return nil, err
 	}
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 
+	info := s.driver.Info()
 	excl := s.buildExcludeSet(ctx)
 	var (
-		updated      []model.Proxy
-		toReleaseV6  []netip.Addr
+		updated     []model.Proxy
+		toAcquire   []netmgr.ManagedAddrAcquire
+		acquiredIPs []netip.Addr
+		toReleaseV6 []netip.Addr
 	)
 	for _, port := range req.Ports {
 		p, err := s.repo.GetProxy(ctx, port)
@@ -1212,30 +1233,65 @@ func (s *Service) SetEgressModeBatch(ctx context.Context, req model.BulkEgressMo
 		if p == nil {
 			continue
 		}
-		rel, err := s.applyEgressModeLocked(ctx, p, req.EgressMode, excl)
-		if err != nil {
-			return nil, err
+		var curV6 netip.Addr
+		if a, perr := netip.ParseAddr(p.EgressIP); perr == nil && a.Unmap().Is6() {
+			curV6 = a.Unmap()
 		}
-		if p.Enabled {
-			if err := s.engine.UpsertProxy(*p); err != nil {
-				return nil, err
+		if needsV6 {
+			if !curV6.IsValid() {
+				chosen, err := netmgr.GenerateRandom(info.IPv6Subnet, excl)
+				if err != nil {
+					return nil, err
+				}
+				excl[chosen] = struct{}{}
+				toAcquire = append(toAcquire, netmgr.ManagedAddrAcquire{Port: p.Port, IP: chosen})
+				acquiredIPs = append(acquiredIPs, chosen)
+				p.EgressIP = chosen.String()
+				p.SharedBase = false
 			}
+		} else {
+			if curV6.IsValid() && !p.SharedBase {
+				toReleaseV6 = append(toReleaseV6, curV6)
+			}
+			p.EgressIP = info.IPv4LAN
+			p.SharedBase = false
 		}
-		if rel != nil {
-			toReleaseV6 = append(toReleaseV6, *rel)
-		}
+		p.EgressFamily = fam
+		p.IPv4Fallback = fb
 		updated = append(updated, *p)
 	}
 	if len(updated) == 0 {
 		curRev, _ := s.repo.CurrentRev(ctx)
 		return &model.MutationResponse{Rev: curRev, DBEpoch: s.repo.DBEpoch()}, nil
 	}
+	if len(toAcquire) > 0 {
+		if err := s.reconciler.AcquireIPBatch(ctx, toAcquire); err != nil {
+			return nil, err
+		}
+	}
+	for _, p := range updated {
+		if p.Enabled {
+			if err := s.engine.UpsertProxy(p); err != nil {
+				if len(acquiredIPs) > 0 {
+					rbCtx, rbCancel := context.WithTimeout(context.Background(), 15*time.Second)
+					_ = s.reconciler.ReleaseIPBatch(rbCtx, acquiredIPs)
+					rbCancel()
+				}
+				return nil, err
+			}
+		}
+	}
 	rev, err := s.repo.UpsertProxiesBatch(ctx, updated)
 	if err != nil {
+		if len(acquiredIPs) > 0 {
+			rbCtx, rbCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			_ = s.reconciler.ReleaseIPBatch(rbCtx, acquiredIPs)
+			rbCancel()
+		}
 		return nil, err
 	}
-	for _, ip := range toReleaseV6 {
-		_ = s.reconciler.ReleaseIP(ctx, ip)
+	if len(toReleaseV6) > 0 {
+		_ = s.reconciler.ReleaseIPBatch(ctx, toReleaseV6)
 	}
 	s.refreshSSRFLocalIPs()
 	s.notifyHubOutbox()
@@ -1252,14 +1308,15 @@ func (s *Service) SetEgressModeBatch(ctx context.Context, req model.BulkEgressMo
 	}, nil
 }
 
-// DeleteProxies removes specified ports, closes listeners, and releases IPv6 addresses.
+// DeleteProxies removes specified ports, closes listeners, releases IPv6 addresses in batch,
+// and deletes DB rows in a single atomic SQLite TX + single outbox batch event.
 func (s *Service) DeleteProxies(ctx context.Context, ports []int, force bool) (*model.MutationResponse, error) {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 
 	var (
-		deleted []int
-		lastRev int64
+		targetPorts []int
+		releaseIPs  []netip.Addr
 	)
 	for _, port := range ports {
 		p, err := s.repo.GetProxy(ctx, port)
@@ -1269,31 +1326,31 @@ func (s *Service) DeleteProxies(ctx context.Context, ports []int, force bool) (*
 		s.engine.RemoveProxy(port, force)
 		if p.EgressIP != "" && !p.SharedBase {
 			if ip, err := netip.ParseAddr(p.EgressIP); err == nil && ip.Unmap().Is6() {
-				_ = s.reconciler.ReleaseIP(ctx, ip.Unmap())
+				releaseIPs = append(releaseIPs, ip.Unmap())
 			}
 		}
-		rev, err := s.repo.DeleteProxy(ctx, port)
-		if err != nil {
-			return nil, err
-		}
-		lastRev = rev
-		deleted = append(deleted, port)
+		targetPorts = append(targetPorts, port)
 	}
-	if lastRev == 0 {
-		lastRev, _ = s.repo.CurrentRev(ctx)
+	if len(releaseIPs) > 0 {
+		_ = s.reconciler.ReleaseIPBatch(ctx, releaseIPs)
+	}
+	rev, deleted, err := s.repo.DeleteProxiesBatch(ctx, targetPorts)
+	if err != nil {
+		return nil, err
 	}
 	s.refreshSSRFLocalIPs()
 	if len(deleted) > 0 {
 		s.notifyHubOutbox()
 	}
 	return &model.MutationResponse{
-		Rev:     lastRev,
+		Rev:     rev,
 		DBEpoch: s.repo.DBEpoch(),
 		Deleted: deleted,
 	}, nil
 }
 
-// RotateProxies performs O(1) Random IPv6 delta rotation with Generation-Tracked Grace Drain (10s / --force).
+// RotateProxies performs O(1) Random IPv6 delta rotation using batch OS/SQLite I/O
+// with Generation-Tracked Grace Drain (10s / --force) and debounced SSRF refresh.
 func (s *Service) RotateProxies(ctx context.Context, req model.RotateRequest) (*model.RotateResponse, error) {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
@@ -1333,8 +1390,18 @@ func (s *Service) RotateProxies(ctx context.Context, req model.RotateRequest) (*
 		reason = "manual"
 	}
 
+	type rotItem struct {
+		proxy         model.Proxy
+		oldIP         string
+		oldAddr       netip.Addr
+		oldGen        int64
+		newIP         netip.Addr
+		shouldRelease bool
+	}
+
 	results := make([]model.RotateResult, 0, len(targets))
-	var lastRev int64
+	plans := make([]rotItem, 0, len(targets))
+	acquireEntries := make([]netmgr.ManagedAddrAcquire, 0, len(targets))
 
 	for _, p := range targets {
 		if !proxyUsesIPv6(p) {
@@ -1345,20 +1412,13 @@ func (s *Service) RotateProxies(ctx context.Context, req model.RotateRequest) (*
 			})
 			continue
 		}
-
-		// Always Random mode on rotate (plan section 1)
 		newIP, err := netmgr.GenerateRandom(info.IPv6Subnet, excl)
 		if err != nil {
 			results = append(results, model.RotateResult{Port: p.Port, OldIP: p.EgressIP, Error: err.Error()})
 			continue
 		}
 		excl[newIP] = struct{}{}
-
-		// 1. Write-ahead Acquire new IPv6 BEFORE swapping listener
-		if err := s.reconciler.AcquireIP(ctx, p.Port, newIP); err != nil {
-			results = append(results, model.RotateResult{Port: p.Port, OldIP: p.EgressIP, Error: err.Error()})
-			continue
-		}
+		acquireEntries = append(acquireEntries, netmgr.ManagedAddrAcquire{Port: p.Port, IP: newIP})
 
 		oldIPStr := p.EgressIP
 		oldShared := p.SharedBase
@@ -1370,52 +1430,101 @@ func (s *Service) RotateProxies(ctx context.Context, req model.RotateRequest) (*
 		p.SharedBase = false
 		p.Generation = oldGen + 1
 
-		// 2. Mark old IP draining (unless it was shared_base)
 		var oldAddr netip.Addr
-		shouldReleaseOld := false
+		shouldRelease := false
 		if !oldShared && oldIPStr != "" {
 			if parsed, perr := netip.ParseAddr(oldIPStr); perr == nil {
 				oldAddr = parsed.Unmap()
-				shouldReleaseOld = true
-				if grace > 0 {
-					_ = s.reconciler.MarkDraining(ctx, p.Port, oldAddr, time.Now().UTC().Add(grace))
-				}
+				shouldRelease = true
 			}
 		}
-
-		// 3. Persist updated proxy + rotation log + outbox
-		rev, err := s.repo.RecordRotation(ctx, p, oldIPStr, reason)
-		if err != nil {
-			_ = s.reconciler.ReleaseIP(ctx, newIP)
-			results = append(results, model.RotateResult{Port: p.Port, OldIP: oldIPStr, Error: err.Error()})
-			continue
-		}
-		lastRev = rev
-
-		// 4. O(1) atomic swap on engine + generation-tracked drain callback
-		releaseFn := func() {
-			if shouldReleaseOld {
-				_ = s.reconciler.ReleaseIP(context.Background(), oldAddr)
-				s.refreshSSRFLocalIPs()
-			}
-		}
-		if err := s.engine.RotatePort(p, oldGen, grace, releaseFn); err != nil {
-			results = append(results, model.RotateResult{Port: p.Port, OldIP: oldIPStr, NewIP: p.EgressIP, Generation: p.Generation, Error: err.Error()})
-			continue
-		}
-
-		results = append(results, model.RotateResult{
-			Port:       p.Port,
-			OldIP:      oldIPStr,
-			NewIP:      p.EgressIP,
-			Generation: p.Generation,
+		plans = append(plans, rotItem{
+			proxy:         p,
+			oldIP:         oldIPStr,
+			oldAddr:       oldAddr,
+			oldGen:        oldGen,
+			newIP:         newIP,
+			shouldRelease: shouldRelease,
 		})
+	}
+
+	if len(plans) == 0 {
+		curRev, _ := s.repo.CurrentRev(ctx)
+		return &model.RotateResponse{Rev: curRev, DBEpoch: s.repo.DBEpoch(), Results: results}, nil
+	}
+
+	if err := s.reconciler.AcquireIPBatch(ctx, acquireEntries); err != nil {
+		return nil, err
+	}
+
+	if grace > 0 {
+		drainEntries := make([]netmgr.ManagedAddrAcquire, 0, len(plans))
+		for _, pl := range plans {
+			if pl.shouldRelease {
+				drainEntries = append(drainEntries, netmgr.ManagedAddrAcquire{Port: pl.proxy.Port, IP: pl.oldAddr})
+			}
+		}
+		if len(drainEntries) > 0 {
+			_ = s.reconciler.MarkDrainingBatch(ctx, drainEntries, time.Now().UTC().Add(grace))
+		}
+	}
+
+	batchEntries := make([]db.RotationBatchEntry, len(plans))
+	for i, pl := range plans {
+		batchEntries[i] = db.RotationBatchEntry{Proxy: pl.proxy, OldIP: pl.oldIP}
+	}
+	lastRev, err := s.repo.RecordRotationsBatch(ctx, batchEntries, reason)
+	if err != nil {
+		rbIPs := make([]netip.Addr, len(plans))
+		for i, pl := range plans {
+			rbIPs[i] = pl.newIP
+		}
+		rbCtx, rbCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = s.reconciler.ReleaseIPBatch(rbCtx, rbIPs)
+		rbCancel()
+		return nil, err
+	}
+
+	var forceReleaseIPs []netip.Addr
+	for idx, pl := range plans {
+		item := pl
+		var releaseFn func()
+		if grace == 0 {
+			if item.shouldRelease {
+				forceReleaseIPs = append(forceReleaseIPs, item.oldAddr)
+			}
+		} else if item.shouldRelease {
+			stagger := time.Duration(0)
+			if len(plans) > 20 {
+				stagger = time.Duration((idx%30)*50) * time.Millisecond
+			}
+			releaseFn = func() {
+				if stagger > 0 {
+					time.Sleep(stagger)
+				}
+				_ = s.reconciler.ReleaseIP(context.Background(), item.oldAddr)
+				s.scheduleSSRFLocalIPsRefresh()
+			}
+		}
+		if err := s.engine.RotatePort(item.proxy, item.oldGen, grace, releaseFn); err != nil {
+			results = append(results, model.RotateResult{Port: item.proxy.Port, OldIP: item.oldIP, NewIP: item.proxy.EgressIP, Generation: item.proxy.Generation, Error: err.Error()})
+			continue
+		}
+		results = append(results, model.RotateResult{
+			Port:       item.proxy.Port,
+			OldIP:      item.oldIP,
+			NewIP:      item.proxy.EgressIP,
+			Generation: item.proxy.Generation,
+		})
+	}
+	if len(forceReleaseIPs) > 0 {
+		_ = s.reconciler.ReleaseIPBatch(ctx, forceReleaseIPs)
 	}
 
 	if lastRev == 0 {
 		lastRev, _ = s.repo.CurrentRev(ctx)
 	}
-	s.refreshSSRFLocalIPs()
+	s.scheduleSSRFLocalIPsRefresh()
 	if len(results) > 0 {
 		s.notifyHubOutbox()
 	}
@@ -1965,6 +2074,7 @@ func (s *Service) RestoreFromHub(ctx context.Context, hubURL, nodeID, restoreTok
 
 	excl := s.buildExcludeSet(ctx)
 	restored := make([]model.Proxy, 0, len(out.Proxies))
+	var acquireEntries []netmgr.ManagedAddrAcquire
 	sort.Slice(out.Proxies, func(i, j int) bool { return out.Proxies[i].Port < out.Proxies[j].Port })
 	for _, p := range out.Proxies {
 		if p.EgressFamily == model.FamilyIPv6 {
@@ -1985,18 +2095,23 @@ func (s *Service) RestoreFromHub(ctx context.Context, hubURL, nodeID, restoreTok
 			}
 			if !p.SharedBase {
 				if ip, err := netip.ParseAddr(p.EgressIP); err == nil {
-					_ = s.reconciler.AcquireIP(ctx, p.Port, ip)
+					acquireEntries = append(acquireEntries, netmgr.ManagedAddrAcquire{Port: p.Port, IP: ip.Unmap()})
 				}
 			}
 		} else {
 			p.EgressIP = info.IPv4LAN
 		}
+		restored = append(restored, p)
+	}
+	if len(acquireEntries) > 0 {
+		_ = s.reconciler.AcquireIPBatch(ctx, acquireEntries)
+	}
+	for _, p := range restored {
 		if p.Enabled {
 			if err := s.engine.UpsertProxy(p); err != nil {
 				s.logger.Warn("restore bind port failed", "port", p.Port, "err", err)
 			}
 		}
-		restored = append(restored, p)
 	}
 	if _, err := s.repo.UpsertProxiesBatch(ctx, restored); err != nil {
 		return nil, err

@@ -246,6 +246,24 @@ CREATE TABLE IF NOT EXISTS exit_installers (
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS hub_jobs (
+	id TEXT PRIMARY KEY,
+	kind TEXT NOT NULL,
+	node_id TEXT NOT NULL DEFAULT '',
+	target_node_id TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL,
+	total INTEGER NOT NULL DEFAULT 0,
+	done INTEGER NOT NULL DEFAULT 0,
+	succeeded INTEGER NOT NULL DEFAULT 0,
+	failed INTEGER NOT NULL DEFAULT 0,
+	message TEXT NOT NULL DEFAULT '',
+	last_error TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_hub_jobs_node_created ON hub_jobs(node_id, created_at DESC);
 `
 
 // HubRepo persists Central Hub state with AES-256-GCM encryption for proxy passwords and CF tokens.
@@ -1214,6 +1232,22 @@ func (r *HubRepo) ApplyOutboxEvents(ctx context.Context, nodeID, dbEpoch string,
 					return lastRev, err
 				}
 				_, _ = tx.ExecContext(ctx, `DELETE FROM quick_rotate_tokens WHERE node_id = ? AND port = ?`, nodeID, del.Port)
+			}
+
+		case model.EventProxyDeleteBatch:
+			var del struct {
+				Ports []int `json:"ports"`
+			}
+			if err := json.Unmarshal(ev.Payload, &del); err == nil && len(del.Ports) > 0 {
+				for _, port := range del.Ports {
+					if port <= 0 {
+						continue
+					}
+					if _, err := tx.ExecContext(ctx, `DELETE FROM hub_node_proxies WHERE node_id = ? AND port = ?`, nodeID, port); err != nil {
+						return lastRev, err
+					}
+					_, _ = tx.ExecContext(ctx, `DELETE FROM quick_rotate_tokens WHERE node_id = ? AND port = ?`, nodeID, port)
+				}
 			}
 		}
 		if ev.Rev > maxRev {

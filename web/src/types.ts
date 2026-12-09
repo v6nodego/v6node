@@ -278,3 +278,31 @@ export interface ExitInstaller {
   download_url?: string;
   created_at: string;
 }
+
+export type HubJobStatus = 'queued' | 'running' | 'completed' | 'partial' | 'failed' | 'cancelled';
+
+export interface HubJob {
+  id: string;
+  kind: string;
+  node_id?: string;
+  target_node_id?: string;
+  status: HubJobStatus;
+  total: number;
+  done: number;
+  succeeded: number;
+  failed: number;
+  message?: string;
+  last_error?: string;
+  created_at: string;
+  updated_at: string;
+  finished_at?: string;
+}
+
+export interface AsyncJobResponse {
+  accepted: boolean;
+  job_id: string;
+  status: string;
+  total: number;
+  message?: string;
+  job?: HubJob;
+}

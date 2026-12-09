@@ -106,8 +106,19 @@ func (s *Service) SyncExitRelays(ctx context.Context, exitNodeID string) error {
 	return err
 }
 
-// FlushPendingExitCleanups deletes any stale IPv6 slots queued while an Exit Node was offline.
+const exitCleanupChunkSize = 100
+
+// FlushPendingExitCleanups deletes any stale IPv6 slots queued while an Exit Node was offline
+// or queued asynchronously during bulk Relay proxy deletion. Serialized per exitNodeID and
+// executed in bounded chunks of 100 slots so Exit Nodes are never congested.
 func (s *Service) FlushPendingExitCleanups(ctx context.Context, exitNodeID string) error {
+	if exitNodeID == "" || !s.broker.IsOnline(exitNodeID) {
+		return nil
+	}
+	mu := s.getCleanupMutex(exitNodeID)
+	mu.Lock()
+	defer mu.Unlock()
+
 	if !s.broker.IsOnline(exitNodeID) {
 		return nil
 	}
@@ -115,12 +126,42 @@ func (s *Service) FlushPendingExitCleanups(ctx context.Context, exitNodeID strin
 	if err != nil || len(slotIDs) == 0 {
 		return err
 	}
-	if _, err := s.CallNodeJSON(ctx, exitNodeID, http.MethodPost, "/agent/v1/exit/slots/delete", map[string]any{
-		"slot_ids": slotIDs,
-	}, nil); err != nil {
-		return err
+	for start := 0; start < len(slotIDs); start += exitCleanupChunkSize {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !s.broker.IsOnline(exitNodeID) {
+			return errors.New("exit node disconnected during pending cleanup")
+		}
+		end := start + exitCleanupChunkSize
+		if end > len(slotIDs) {
+			end = len(slotIDs)
+		}
+		chunk := slotIDs[start:end]
+		if _, err := s.CallNodeJSONWithTimeout(ctx, exitNodeID, http.MethodPost, "/agent/v1/exit/slots/delete", map[string]any{
+			"slot_ids": chunk,
+		}, nil, 60*time.Second); err != nil {
+			return err
+		}
+		if err := s.repo.DeletePendingExitCleanups(context.Background(), exitNodeID, chunk); err != nil {
+			return err
+		}
 	}
-	return s.repo.DeletePendingExitCleanups(ctx, exitNodeID, slotIDs)
+	return nil
+}
+
+// triggerExitPendingCleanup flushes pending Exit slot deletions asynchronously without blocking HTTP handlers.
+func (s *Service) triggerExitPendingCleanup(exitNodeID string) {
+	if exitNodeID == "" || s.ctx.Err() != nil || !s.broker.IsOnline(exitNodeID) {
+		return
+	}
+	go func() {
+		fCtx, cancel := context.WithTimeout(s.ctx, 5*time.Minute)
+		defer cancel()
+		if err := s.FlushPendingExitCleanups(fCtx, exitNodeID); err != nil && s.ctx.Err() == nil {
+			s.logger.Warn("async exit pending cleanup incomplete (will retry on reconnect)", "exit_node_id", exitNodeID, "err", err)
+		}
+	}()
 }
 
 // SyncExitLimits pushes the Exit Node's local max concurrent connections cap over the Hub tunnel.
@@ -312,9 +353,26 @@ func normalizeHubRelayRotateMode(s string) string {
 	}
 }
 
-// CreateRelayProxies executes the 2-step Saga (Exit slot allocation -> Relay port bind with automatic rollback)
-// to expose 1 or N proxies on relayNodeID backed by 1 or multiple NAT Exit Nodes according to relay_strategy.
-func (s *Service) CreateRelayProxies(ctx context.Context, relayNodeID, exitNodeID string, req model.CreateRelayProxyRequest) (*model.MutationResponse, int, error) {
+type validatedRelayCreate struct {
+	relayNode     *model.HubNode
+	primaryExit   *model.HubNode
+	exitNodeID    string
+	strategy      string
+	poolScope     string
+	failbackMode  string
+	rotateMode    string
+	cleanPool     []string
+	cleanTags     []string
+	proto         string
+	prefix        string
+	sharedPass    string
+	dynFamily     string
+	dynV4Fallback bool
+	totalCount    int
+	req           model.CreateRelayProxyRequest
+}
+
+func (s *Service) validateRelayCreateRequest(ctx context.Context, relayNodeID, exitNodeID string, req model.CreateRelayProxyRequest) (*validatedRelayCreate, int, error) {
 	if relayNodeID == "" {
 		relayNodeID = strings.TrimSpace(req.RelayNodeID)
 	}
@@ -397,6 +455,10 @@ func (s *Service) CreateRelayProxies(ctx context.Context, relayNodeID, exitNodeI
 		}
 	}
 
+	if primaryExit != nil && strategy == model.RelayStrategyPinned && !s.broker.IsOnline(primaryExit.ID) {
+		return nil, http.StatusServiceUnavailable, fmt.Errorf("NAT Exit Node %q đang offline", primaryExit.Name)
+	}
+
 	count := req.Count
 	if count <= 0 {
 		count = 1
@@ -407,52 +469,15 @@ func (s *Service) CreateRelayProxies(ctx context.Context, relayNodeID, exitNodeI
 	if req.Port > 0 && req.Port < 1024 {
 		return nil, http.StatusBadRequest, errors.New("Relay Node không mở port thấp < 1024")
 	}
-
-	mu := s.getNodeMutex(relayNodeID)
-	mu.Lock()
-	defer mu.Unlock()
-
-	var (
-		allocatedSlots []model.ExitSlot
-		rollbackSlots  func()
-	)
-
-	// Step 1: Pre-allocate egress slots on primary Exit Node if specified & online (required for pinned;
-	// optional for dynamic multi-exit pools where Dynamic Auto-Slot handles online backup/pool Exits).
-	if primaryExit != nil {
-		if strategy == model.RelayStrategyPinned && !s.broker.IsOnline(primaryExit.ID) {
-			return nil, http.StatusServiceUnavailable, fmt.Errorf("NAT Exit Node %q đang offline", primaryExit.Name)
+	if relayNode.MaxProxies > 0 && relayNode.ProxyCount+count > relayNode.MaxProxies {
+		avail := relayNode.MaxProxies - relayNode.ProxyCount
+		if avail < 0 {
+			avail = 0
 		}
-		if s.broker.IsOnline(primaryExit.ID) {
-			var slotResp model.CreateExitSlotsResponse
-			code, err := s.CallNodeJSON(ctx, primaryExit.ID, http.MethodPost, "/agent/v1/exit/slots/bulk", model.CreateExitSlotsRequest{
-				RelayNodeID:   relayNodeID,
-				Count:         count,
-				EgressMode:    req.EgressMode,
-				IPv6Mode:      req.IPv6Mode,
-				SharedBase:    req.SharedBase,
-				AutoRotateMin: req.AutoRotateMin,
-			}, &slotResp)
-			if err != nil {
-				return nil, code, fmt.Errorf("cấp phát egress slot trên Exit Node %q thất bại: %w", primaryExit.Name, err)
-			}
-			if len(slotResp.Slots) == 0 {
-				return nil, http.StatusInternalServerError, errors.New("Exit Node không trả về slot nào")
-			}
-			allocatedSlots = slotResp.Slots
-			rollbackSlots = func() {
-				ids := make([]string, 0, len(allocatedSlots))
-				for _, sl := range allocatedSlots {
-					ids = append(ids, sl.SlotID)
-				}
-				rbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				_, _ = s.CallNodeJSON(rbCtx, primaryExit.ID, http.MethodPost, "/agent/v1/exit/slots/delete", map[string]any{"slot_ids": ids}, nil)
-			}
-		}
+		return nil, http.StatusBadRequest, fmt.Errorf("Relay Node %q chỉ còn %d/%d slot trống trong quota, không đủ tạo %d proxy",
+			relayNode.Name, avail, relayNode.MaxProxies, count)
 	}
 
-	// Step 2: Prepare Relay bind specs & bind ports (>= 1024) on Relay Node
 	proto := req.Protocol
 	if proto == "" {
 		proto = model.ProtoMixed
@@ -495,41 +520,111 @@ func (s *Service) CreateRelayProxies(ctx context.Context, relayNodeID, exitNodeI
 		dynV4Fallback = true
 	}
 
-	specs := make([]model.RelayProxyBindSpec, 0, count)
-	for i := 0; i < count; i++ {
+	return &validatedRelayCreate{
+		relayNode:     relayNode,
+		primaryExit:   primaryExit,
+		exitNodeID:    exitNodeID,
+		strategy:      strategy,
+		poolScope:     poolScope,
+		failbackMode:  failbackMode,
+		rotateMode:    rotateMode,
+		cleanPool:     cleanPool,
+		cleanTags:     cleanTags,
+		proto:         proto,
+		prefix:        prefix,
+		sharedPass:    sharedPass,
+		dynFamily:     dynFamily,
+		dynV4Fallback: dynV4Fallback,
+		totalCount:    count,
+		req:           req,
+	}, http.StatusOK, nil
+}
+
+// createRelayProxiesChunk executes one bounded 2-step Saga chunk (Exit slot batch -> Relay port bind with durable rollback).
+func (s *Service) createRelayProxiesChunk(ctx context.Context, v *validatedRelayCreate, chunkCount, itemOffset int) (*model.MutationResponse, int, error) {
+	mu := s.getNodeMutex(v.relayNode.ID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	var (
+		allocatedSlots []model.ExitSlot
+		rollbackSlots  func()
+	)
+
+	// Step 1: Pre-allocate egress slots on primary Exit Node if specified & online (required for pinned;
+	// optional for dynamic multi-exit pools where Dynamic Auto-Slot handles online backup/pool Exits).
+	if v.primaryExit != nil {
+		if v.strategy == model.RelayStrategyPinned && !s.broker.IsOnline(v.primaryExit.ID) {
+			return nil, http.StatusServiceUnavailable, fmt.Errorf("NAT Exit Node %q đang offline", v.primaryExit.Name)
+		}
+		if s.broker.IsOnline(v.primaryExit.ID) {
+			var slotResp model.CreateExitSlotsResponse
+			code, err := s.CallNodeJSONWithTimeout(ctx, v.primaryExit.ID, http.MethodPost, "/agent/v1/exit/slots/bulk", model.CreateExitSlotsRequest{
+				RelayNodeID:   v.relayNode.ID,
+				Count:         chunkCount,
+				EgressMode:    v.req.EgressMode,
+				IPv6Mode:      v.req.IPv6Mode,
+				SharedBase:    v.req.SharedBase,
+				AutoRotateMin: v.req.AutoRotateMin,
+			}, &slotResp, 60*time.Second)
+			if err != nil {
+				return nil, code, fmt.Errorf("cấp phát egress slot trên Exit Node %q thất bại: %w", v.primaryExit.Name, err)
+			}
+			if len(slotResp.Slots) == 0 {
+				return nil, http.StatusInternalServerError, errors.New("Exit Node không trả về slot nào")
+			}
+			allocatedSlots = slotResp.Slots
+			rollbackSlots = func() {
+				ids := make([]string, 0, len(allocatedSlots))
+				for _, sl := range allocatedSlots {
+					ids = append(ids, sl.SlotID)
+				}
+				// Persist into exit_pending_cleanups first so slots never leak even if Exit disconnects mid-rollback.
+				_ = s.repo.AddPendingExitCleanups(context.Background(), v.primaryExit.ID, ids)
+				rbCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				_ = s.FlushPendingExitCleanups(rbCtx, v.primaryExit.ID)
+			}
+		}
+	}
+
+	// Step 2: Prepare Relay bind specs & bind ports (>= 1024) on Relay Node
+	specs := make([]model.RelayProxyBindSpec, 0, chunkCount)
+	for i := 0; i < chunkCount; i++ {
+		idx := itemOffset + i
 		pNum := 0
-		if req.Port > 0 && count == 1 {
-			pNum = req.Port
-		} else if req.Port > 0 {
-			pNum = req.Port + i
+		if v.req.Port > 0 && v.totalCount == 1 {
+			pNum = v.req.Port
+		} else if v.req.Port > 0 {
+			pNum = v.req.Port + idx
 		}
-		user := prefix
-		if count > 1 || (req.Username == "" && req.UsernamePrefix != "") {
-			user = fmt.Sprintf("%s%d", prefix, i+1)
+		user := v.prefix
+		if v.totalCount > 1 || (v.req.Username == "" && v.req.UsernamePrefix != "") {
+			user = fmt.Sprintf("%s%d", v.prefix, idx+1)
 		}
-		pass := sharedPass
-		if req.RandomPassword || pass == "" {
+		pass := v.sharedPass
+		if v.req.RandomPassword || pass == "" {
 			pass, _ = auth.RandomStrongPassword(14)
 		}
 
 		sp := model.RelayProxyBindSpec{
 			Port:              pNum,
-			Protocol:          proto,
+			Protocol:          v.proto,
 			Username:          user,
 			Password:          pass,
-			RelayExitNodeID:   exitNodeID,
-			EgressFamily:      dynFamily,
-			IPv4Fallback:      dynV4Fallback,
-			SharedBase:        req.SharedBase,
-			AutoRotateMin:     req.AutoRotateMin,
+			RelayExitNodeID:   v.exitNodeID,
+			EgressFamily:      v.dynFamily,
+			IPv4Fallback:      v.dynV4Fallback,
+			SharedBase:        v.req.SharedBase,
+			AutoRotateMin:     v.req.AutoRotateMin,
 			Generation:        1,
-			Note:              req.Note,
-			RelayStrategy:     strategy,
-			RelayPoolScope:    poolScope,
-			RelayExitPool:     cleanPool,
-			RelayTagFilter:    cleanTags,
-			RelayFailbackMode: failbackMode,
-			RelayRotateMode:   rotateMode,
+			Note:              v.req.Note,
+			RelayStrategy:     v.strategy,
+			RelayPoolScope:    v.poolScope,
+			RelayExitPool:     v.cleanPool,
+			RelayTagFilter:    v.cleanTags,
+			RelayFailbackMode: v.failbackMode,
+			RelayRotateMode:   v.rotateMode,
 		}
 		if i < len(allocatedSlots) {
 			sl := allocatedSlots[i]
@@ -545,16 +640,16 @@ func (s *Service) CreateRelayProxies(ctx context.Context, relayNodeID, exitNodeI
 	}
 
 	var mut model.MutationResponse
-	code, err := s.CallNodeJSON(ctx, relayNodeID, http.MethodPost, "/agent/v1/relay/proxies/bulk", specs, &mut)
+	code, err := s.CallNodeJSONWithTimeout(ctx, v.relayNode.ID, http.MethodPost, "/agent/v1/relay/proxies/bulk", specs, &mut, 60*time.Second)
 	if err != nil {
 		if rollbackSlots != nil {
 			rollbackSlots()
 		}
-		return nil, code, fmt.Errorf("mở port trên Relay Node %q thất bại (đã rollback Exit Node): %w", relayNode.Name, err)
+		return nil, code, fmt.Errorf("mở port trên Relay Node %q thất bại (đã rollback Exit Node): %w", v.relayNode.Name, err)
 	}
 
 	// Step 3: Record assigned Relay ports back onto Exit Node slots & wait for Hub mirror sync
-	if primaryExit != nil && len(allocatedSlots) > 0 {
+	if v.primaryExit != nil && len(allocatedSlots) > 0 {
 		bindings := make(map[string]int, len(mut.Proxies))
 		for _, p := range mut.Proxies {
 			if p != nil && p.RelayExitSlotID != "" {
@@ -563,27 +658,41 @@ func (s *Service) CreateRelayProxies(ctx context.Context, relayNodeID, exitNodeI
 		}
 		if len(bindings) > 0 {
 			go func(eid string) {
-				bCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				bCtx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
 				defer cancel()
-				_, _ = s.CallNodeJSON(bCtx, eid, http.MethodPost, "/agent/v1/exit/slots/bind-ports", bindings, nil)
-			}(primaryExit.ID)
+				_, _ = s.CallNodeJSONWithTimeout(bCtx, eid, http.MethodPost, "/agent/v1/exit/slots/bind-ports", bindings, nil, 15*time.Second)
+			}(v.primaryExit.ID)
 		}
 	}
 
 	if mut.Rev > 0 {
-		_ = s.WaitForAppliedRev(ctx, relayNodeID, mut.Rev)
+		_ = s.WaitForAppliedRev(ctx, v.relayNode.ID, mut.Rev)
 	}
 	return &mut, http.StatusCreated, nil
 }
 
-// RotateRelayPorts rotates Relay ports according to each port's relay_rotate_mode:
-// - switch_exit: switches active Exit Node to the next online Exit in pool on the Relay Node
-// - ipv6_then_exit: rotates IPv6 on active multi-IPv6 Exit if eligible, otherwise switches to next online Exit
-// - same_exit_only: rotates IPv6 on the primary Exit slot only
-func (s *Service) RotateRelayPorts(ctx context.Context, relayNodeID string, req model.RotateRequest) (*model.RotateResponse, int, error) {
+// CreateRelayProxies executes the 2-step Saga (Exit slot allocation -> Relay port bind with automatic rollback)
+// to expose 1 or N proxies on relayNodeID backed by 1 or multiple NAT Exit Nodes according to relay_strategy.
+func (s *Service) CreateRelayProxies(ctx context.Context, relayNodeID, exitNodeID string, req model.CreateRelayProxyRequest) (*model.MutationResponse, int, error) {
+	v, code, err := s.validateRelayCreateRequest(ctx, relayNodeID, exitNodeID, req)
+	if err != nil {
+		return nil, code, err
+	}
+	return s.createRelayProxiesChunk(ctx, v, v.totalCount, 0)
+}
+
+type relayRotationPlan struct {
+	byExitIPv6      map[string][]model.HubMirrorProxy
+	switchExitPorts []int
+	nodeByID        map[string]model.HubNode
+	ipv6SlotCount   int
+	totalTargets    int
+}
+
+func (s *Service) planRelayRotation(ctx context.Context, relayNodeID string, req model.RotateRequest) (*relayRotationPlan, error) {
 	list, err := s.repo.QueryFleetProxies(ctx, db.ProxyQueryFilter{NodeIDs: []string{relayNodeID}})
 	if err != nil {
-		return nil, http.StatusInternalServerError, err
+		return nil, err
 	}
 	list = s.EnrichProxies(list)
 
@@ -598,9 +707,10 @@ func (s *Service) RotateRelayPorts(ctx context.Context, relayNodeID string, req 
 		portSet[p] = true
 	}
 
-	byExitIPv6 := make(map[string][]model.HubMirrorProxy)
-	var switchExitPorts []int
-	proxyByPort := make(map[int]model.HubMirrorProxy, len(list))
+	plan := &relayRotationPlan{
+		byExitIPv6: make(map[string][]model.HubMirrorProxy),
+		nodeByID:   nodeByID,
+	}
 
 	for _, m := range list {
 		if m.Backend != model.BackendRelay {
@@ -609,12 +719,11 @@ func (s *Service) RotateRelayPorts(ctx context.Context, relayNodeID string, req 
 		if !req.All && !portSet[m.Port] {
 			continue
 		}
-		proxyByPort[m.Port] = m
 		strategy := normalizeHubRelayStrategy(m.RelayStrategy)
 		rotMode := normalizeHubRelayRotateMode(m.RelayRotateMode)
 
 		if strategy != model.RelayStrategyPinned && rotMode == model.RelayRotateSwitchExit {
-			switchExitPorts = append(switchExitPorts, m.Port)
+			plan.switchExitPorts = append(plan.switchExitPorts, m.Port)
 			continue
 		}
 
@@ -634,25 +743,39 @@ func (s *Service) RotateRelayPorts(ctx context.Context, relayNodeID string, req 
 		}
 
 		if strategy != model.RelayStrategyPinned && rotMode == model.RelayRotateIPv6ThenExit && !canRotatePrimaryIPv6 {
-			switchExitPorts = append(switchExitPorts, m.Port)
+			plan.switchExitPorts = append(plan.switchExitPorts, m.Port)
 			continue
 		}
 
 		if m.RelayExitNodeID != "" && m.RelayExitSlotID != "" {
-			byExitIPv6[m.RelayExitNodeID] = append(byExitIPv6[m.RelayExitNodeID], m)
+			plan.byExitIPv6[m.RelayExitNodeID] = append(plan.byExitIPv6[m.RelayExitNodeID], m)
+			plan.ipv6SlotCount++
 		} else if strategy != model.RelayStrategyPinned {
-			switchExitPorts = append(switchExitPorts, m.Port)
+			plan.switchExitPorts = append(plan.switchExitPorts, m.Port)
 		}
 	}
+	plan.totalTargets = plan.ipv6SlotCount + len(plan.switchExitPorts)
+	return plan, nil
+}
 
-	if len(byExitIPv6) == 0 && len(switchExitPorts) == 0 {
+// RotateRelayPorts rotates Relay ports according to each port's relay_rotate_mode:
+// - switch_exit: switches active Exit Node to the next online Exit in pool on the Relay Node
+// - ipv6_then_exit: rotates IPv6 on active multi-IPv6 Exit if eligible, otherwise switches to next online Exit
+// - same_exit_only: rotates IPv6 on the primary Exit slot only
+func (s *Service) RotateRelayPorts(ctx context.Context, relayNodeID string, req model.RotateRequest) (*model.RotateResponse, int, error) {
+	plan, err := s.planRelayRotation(ctx, relayNodeID, req)
+	if err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
+	if plan.totalTargets == 0 {
 		return &model.RotateResponse{Results: []model.RotateResult{}}, http.StatusOK, nil
 	}
 
 	var allResults []model.RotateResult
 	var syncItems []model.RelayExitSlotSync
+	switchExitPorts := append([]int(nil), plan.switchExitPorts...)
 
-	for exitID, items := range byExitIPv6 {
+	for exitID, items := range plan.byExitIPv6 {
 		slotToItem := make(map[string]model.HubMirrorProxy, len(items))
 		slotIDs := make([]string, 0, len(items))
 		for _, it := range items {
@@ -662,11 +785,11 @@ func (s *Service) RotateRelayPorts(ctx context.Context, relayNodeID string, req 
 		var resp struct {
 			Results []model.ExitSlotRotateResult `json:"results"`
 		}
-		_, callErr := s.CallNodeJSON(ctx, exitID, http.MethodPost, "/agent/v1/exit/slots/rotate", model.ExitSlotRotateRequest{
+		_, callErr := s.CallNodeJSONWithTimeout(ctx, exitID, http.MethodPost, "/agent/v1/exit/slots/rotate", model.ExitSlotRotateRequest{
 			SlotIDs: slotIDs,
 			Force:   req.Force,
 			Reason:  req.Reason,
-		}, &resp)
+		}, &resp, 60*time.Second)
 		if callErr != nil {
 			for _, it := range items {
 				if normalizeHubRelayStrategy(it.RelayStrategy) != model.RelayStrategyPinned &&
@@ -712,9 +835,9 @@ func (s *Service) RotateRelayPorts(ctx context.Context, relayNodeID string, req 
 		var swResp struct {
 			Results []model.RelaySwitchExitResult `json:"results"`
 		}
-		_, swErr := s.CallNodeJSON(ctx, relayNodeID, http.MethodPost, "/agent/v1/relay/proxies/switch-exit", map[string]any{
+		_, swErr := s.CallNodeJSONWithTimeout(ctx, relayNodeID, http.MethodPost, "/agent/v1/relay/proxies/switch-exit", map[string]any{
 			"ports": switchExitPorts,
-		}, &swResp)
+		}, &swResp, 60*time.Second)
 		if swErr != nil {
 			for _, p := range switchExitPorts {
 				allResults = append(allResults, model.RotateResult{
@@ -725,13 +848,13 @@ func (s *Service) RotateRelayPorts(ctx context.Context, relayNodeID string, req 
 		} else {
 			for _, sr := range swResp.Results {
 				oldLabel := sr.OldExitNodeID
-				if n, ok := nodeByID[sr.OldExitNodeID]; ok && n.Name != "" {
+				if n, ok := plan.nodeByID[sr.OldExitNodeID]; ok && n.Name != "" {
 					oldLabel = "exit:" + n.Name
 				}
 				newLabel := sr.NewExitNodeID
 				if sr.NewExitName != "" {
 					newLabel = "exit:" + sr.NewExitName
-				} else if n, ok := nodeByID[sr.NewExitNodeID]; ok && n.Name != "" {
+				} else if n, ok := plan.nodeByID[sr.NewExitNodeID]; ok && n.Name != "" {
 					newLabel = "exit:" + n.Name
 				}
 				allResults = append(allResults, model.RotateResult{
@@ -751,7 +874,7 @@ func (s *Service) RotateRelayPorts(ctx context.Context, relayNodeID string, req 
 		var syncResp struct {
 			Rev int64 `json:"rev"`
 		}
-		if _, err := s.CallNodeJSON(ctx, relayNodeID, http.MethodPost, "/agent/v1/relay/slots/sync", syncItems, &syncResp); err == nil && syncResp.Rev > 0 {
+		if _, err := s.CallNodeJSONWithTimeout(ctx, relayNodeID, http.MethodPost, "/agent/v1/relay/slots/sync", syncItems, &syncResp, 60*time.Second); err == nil && syncResp.Rev > 0 {
 			lastRev = syncResp.Rev
 			_ = s.WaitForAppliedRev(ctx, relayNodeID, syncResp.Rev)
 		}
@@ -759,8 +882,9 @@ func (s *Service) RotateRelayPorts(ctx context.Context, relayNodeID string, req 
 	return &model.RotateResponse{Rev: lastRev, Results: allResults}, http.StatusOK, nil
 }
 
-// DeleteRelayPorts deletes listener ports on relayNodeID AND removes their corresponding IPv6 slots on Exit Node(s).
-// If an Exit Node is offline, slot_ids are queued in exit_pending_cleanups and cleaned up automatically when it reconnects.
+// DeleteRelayPorts deletes listener ports on relayNodeID AND durably schedules cleanup of their corresponding
+// IPv6 slots on Exit Node(s). Small cleanups (<=20 slots) flush inline immediately; larger batches flush
+// asynchronously in chunks of 100 so HTTP handlers never stall on slow or offline Exit Nodes.
 func (s *Service) DeleteRelayPorts(ctx context.Context, relayNodeID string, ports []int) (*model.MutationResponse, int, error) {
 	list, _ := s.repo.QueryFleetProxies(ctx, db.ProxyQueryFilter{NodeIDs: []string{relayNodeID}})
 	portSet := make(map[int]bool, len(ports))
@@ -775,7 +899,7 @@ func (s *Service) DeleteRelayPorts(ctx context.Context, relayNodeID string, port
 	}
 
 	var mut model.MutationResponse
-	code, err := s.CallNodeJSON(ctx, relayNodeID, http.MethodPost, "/agent/v1/proxies/delete-batch", map[string]any{"ports": ports}, &mut)
+	code, err := s.CallNodeJSONWithTimeout(ctx, relayNodeID, http.MethodPost, "/agent/v1/proxies/delete-batch", map[string]any{"ports": ports}, &mut, 60*time.Second)
 	if err != nil {
 		return nil, code, err
 	}
@@ -784,12 +908,18 @@ func (s *Service) DeleteRelayPorts(ctx context.Context, relayNodeID string, port
 	}
 
 	for exitID, slotIDs := range slotsByExit {
-		if s.broker.IsOnline(exitID) {
-			if _, derr := s.CallNodeJSON(ctx, exitID, http.MethodPost, "/agent/v1/exit/slots/delete", map[string]any{"slot_ids": slotIDs}, nil); derr == nil {
-				continue
-			}
+		// Always persist to exit_pending_cleanups first so slots are never leaked on crash/disconnect.
+		_ = s.repo.AddPendingExitCleanups(context.Background(), exitID, slotIDs)
+		if !s.broker.IsOnline(exitID) {
+			continue
 		}
-		_ = s.repo.AddPendingExitCleanups(ctx, exitID, slotIDs)
+		if len(slotIDs) <= 20 {
+			fCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			_ = s.FlushPendingExitCleanups(fCtx, exitID)
+			cancel()
+		} else {
+			s.triggerExitPendingCleanup(exitID)
+		}
 	}
 	return &mut, http.StatusOK, nil
 }

@@ -330,6 +330,141 @@ func (d *WindowsNetDriver) AddIP(ip netip.Addr) error {
 	return nil
 }
 
+const (
+	winBatchAddChunk = 32
+	winBatchDelChunk = 64
+	winBatchAddPace  = 50 * time.Millisecond
+	winBatchDelPace  = 20 * time.Millisecond
+)
+
+// AddIPBatch adds multiple IPv6 addresses on Windows using chunked pipelined DAD:
+// inserts 32 entries immediately via iphlpapi.dll so the Windows TCP/IP stack runs DAD in parallel
+// for the entire chunk (~1s per 32 IPs instead of 1s per IP = ~25x faster), with light pacing
+// between chunks to avoid overwhelming home routers / Wi-Fi APs with ICMPv6 multicast NS bursts.
+func (d *WindowsNetDriver) AddIPBatch(ctx context.Context, ips []netip.Addr) ([]netip.Addr, error) {
+	if len(ips) == 0 {
+		return nil, nil
+	}
+	added := make([]netip.Addr, 0, len(ips))
+	for start := 0; start < len(ips); start += winBatchAddChunk {
+		if err := ctx.Err(); err != nil {
+			return added, err
+		}
+		end := start + winBatchAddChunk
+		if end > len(ips) {
+			end = len(ips)
+		}
+		chunk := ips[start:end]
+
+		type pendingRow struct {
+			ip  netip.Addr
+			row mibUnicastIPAddressRow
+		}
+		pending := make([]pendingRow, 0, len(chunk))
+		for _, rawIP := range chunk {
+			ip := rawIP.Unmap()
+			if !ip.Is6() {
+				return added, fmt.Errorf("AddIPBatch yêu cầu địa chỉ IPv6, nhận %s", ip)
+			}
+			row := d.buildRow(ip)
+			r1, _, _ := procCreateUnicastIpAddressEntry.Call(uintptr(unsafe.Pointer(&row)))
+			switch r1 {
+			case winErrSuccess, winErrObjectExists:
+				added = append(added, ip)
+				pending = append(pending, pendingRow{ip: ip, row: row})
+			case winErrAccessDenied:
+				return added, errors.New("cần quyền Administrator (Windows Service) để thêm địa chỉ IPv6 trên Windows")
+			default:
+				return added, fmt.Errorf("CreateUnicastIpAddressEntry(%s) failed with Win32 code %d", ip, r1)
+			}
+		}
+
+		// Wait in parallel for Windows DAD across the entire chunk at once
+		waitBudget := d.dadWaitTimeout
+		if waitBudget <= 0 || waitBudget > 2500*time.Millisecond {
+			waitBudget = 2500 * time.Millisecond
+		}
+		deadline := time.Now().Add(waitBudget)
+		remaining := pending
+		for len(remaining) > 0 && time.Now().Before(deadline) {
+			next := remaining[:0]
+			for _, pr := range remaining {
+				qRow := pr.row
+				r2, _, _ := procGetUnicastIpAddressEntry.Call(uintptr(unsafe.Pointer(&qRow)))
+				if r2 == winErrSuccess {
+					if qRow.DadState == winDadStatePreferred || qRow.DadState == winDadStateDeprecated {
+						continue
+					}
+					if qRow.DadState == winDadStateDuplicate {
+						_ = d.DelIP(pr.ip)
+						return added, fmt.Errorf("địa chỉ IPv6 %s bị trùng (DAD Duplicate) trong mạng LAN", pr.ip)
+					}
+				}
+				next = append(next, pr)
+			}
+			remaining = next
+			if len(remaining) == 0 {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return added, ctx.Err()
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+
+		if end < len(ips) {
+			select {
+			case <-ctx.Done():
+				return added, ctx.Err()
+			case <-time.After(winBatchAddPace):
+			}
+		}
+	}
+	return added, nil
+}
+
+// DelIPBatch deletes multiple managed IPv6 addresses from the Windows NIC in paced chunks.
+func (d *WindowsNetDriver) DelIPBatch(ctx context.Context, ips []netip.Addr) error {
+	if len(ips) == 0 {
+		return nil
+	}
+	base := d.Info().IPv6Base
+	var firstErr error
+	for start := 0; start < len(ips); start += winBatchDelChunk {
+		if err := ctx.Err(); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			return firstErr
+		}
+		end := start + winBatchDelChunk
+		if end > len(ips) {
+			end = len(ips)
+		}
+		for _, rawIP := range ips[start:end] {
+			ip := rawIP.Unmap()
+			if !ip.Is6() || (base.IsValid() && ip == base) {
+				continue
+			}
+			if err := d.DelIP(ip); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if end < len(ips) {
+			select {
+			case <-ctx.Done():
+				if firstErr == nil {
+					firstErr = ctx.Err()
+				}
+				return firstErr
+			case <-time.After(winBatchDelPace):
+			}
+		}
+	}
+	return firstErr
+}
+
 // DelIP removes a managed IPv6 address from the Windows NIC.
 func (d *WindowsNetDriver) DelIP(ip netip.Addr) error {
 	ip = ip.Unmap()
