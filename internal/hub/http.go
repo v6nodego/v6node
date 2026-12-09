@@ -604,12 +604,16 @@ func (s *Service) Handler() http.Handler {
 			Search:         r.URL.Query().Get("q"),
 			IncludeSecrets: p.canReadSecrets(),
 		}
+		var (
+			list []model.HubMirrorProxy
+			err  error
+		)
 		if node.NodeKind == model.NodeKindExit {
-			qf.RelayExitNodeID = node.ID
+			list, err = s.ListProxiesForExitNode(r.Context(), node, qf)
 		} else {
 			qf.NodeIDs = []string{node.ID}
+			list, err = s.repo.QueryFleetProxies(r.Context(), qf)
 		}
-		list, err := s.repo.QueryFleetProxies(r.Context(), qf)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return

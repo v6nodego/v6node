@@ -1329,6 +1329,7 @@ func (r *HubRepo) CleanupSnapshotStaging(ctx context.Context, syncID string) {
 // ProxyQueryFilter filters Fleet Mirror proxy queries.
 type ProxyQueryFilter struct {
 	NodeIDs         []string
+	Backend         string
 	RelayExitNodeID string
 	Protocol        string
 	Family          string
@@ -1350,6 +1351,10 @@ func (r *HubRepo) QueryFleetProxies(ctx context.Context, f ProxyQueryFilter) ([]
 			args = append(args, id)
 		}
 		where = append(where, "p.node_id IN ("+strings.Join(ph, ",")+")")
+	}
+	if f.Backend != "" {
+		where = append(where, "p.backend = ?")
+		args = append(args, f.Backend)
 	}
 	if f.RelayExitNodeID != "" {
 		where = append(where, "p.relay_exit_node_id = ?")

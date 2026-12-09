@@ -622,6 +622,23 @@ func TestHubRelayMultiStrategyFailoverAndMaxConnsE2E(t *testing.T) {
 		t.Fatalf("expected active exit to be exit2 (%s), got %+v", exit2ID, rtInfo)
 	}
 
+	// Quick Rotate Link on switch_exit port cycles back from exit2 -> exit1 without requiring Hub auth!
+	respQL, rawQL := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+relayEnr.NodeID+"/proxies/"+fmt.Sprint(portFailover)+"/rotate-link", "", sessCookie, csrf, nil)
+	if respQL.StatusCode != http.StatusCreated {
+		t.Fatalf("issue quick rotate link on switch_exit port failed: %d %s", respQL.StatusCode, string(rawQL))
+	}
+	var ql struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(rawQL, &ql)
+	respQR, rawQR := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/r/"+ql.Token, "", nil, "", nil)
+	if respQR.StatusCode != http.StatusOK || !strings.Contains(string(rawQR), `"ok":true`) || !strings.Contains(string(rawQR), "win-fpt-1") {
+		t.Fatalf("expected quick rotate link to switch back to exit:win-fpt-1, got %d %s", respQR.StatusCode, string(rawQR))
+	}
+	if rtInfo := relayAgent.Router().PortRuntimeStatus(portFailover); rtInfo.ActiveExitNodeID != exit1ID {
+		t.Fatalf("expected active exit to cycle back to exit1 (%s), got %+v", exit1ID, rtInfo)
+	}
+
 	// 7. Create a pure Dynamic Tag-Pool Port (no fixed exit_node_id, round_robin over tag "vn")
 	respTag, rawTag := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+relayEnr.NodeID+"/relay/proxies", "", sessCookie, csrf, model.CreateRelayProxyRequest{
 		Count:          1,
@@ -641,6 +658,20 @@ func TestHubRelayMultiStrategyFailoverAndMaxConnsE2E(t *testing.T) {
 	portTag := mutTag.Proxies[0].Port
 	if r := dialRelayHTTP(portTag, mutTag.Proxies[0].Username, "pass123", targetSrv.URL+"/tag-rr"); !strings.Contains(r, "200 OK") {
 		t.Fatalf("expected 200 OK on dynamic tag-pool port, got: %s", r)
+	}
+
+	// Verify Exit2 detail view lists BOTH explicit backup port (portFailover) AND tag-matched pool port (portTag),
+	// while NOT listing portPinned (which is pinned solely to exit1)!
+	_, rawExit2Proxies := doJSON(t, cli, http.MethodGet, ts.URL+"/api/v1/nodes/"+exit2ID+"/proxies", "", sessCookie, "", nil)
+	var exit2Proxies []model.HubMirrorProxy
+	_ = json.Unmarshal(rawExit2Proxies, &exit2Proxies)
+	exit2PortSet := map[int]bool{}
+	for _, p := range exit2Proxies {
+		exit2PortSet[p.Port] = true
+	}
+	if !exit2PortSet[portFailover] || !exit2PortSet[portTag] || exit2PortSet[portPinned] {
+		t.Fatalf("unexpected Exit2 proxy listing (want portFailover=%d & portTag=%d, not portPinned=%d): %+v",
+			portFailover, portTag, portPinned, exit2PortSet)
 	}
 
 	// 8. Live PATCH strategy on portPinned -> upgrade to failover [exit1, exit2], then KILL BOTH exit1 AND Hub!
@@ -672,4 +703,178 @@ func TestHubRelayMultiStrategyFailoverAndMaxConnsE2E(t *testing.T) {
 	if rtInfo := relayAgent.Router().PortRuntimeStatus(portPinned); rtInfo.RelayState != model.RelayStateFailover || rtInfo.ActiveExitNodeID != exit2ID {
 		t.Fatalf("expected portPinned in failover state on exit2, got %+v", rtInfo)
 	}
+}
+
+func TestHubRelayPendingCleanupOnOfflineExitE2E(t *testing.T) {
+	t.Setenv("V6NODE_ALLOW_LOOPBACK_TEST", "1")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	hubDir := t.TempDir()
+	hubSvc, err := hub.NewService(hub.Config{
+		DataDir:       hubDir,
+		MasterKeyPath: filepath.Join(hubDir, "master.key"),
+		AdminUser:     "admin",
+		AdminPass:     "AdminRelay123!",
+	})
+	if err != nil {
+		t.Fatalf("NewService hub: %v", err)
+	}
+	defer hubSvc.Close()
+
+	ts := httptest.NewServer(hubSvc.Handler())
+	defer ts.Close()
+	cli := ts.Client()
+
+	resp, raw := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/auth/login", "", nil, "", map[string]string{
+		"username": "admin", "password": "AdminRelay123!",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("login failed: %d %s", resp.StatusCode, string(raw))
+	}
+	var sessCookie *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == "v6node_session" {
+			sessCookie = c
+		}
+	}
+	var loginBody struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	_ = json.Unmarshal(raw, &loginBody)
+	csrf := loginBody.CSRFToken
+
+	waitCond := func(desc string, cond func() bool) {
+		t.Helper()
+		for dl := time.Now().Add(8 * time.Second); time.Now().Before(dl); {
+			if cond() {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for: %s", desc)
+	}
+
+	// 1. Start Relay + Exit (using persistent exitDataDir so we can stop & reboot Exit cleanly)
+	_, rawRT := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/enroll-token", "", sessCookie, csrf, map[string]any{
+		"name":        "relay-cleanup-01",
+		"node_kind":   "relay",
+		"port_start":  54000,
+		"max_proxies": 10,
+	})
+	var relayTok struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(rawRT, &relayTok)
+
+	relayAgent, err := agent.NewRelayService(ctx, agent.RelayConfig{
+		DataDir:          t.TempDir(),
+		ListenHost:       "127.0.0.1",
+		PortStart:        54000,
+		MaxProxies:       10,
+		RelayListenAddr:  "127.0.0.1:0",
+		IPv4Public:       "127.0.0.1",
+		AllowInsecureHub: true,
+	})
+	if err != nil {
+		t.Fatalf("NewRelayService: %v", err)
+	}
+	defer relayAgent.Close()
+	if err := relayAgent.Start(ctx); err != nil {
+		t.Fatalf("relayAgent.Start: %v", err)
+	}
+	relayEnr, err := relayAgent.Enroll(ctx, ts.URL, relayTok.Token)
+	if err != nil {
+		t.Fatalf("relayAgent.Enroll: %v", err)
+	}
+	waitCond("relay online", func() bool { return hubSvc.Broker().IsOnline(relayEnr.NodeID) })
+
+	_, rawET := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/enroll-token", "", sessCookie, csrf, map[string]any{
+		"name":          "exit-cleanup-01",
+		"node_kind":     "exit",
+		"relay_node_id": relayEnr.NodeID,
+	})
+	var exitTok struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(rawET, &exitTok)
+
+	exitDataDir := t.TempDir()
+	exitAgent, err := agent.NewExitService(ctx, agent.ExitConfig{
+		DataDir:          exitDataDir,
+		DriverMode:       model.DriverMock,
+		IPv6Subnet:       "2001:db8:dead::/64",
+		TransportMode:    relaytunnel.TransportAuto,
+		AllowInsecureHub: true,
+	})
+	if err != nil {
+		t.Fatalf("NewExitService: %v", err)
+	}
+	if err := exitAgent.Start(ctx); err != nil {
+		t.Fatalf("exitAgent.Start: %v", err)
+	}
+	exitEnr, err := exitAgent.Enroll(ctx, ts.URL, exitTok.Token)
+	if err != nil {
+		t.Fatalf("exitAgent.Enroll: %v", err)
+	}
+	waitCond("exit online at Hub & Relay", func() bool {
+		return hubSvc.Broker().IsOnline(exitEnr.NodeID) && relayAgent.RelayServer().ExitStatus(exitEnr.NodeID).Connected
+	})
+
+	// 2. Create 1 IPv6 Relay proxy -> allocates unique IPv6 slot on Exit
+	respCr, rawCr := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+relayEnr.NodeID+"/relay/proxies", "", sessCookie, csrf, model.CreateRelayProxyRequest{
+		ExitNodeID:     exitEnr.NodeID,
+		Count:          1,
+		Protocol:       model.ProtoMixed,
+		UsernamePrefix: "cln",
+		SamePassword:   "pass123",
+		EgressMode:     "64",
+	})
+	if respCr.StatusCode != http.StatusCreated {
+		t.Fatalf("create relay proxy failed: %d %s", respCr.StatusCode, string(rawCr))
+	}
+	var mut model.MutationResponse
+	_ = json.Unmarshal(rawCr, &mut)
+	createdPort := mut.Proxies[0].Port
+	allocatedIP := netip.MustParseAddr(mut.Proxies[0].EgressIP)
+
+	// 3. Shut down Exit Node so it is offline when the Relay port is deleted
+	_ = exitAgent.Close()
+	waitCond("exit offline at Hub", func() bool { return !hubSvc.Broker().IsOnline(exitEnr.NodeID) })
+
+	// 4. Delete the Relay port while Exit is offline -> Hub queues exit_pending_cleanups!
+	respDel, rawDel := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+relayEnr.NodeID+"/proxies/delete", "", sessCookie, csrf, map[string]any{
+		"ports": []int{createdPort},
+	})
+	if respDel.StatusCode != http.StatusOK {
+		t.Fatalf("delete relay port while exit offline failed: %d %s", respDel.StatusCode, string(rawDel))
+	}
+
+	// 5. Reboot Exit Node from the same exitDataDir -> boot reconciles persisted slot onto NIC, then Hub flushes pending cleanup!
+	exitRebooted, err := agent.NewExitService(ctx, agent.ExitConfig{
+		DataDir:          exitDataDir,
+		DriverMode:       model.DriverMock,
+		IPv6Subnet:       "2001:db8:dead::/64",
+		TransportMode:    relaytunnel.TransportAuto,
+		AllowInsecureHub: true,
+	})
+	if err != nil {
+		t.Fatalf("NewExitService reboot: %v", err)
+	}
+	defer exitRebooted.Close()
+	if err := exitRebooted.Start(ctx); err != nil {
+		t.Fatalf("exitRebooted.Start: %v", err)
+	}
+
+	mockDrvReboot := exitRebooted.Driver().(*netmgr.MockNetDriver)
+	waitCond("pending cleanup removes stale slot & IPv6 on rebooted Exit", func() bool {
+		if !hubSvc.Broker().IsOnline(exitEnr.NodeID) {
+			return false
+		}
+		var slots []model.ExitSlot
+		if _, err := hubSvc.CallNodeJSON(ctx, exitEnr.NodeID, http.MethodGet, "/agent/v1/exit/slots", nil, &slots); err != nil {
+			return false
+		}
+		return len(slots) == 0 && !mockDrvReboot.HasIP(allocatedIP)
+	})
 }

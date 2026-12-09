@@ -2061,8 +2061,13 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                       {isExit ? (
                         <div>
                           <div>{p.node_ipv4 || p.node_fqdn || '—'}:{p.port}</div>
-                          <div className="text-[10px] font-sans font-normal text-cyan-300">
-                            qua {p.node_name || p.node_id}
+                          <div className="text-[10px] font-sans font-normal text-cyan-300 flex flex-wrap items-center gap-1">
+                            <span>qua {p.node_name || p.node_id}</span>
+                            {p.relay_exit_node_id !== node.id && (
+                              <span className="rounded bg-amber-500/15 border border-amber-500/30 px-1 py-0.2 text-[9px] font-semibold text-amber-300">
+                                {p.active_exit_node_id === node.id ? 'đang chạy (pool)' : 'dự phòng / pool'}
+                              </span>
+                            )}
                           </div>
                         </div>
                       ) : (

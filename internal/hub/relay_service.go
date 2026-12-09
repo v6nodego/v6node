@@ -809,6 +809,76 @@ func (s *Service) HandleExitSlotSyncPush(ctx context.Context, exitNodeID string,
 	}
 }
 
+// ListProxiesForExitNode returns all Relay proxies that can route through exitNode:
+// primary Exit (relay_exit_node_id), explicit pool (relay_exit_pool), all_attached on an attached Relay,
+// or tag-filtered pools matching exitNode.Tags on an attached Relay.
+func (s *Service) ListProxiesForExitNode(ctx context.Context, exitNode *model.HubNode, qf db.ProxyQueryFilter) ([]model.HubMirrorProxy, error) {
+	if exitNode == nil {
+		return []model.HubMirrorProxy{}, nil
+	}
+	atts, err := s.repo.ListRelayAttachments(ctx, "", exitNode.ID)
+	if err != nil {
+		return nil, err
+	}
+	attachedRelays := make(map[string]bool, len(atts))
+	for _, a := range atts {
+		attachedRelays[a.RelayNodeID] = true
+	}
+
+	exitTags := make(map[string]struct{}, len(exitNode.Tags))
+	for _, t := range exitNode.Tags {
+		if t = strings.ToLower(strings.TrimSpace(t)); t != "" {
+			exitTags[t] = struct{}{}
+		}
+	}
+
+	qf.NodeIDs = nil
+	qf.RelayExitNodeID = ""
+	qf.Backend = model.BackendRelay
+	allRelayProxies, err := s.repo.QueryFleetProxies(ctx, qf)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]model.HubMirrorProxy, 0, len(allRelayProxies))
+	for _, m := range allRelayProxies {
+		if m.RelayExitNodeID == exitNode.ID {
+			out = append(out, m)
+			continue
+		}
+		strategy := normalizeHubRelayStrategy(m.RelayStrategy)
+		if strategy == model.RelayStrategyPinned {
+			continue
+		}
+		scope := normalizeHubRelayPoolScope(m.RelayPoolScope)
+		switch scope {
+		case model.RelayPoolAllAttached:
+			if attachedRelays[m.NodeID] {
+				out = append(out, m)
+			}
+		case model.RelayPoolTag:
+			if !attachedRelays[m.NodeID] || len(exitTags) == 0 {
+				continue
+			}
+			matched := false
+			for _, ft := range m.RelayTagFilter {
+				if _, ok := exitTags[strings.ToLower(strings.TrimSpace(ft))]; ok {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				out = append(out, m)
+			}
+		default: // explicit
+			if containsStr(m.RelayExitPool, exitNode.ID) {
+				out = append(out, m)
+			}
+		}
+	}
+	return out, nil
+}
+
 // ProbeExitCapabilities triggers an on-demand ProbeIPv6Multi check on a NAT Exit Node and persists the result.
 func (s *Service) ProbeExitCapabilities(ctx context.Context, exitNodeID string) (*netmgr.ExitCapabilities, int, error) {
 	node, err := s.repo.GetNode(ctx, exitNodeID)

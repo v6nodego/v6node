@@ -1122,7 +1122,7 @@ func cmdUpdate(args []string) error {
 			restarted++
 		}
 		if restarted == 0 {
-			fmt.Println("ℹ️  Không phát hiện v6node.service hoặc v6node-vpn.service đang cài trên máy.")
+			fmt.Println("ℹ️  Không phát hiện dịch vụ v6node nào (v6node / v6node-vpn / v6node-relay / v6node-exit) đang cài trên máy.")
 		}
 	}
 

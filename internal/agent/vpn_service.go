@@ -161,8 +161,10 @@ type VPNService struct {
 	expressCatalog   *expressvpn.Catalog
 	zoogCatalog      *zoogvpn.Catalog
 	surfsharkCatalog *surfshark.Catalog
-	startQueue       *vpnbackend.StartQueue
+	startQueue     *vpnbackend.StartQueue
+	singBoxMu      sync.Mutex
 	singBoxVersion string
+	singBoxErr     error
 	memAvailFn     func() int64
 
 	keyMu     sync.RWMutex
@@ -254,14 +256,20 @@ func NewVPNService(ctx context.Context, cfg VPNConfig) (*VPNService, error) {
 		return nil, fmt.Errorf("create vpn data dir: %w", err)
 	}
 
-	// Verify pinned sing-box 1.14.x binary unless mocked/explicitly skipped (H2)
+	// Check pinned sing-box 1.14.x binary if present; missing sing-box is non-fatal at boot so
+	// pure-Go in-process Cloudflare WARP and MicroWARP Sidecar run cleanly with zero sing-box installed!
 	sbVer := "mock-1.14.2"
+	var sbErr error
 	if cfg.ProcessRunner == nil && !cfg.SkipVersionCheck {
 		v, err := vpnbackend.VerifySingBoxVersion(ctx, cfg.SingBoxBin)
 		if err != nil {
-			return nil, err
+			sbVer = "in-process-only"
+			sbErr = err
+			cfg.Logger.Warn("sing-box 1.14.x not found; running VPN node in WARP/MicroWARP-only mode (install sing-box 1.14.2 to enable other VPN providers)",
+				"bin", cfg.SingBoxBin, "err", err)
+		} else {
+			sbVer = v
 		}
-		sbVer = v
 	}
 
 	repo, err := db.OpenNodeRepo(filepath.Join(cfg.DataDir, "node.db"))
@@ -368,8 +376,9 @@ func NewVPNService(ctx context.Context, cfg VPNConfig) (*VPNService, error) {
 		expressCatalog:   expressCat,
 		zoogCatalog:      zoogCat,
 		surfsharkCatalog: surfCat,
-		startQueue:       sq,
+		startQueue:     sq,
 		singBoxVersion: sbVer,
+		singBoxErr:     sbErr,
 		memAvailFn:     memFn,
 		pubKey:         pub,
 		privKey:        priv,
@@ -389,6 +398,33 @@ func NewVPNService(ctx context.Context, cfg VPNConfig) (*VPNService, error) {
 	// wake sing-box automatically and wait until verified online (zero VPS IP leak!).
 	s.engine.SetUpstreamWaker(s.WakePortAndWait)
 	return s, nil
+}
+
+func (s *VPNService) getSingBoxVersion() string {
+	s.singBoxMu.Lock()
+	defer s.singBoxMu.Unlock()
+	return s.singBoxVersion
+}
+
+// ensureSingBoxReady verifies that pinned sing-box 1.14.x is available before starting
+// any non-WARP/MicroWARP VPN provider. Re-checks lazily if sing-box was missing at boot.
+func (s *VPNService) ensureSingBoxReady(ctx context.Context) error {
+	if s.cfg.ProcessRunner != nil || s.cfg.SkipVersionCheck {
+		return nil
+	}
+	s.singBoxMu.Lock()
+	defer s.singBoxMu.Unlock()
+	if s.singBoxErr == nil {
+		return nil
+	}
+	v, err := vpnbackend.VerifySingBoxVersion(ctx, s.cfg.SingBoxBin)
+	if err != nil {
+		s.singBoxErr = err
+		return fmt.Errorf("provider VPN này cần sing-box 1.14.x (chỉ Cloudflare WARP Native và MicroWARP chạy không cần sing-box): %w", err)
+	}
+	s.singBoxVersion = v
+	s.singBoxErr = nil
+	return nil
 }
 
 // Start restores persisted VPN proxies via StartQueue, starts scheduler, and connects to Hub if enrolled.
@@ -611,7 +647,7 @@ func (s *VPNService) Status(ctx context.Context) model.NodeStatus {
 		HostID:          s.machineID,
 		Name:            name,
 		Driver:          "sing-box",
-		SingBoxVersion:  s.singBoxVersion,
+		SingBoxVersion:  s.getSingBoxVersion(),
 		Iface:           "userspace",
 		IPv4LAN:         ipv4LAN,
 		IPv4Public:      ipv4Pub,
@@ -928,6 +964,11 @@ func (s *VPNService) CreateVPNProxies(ctx context.Context, req model.CreateVPNPr
 			}
 		} else if isAutoWARP && p.Enabled && p.VPNProvider == model.VPNProviderWARP && p.VPNServerIP != "" {
 			usedServers[p.VPNServerIP] = true
+		}
+	}
+	if !isLocalManaged && lease != nil && lease.Provider != model.VPNProviderWARP && lease.Provider != model.VPNProviderMicroWARP {
+		if err := s.ensureSingBoxReady(ctx); err != nil {
+			return nil, err
 		}
 	}
 	if !isLocalManaged && usedSeats+count > lease.SeatBudget {
@@ -1831,6 +1872,9 @@ func (s *VPNService) startAndVerifySlot(ctx context.Context, p model.Proxy, leas
 			}
 		}
 	default:
+		if err := s.ensureSingBoxReady(ctx); err != nil {
+			return nil, vpnbackend.ProbeResult{}, false, err
+		}
 		host, lport, lerr := vpnbackend.LoopbackForSlot(p.Port, green)
 		if lerr != nil {
 			return nil, vpnbackend.ProbeResult{}, false, lerr
@@ -3256,7 +3300,7 @@ func (s *VPNService) Enroll(ctx context.Context, hubURL, token string) (*model.E
 		IPv4Public:     st.IPv4Public,
 		IPv4LAN:        st.IPv4LAN,
 		Driver:         st.Driver,
-		SingBoxVersion: s.singBoxVersion,
+		SingBoxVersion: s.getSingBoxVersion(),
 		Iface:          st.Iface,
 		PortStart:      st.PortStart,
 		MaxProxies:     st.MaxProxies,
