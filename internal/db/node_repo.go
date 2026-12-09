@@ -971,6 +971,13 @@ func (r *NodeRepo) UpsertLocalVPNLease(ctx context.Context, l model.VPNAccountLe
 	return err
 }
 
+// DeleteLocalVPNLease removes a standalone node-owned lease (owner='node'),
+// such as a per-port auto-warp:<port> credential record when its proxy is deleted.
+func (r *NodeRepo) DeleteLocalVPNLease(ctx context.Context, leaseID string) error {
+	_, err := r.db.ExecContext(ctx, `DELETE FROM vpn_leases WHERE id = ? AND owner = 'node'`, leaseID)
+	return err
+}
+
 // ListVPNLeases returns all persisted VPN leases on this node (with decrypted DerivedSecretJSON when cipher is set).
 func (r *NodeRepo) ListVPNLeases(ctx context.Context) ([]model.VPNAccountLease, error) {
 	rows, err := r.db.QueryContext(ctx, `

@@ -1844,3 +1844,258 @@ func (p *fakeDirectProc) Stop() error {
 	p.stopOnce.Do(func() { close(p.done) })
 	return nil
 }
+
+// TestHubAutoWARPNoLeaseE2E verifies 1-click Auto Cloudflare WARP Free (Plan 007):
+//   - Zero Hub VPN accounts and zero Hub leases required.
+//   - Bulk creating 2 ports allocates 2 independent per-port node-owned leases ("auto-warp:<port>")
+//     with distinct Cloudflare WARP device_id/client_id credentials and 0 sing-box child processes.
+//   - Hub lease sync (empty snapshot) preserves node-owned auto-warp leases.
+//   - Deleting one port cleans up its local auto-warp lease without affecting the sibling port.
+func TestHubAutoWARPNoLeaseE2E(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 1. Mock Cloudflare WARP registration API (each device registration gets a distinct client_id)
+	var warpRegCalls atomic.Int32
+	warpMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/reg" {
+			n := warpRegCalls.Add(1)
+			clientID := base64.StdEncoding.EncodeToString([]byte{9, 8, byte(n)})
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":    fmt.Sprintf("auto-dev-%d", n),
+				"token": fmt.Sprintf("auto-tok-%d", n),
+				"account": map[string]any{
+					"id":           fmt.Sprintf("auto-acc-%d", n),
+					"account_type": "free",
+				},
+				"config": map[string]any{
+					"client_id": clientID,
+					"interface": map[string]any{
+						"addresses": map[string]any{
+							"v4": "172.16.0.2",
+						},
+					},
+					"peers": []map[string]any{
+						{
+							"public_key": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+							"endpoint":   map[string]any{"v4": "162.159.192.1:2408"},
+						},
+					},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer warpMock.Close()
+
+	// 2. Boot Hub + VPN Agent (NO VPN accounts, NO Hub leases!)
+	hubDir := t.TempDir()
+	hubSvc, err := hub.NewService(hub.Config{
+		DataDir:       hubDir,
+		MasterKeyPath: filepath.Join(hubDir, "master.key"),
+		AdminUser:     "admin",
+		AdminPass:     "AdminAutoWARP123!",
+	})
+	if err != nil {
+		t.Fatalf("NewService hub: %v", err)
+	}
+	defer hubSvc.Close()
+
+	ts := httptest.NewServer(hubSvc.Handler())
+	defer ts.Close()
+	cli := ts.Client()
+
+	resp, raw := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/auth/login", "", nil, "", map[string]string{
+		"username": "admin", "password": "AdminAutoWARP123!",
+	})
+	var sessCookie *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == "v6node_session" {
+			sessCookie = c
+		}
+	}
+	var loginBody struct{ CSRFToken string `json:"csrf_token"` }
+	_ = json.Unmarshal(raw, &loginBody)
+	csrf := loginBody.CSRFToken
+
+	_, rawTok := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/enroll-token", "", sessCookie, csrf, map[string]any{
+		"name": "vps-autowarp-01", "node_kind": "vpn", "port_start": 61920, "max_proxies": 10,
+	})
+	var tokResp struct{ Token string `json:"token"` }
+	_ = json.Unmarshal(rawTok, &tokResp)
+
+	runner := &fakeSingBoxRunner{serverToExitIP: map[string]string{}}
+	var (
+		seenMu        sync.Mutex
+		seenClientIDs = make(map[string]bool)
+		exitCounter   atomic.Int32
+	)
+	warpStarter := func(_ context.Context, cfg warp.NativeTunnelConfig) (vpnbackend.TunnelProcess, *proxyengine.UpstreamTarget, error) {
+		if cfg.Secret == nil || cfg.Secret.ClientID == "" || len(cfg.Secret.Reserved) != 3 {
+			return nil, nil, fmt.Errorf("missing auto-registered WARP secret")
+		}
+		seenMu.Lock()
+		seenClientIDs[cfg.Secret.ClientID] = true
+		seenMu.Unlock()
+
+		n := exitCounter.Add(1)
+		exitIP := fmt.Sprintf("104.28.150.%d", 19+n)
+		doneCh := make(chan error, 1)
+		var stopOnce sync.Once
+		proc := &fakeDirectProc{done: doneCh, stopOnce: &stopOnce}
+		up := &proxyengine.UpstreamTarget{
+			DialContext: func(_ context.Context, host string, _ int) (net.Conn, error) {
+				c1, c2 := net.Pipe()
+				go func() {
+					defer c2.Close()
+					req, rerr := http.ReadRequest(bufio.NewReader(c2))
+					if rerr != nil {
+						return
+					}
+					_ = req.Body.Close()
+					if strings.Contains(req.URL.Path, "generate_204") {
+						_, _ = io.WriteString(c2, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+						return
+					}
+					body := fmt.Sprintf(`{"ip":%q,"country_iso":"CF","host":%q,"cid":%q}`, exitIP, host, cfg.Secret.ClientID)
+					_, _ = fmt.Fprintf(c2, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+				}()
+				return c1, nil
+			},
+		}
+		return proc, up, nil
+	}
+
+	prober := vpnbackend.NewProber(proxyengine.NewSSRFGuard(true))
+	prober.Connectivity = "http://connectivity.example.com/generate_204"
+	prober.FallbackEchos = []string{"http://ipify.example.com/json"}
+
+	vpnDir := t.TempDir()
+	vpnAgent, err := agent.NewVPNService(ctx, agent.VPNConfig{
+		DataDir:           vpnDir,
+		ListenHost:        "127.0.0.1",
+		PortStart:         61920,
+		MaxProxies:        10,
+		GraceDrainSec:     1,
+		ProcessRunner:     runner,
+		WARPNativeStarter: warpStarter,
+		WARPAPIBase:       warpMock.URL,
+		WARPRegInterval:   -1, // disable pacing sleep in test
+		Prober:            prober,
+		StartQueue:        vpnbackend.NewStartQueue(4, 0, 0),
+		HealthInterval:    5 * time.Second,
+		StartupTimeout:    5 * time.Second,
+		MemAvailFn:        func() int64 { return 512 },
+		SkipVersionCheck:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewVPNService: %v", err)
+	}
+	defer vpnAgent.Close()
+	if err := vpnAgent.Start(ctx); err != nil {
+		t.Fatalf("start vpn: %v", err)
+	}
+	enr, err := vpnAgent.Enroll(ctx, ts.URL, tokResp.Token)
+	if err != nil {
+		t.Fatalf("enroll vpn: %v", err)
+	}
+	for dl := time.Now().Add(4 * time.Second); time.Now().Before(dl) && !hubSvc.Broker().IsOnline(enr.NodeID); {
+		time.Sleep(40 * time.Millisecond)
+	}
+
+	// 3. Create 2 Auto-WARP proxies directly with ZERO Hub VPN accounts / leases!
+	respCr, rawCr := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+enr.NodeID+"/vpn/proxies", "", sessCookie, csrf, model.CreateVPNProxyRequest{
+		AutoWARP: true,
+		Count:    2,
+		Protocol: model.ProtoMixed,
+		Username: "aw",
+		Password: "awpass",
+	})
+	if respCr.StatusCode != http.StatusCreated {
+		t.Fatalf("create auto-warp proxies failed: %d %s", respCr.StatusCode, string(rawCr))
+	}
+
+	// 4. Wait for BOTH ports 61920 and 61921 to auto-register and come online
+	var found map[int]model.HubMirrorProxy
+	for dl := time.Now().Add(6 * time.Second); time.Now().Before(dl); {
+		_, prRaw := doJSON(t, cli, http.MethodGet, ts.URL+"/api/v1/nodes/"+enr.NodeID+"/proxies", "", sessCookie, "", nil)
+		var list []model.HubMirrorProxy
+		_ = json.Unmarshal(prRaw, &list)
+		found = make(map[int]model.HubMirrorProxy)
+		for _, p := range list {
+			if p.VPNState == model.VPNStateOnline && strings.HasPrefix(p.ExitIP, "104.28.150.") {
+				found[p.Port] = p
+			}
+		}
+		if len(found) == 2 {
+			break
+		}
+		time.Sleep(60 * time.Millisecond)
+	}
+	if len(found) != 2 {
+		t.Fatalf("expected both auto-warp ports (61920, 61921) online, got: %+v", found)
+	}
+	if found[61920].VPNLeaseID != "auto-warp:61920" || found[61921].VPNLeaseID != "auto-warp:61921" {
+		t.Fatalf("unexpected auto-warp lease IDs: %s, %s", found[61920].VPNLeaseID, found[61921].VPNLeaseID)
+	}
+
+	// Verify 2 distinct WARP devices were registered (1 independent device per port) & 0 sing-box processes spawned!
+	if warpRegCalls.Load() != 2 {
+		t.Fatalf("expected 2 independent WARP registrations (1 per port), got %d", warpRegCalls.Load())
+	}
+	seenMu.Lock()
+	distinctCIDs := len(seenClientIDs)
+	seenMu.Unlock()
+	if distinctCIDs != 2 {
+		t.Fatalf("expected 2 distinct WARP client_ids across 2 ports, got %d", distinctCIDs)
+	}
+	if _, _, sbStarts := runner.Stats(); sbStarts != 0 {
+		t.Fatalf("expected 0 sing-box processes for auto-warp, got %d", sbStarts)
+	}
+
+	// 5. Verify Hub lease sync with empty Hub leases NEVER revokes node-owned auto-warp ports!
+	if err := vpnAgent.SyncHubLeases(ctx, nil); err != nil {
+		t.Fatalf("SyncHubLeases(nil): %v", err)
+	}
+
+	// Verify real HTTP traffic still flows through port 61921 after empty Hub lease sync!
+	c, err := net.DialTimeout("tcp4", "127.0.0.1:61921", 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial auto-warp port 61921: %v", err)
+	}
+	authHdr := base64.StdEncoding.EncodeToString([]byte("aw61921:awpass"))
+	_, _ = fmt.Fprintf(c, "GET http://autowarp-check.example.com/ok HTTP/1.1\r\nHost: autowarp-check.example.com\r\nProxy-Authorization: Basic %s\r\nConnection: close\r\n\r\n", authHdr)
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	respBytes, _ := io.ReadAll(c)
+	_ = c.Close()
+	if !strings.Contains(string(respBytes), "104.28.150.") || !strings.Contains(string(respBytes), `"host":"autowarp-check.example.com"`) {
+		t.Fatalf("expected tunneled auto-warp response on port 61921, got: %s", string(respBytes))
+	}
+
+	// 6. Delete port 61920 -> verify auto-warp:61920 local lease is cleaned up while auto-warp:61921 remains!
+	respDel, rawDel := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+enr.NodeID+"/proxies/delete", "", sessCookie, csrf, map[string]any{
+		"ports": []int{61920},
+		"force": true,
+	})
+	if respDel.StatusCode != http.StatusOK {
+		t.Fatalf("delete auto-warp port 61920 failed: %d %s", respDel.StatusCode, string(rawDel))
+	}
+	var leasesAfter []model.VPNAccountLease
+	if _, err := hubSvc.CallNodeJSON(ctx, enr.NodeID, http.MethodGet, "/agent/v1/vpn/leases", nil, &leasesAfter); err != nil {
+		t.Fatalf("GET /agent/v1/vpn/leases: %v", err)
+	}
+	has61920, has61921 := false, false
+	for _, l := range leasesAfter {
+		if l.ID == "auto-warp:61920" {
+			has61920 = true
+		}
+		if l.ID == "auto-warp:61921" {
+			has61921 = true
+		}
+	}
+	if has61920 || !has61921 {
+		t.Fatalf("expected auto-warp:61920 deleted and auto-warp:61921 retained, got leases=%+v", leasesAfter)
+	}
+}

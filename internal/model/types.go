@@ -75,6 +75,11 @@ const (
 	VPNProviderSurfshark  = "surfshark"
 	VPNProviderWARP       = "warp"
 	VPNProviderMicroWARP  = "microwarp"
+
+	// AutoWARPLeasePrefix identifies node-owned per-port auto-registered Cloudflare WARP leases
+	// stored encrypted in node.db (owner='node') without requiring a Hub VPN account or lease.
+	AutoWARPLeasePrefix   = "auto-warp:"
+	AutoWARPLeaseSentinel = "auto-warp"
 )
 
 // VPN rotation strategies (per-port).
@@ -785,8 +790,10 @@ type CreateVPNProxyRequest struct {
 	Protocol       string   `json:"protocol,omitempty"`
 	Username       string   `json:"username,omitempty"`
 	Password       string   `json:"password,omitempty"`
-	LeaseID        string   `json:"lease_id"`
-	LocationKey    string   `json:"location_key"`
+	LeaseID           string   `json:"lease_id,omitempty"`
+	AutoWARP          bool     `json:"auto_warp,omitempty"`
+	WARPEndpoint      string   `json:"warp_endpoint,omitempty"`
+	LocationKey       string   `json:"location_key,omitempty"`
 	ServerIP          string   `json:"server_ip,omitempty"`
 	AutoRotateMin     *int     `json:"auto_rotate_min,omitempty"`
 	IdleDisconnectMin *int     `json:"idle_disconnect_min,omitempty"`

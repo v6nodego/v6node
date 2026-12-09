@@ -82,6 +82,8 @@ type VPNConfig struct {
 	// Optional dependency overrides (mainly for tests & mock dev mode).
 	ProcessRunner     vpnbackend.ProcessRunner
 	WARPNativeStarter func(ctx context.Context, cfg warp.NativeTunnelConfig) (vpnbackend.TunnelProcess, *proxyengine.UpstreamTarget, error)
+	WARPAPIBase       string        // optional override for Cloudflare WARP registration API (tests)
+	WARPRegInterval   time.Duration // pacing between bulk auto-WARP registrations; 0 defaults to 800ms, <0 disables pacing
 	Prober            *vpnbackend.Prober
 	NordCatalog       *nordvpn.Catalog
 	HMACatalog        *hma.Catalog
@@ -181,6 +183,10 @@ type VPNService struct {
 	runtimes      map[int]*vpnPortRuntime
 	drainingSlots map[string]*runningVPNSlot // live old sing-box processes draining after Blue/Green swap
 
+	warpRegMu      sync.Mutex
+	lastWARPReg    time.Time
+	warpHTTPClient *http.Client
+
 	tunnelMu     sync.RWMutex
 	tunnelCli    *tunnel.AgentClient
 	tunnelCancel context.CancelFunc
@@ -234,6 +240,9 @@ func NewVPNService(ctx context.Context, cfg VPNConfig) (*VPNService, error) {
 	}
 	if cfg.StartupTimeout <= 0 {
 		cfg.StartupTimeout = 20 * time.Second
+	}
+	if cfg.WARPRegInterval == 0 {
+		cfg.WARPRegInterval = 800 * time.Millisecond
 	}
 	if cfg.MinBlueGreenMemMB <= 0 {
 		cfg.MinBlueGreenMemMB = 96
@@ -371,6 +380,7 @@ func NewVPNService(ctx context.Context, cfg VPNConfig) (*VPNService, error) {
 		ipv4Public:     pubV4,
 		runtimes:       make(map[int]*vpnPortRuntime),
 		drainingSlots:  make(map[string]*runningVPNSlot),
+		warpHTTPClient: tunnel.NewTCP4HTTPClient(20*time.Second, false),
 		ctx:            runCtx,
 		cancel:         runCancel,
 	}
@@ -809,20 +819,50 @@ func (s *VPNService) ListLocationsForLease(ctx context.Context, leaseID string) 
 }
 
 // CreateVPNProxies validates quota + lease seat_budget + server availability, persists ports,
-// and starts queued sing-box bring-up immediately.
+// and starts queued bring-up immediately. When AutoWARP is requested (or LeaseID=="auto-warp"),
+// each port receives its own independent node-owned local WARP lease ("auto-warp:<port>")
+// whose Cloudflare WARP Free credentials are auto-registered lazily & encrypted in node.db.
 func (s *VPNService) CreateVPNProxies(ctx context.Context, req model.CreateVPNProxyRequest) (*model.MutationResponse, error) {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 
-	if req.LeaseID == "" {
-		return nil, errors.New("lease_id là bắt buộc")
-	}
-	lease, err := s.repo.GetVPNLease(ctx, req.LeaseID)
-	if err != nil {
-		return nil, err
-	}
-	if lease == nil {
-		return nil, fmt.Errorf("không tìm thấy VPN lease %q trên node", req.LeaseID)
+	isAutoWARP := req.AutoWARP || strings.EqualFold(strings.TrimSpace(req.LeaseID), model.AutoWARPLeaseSentinel)
+
+	var (
+		lease        *model.VPNAccountLease
+		autoWARPEp   string
+		err          error
+	)
+	if isAutoWARP {
+		rawEp := strings.TrimSpace(req.WARPEndpoint)
+		if rawEp == "" {
+			rawEp = strings.TrimSpace(req.ServerIP)
+		}
+		if rawEp != "" {
+			autoWARPEp, err = warp.NormalizeEndpoint(rawEp)
+			if err != nil {
+				return nil, err
+			}
+			// Guard against private/loopback SSRF in custom endpoint
+			if h, _, serr := net.SplitHostPort(autoWARPEp); serr == nil {
+				if ip, perr := netip.ParseAddr(h); perr == nil && s.ssrf != nil {
+					if cerr := s.ssrf.CheckAddr(ip.Unmap(), 2408); cerr != nil {
+						return nil, fmt.Errorf("warp_endpoint %q bị chặn bởi chính sách SSRF: %w", autoWARPEp, cerr)
+					}
+				}
+			}
+		}
+	} else {
+		if req.LeaseID == "" {
+			return nil, errors.New("lease_id là bắt buộc (hoặc bật auto_warp để tự khởi tạo Cloudflare WARP Free)")
+		}
+		lease, err = s.repo.GetVPNLease(ctx, req.LeaseID)
+		if err != nil {
+			return nil, err
+		}
+		if lease == nil {
+			return nil, fmt.Errorf("không tìm thấy VPN lease %q trên node", req.LeaseID)
+		}
 	}
 
 	count := req.Count
@@ -848,37 +888,43 @@ func (s *VPNService) CreateVPNProxies(ctx context.Context, req model.CreateVPNPr
 		return nil, fmt.Errorf("vượt quá quota node: đang có %d, yêu cầu thêm %d, tối đa %d", len(existing), count, maxProxies)
 	}
 
-	// Enforce per-lease seat_budget (C3)
+	// Track occupied ports & enforce per-lease seat_budget (C3) for Hub/account leases
 	usedSeats := 0
 	usedPorts := make(map[int]struct{}, len(existing))
 	usedServers := make(map[string]bool)
 	for _, p := range existing {
 		usedPorts[p.Port] = struct{}{}
-		if p.Enabled && p.VPNLeaseID == lease.ID {
-			usedSeats++
-		}
-		if p.Enabled && p.VPNLeaseID == lease.ID && p.VPNServerIP != "" {
+		if !isAutoWARP && lease != nil {
+			if p.Enabled && p.VPNLeaseID == lease.ID {
+				usedSeats++
+			}
+			if p.Enabled && p.VPNLeaseID == lease.ID && p.VPNServerIP != "" {
+				usedServers[p.VPNServerIP] = true
+			}
+		} else if isAutoWARP && p.Enabled && p.VPNProvider == model.VPNProviderWARP && p.VPNServerIP != "" {
 			usedServers[p.VPNServerIP] = true
 		}
 	}
-	if usedSeats+count > lease.SeatBudget {
+	if !isAutoWARP && usedSeats+count > lease.SeatBudget {
 		return nil, fmt.Errorf("vượt quá seat_budget của lease (%d/%d slot đang dùng, yêu cầu thêm %d)", usedSeats, lease.SeatBudget, count)
 	}
 
 	// Resolve location default for single-pool providers (file, warp, microwarp)
 	locKey := strings.TrimSpace(req.LocationKey)
-	if locKey == "" {
-		switch lease.Provider {
-		case model.VPNProviderFile:
-			locKey = fmt.Sprintf("file:%s", lease.AccountID)
-		case model.VPNProviderWARP:
-			locKey = fmt.Sprintf("warp:%s", lease.AccountID)
-		case model.VPNProviderMicroWARP:
-			locKey = fmt.Sprintf("microwarp:%s", lease.AccountID)
+	if !isAutoWARP {
+		if locKey == "" {
+			switch lease.Provider {
+			case model.VPNProviderFile:
+				locKey = fmt.Sprintf("file:%s", lease.AccountID)
+			case model.VPNProviderWARP:
+				locKey = fmt.Sprintf("warp:%s", lease.AccountID)
+			case model.VPNProviderMicroWARP:
+				locKey = fmt.Sprintf("microwarp:%s", lease.AccountID)
+			}
 		}
-	}
-	if locKey == "" {
-		return nil, errors.New("location_key là bắt buộc")
+		if locKey == "" {
+			return nil, errors.New("location_key là bắt buộc")
+		}
 	}
 
 	// Allocate free ports
@@ -912,7 +958,7 @@ func (s *VPNService) CreateVPNProxies(ctx context.Context, req model.CreateVPNPr
 		}
 	}
 	rotPool := sanitizeLocationPool(req.VPNRotatePool)
-	if rotScope == model.VPNRotatePool && len(rotPool) == 0 {
+	if rotScope == model.VPNRotatePool && len(rotPool) == 0 && locKey != "" {
 		rotPool = []string{locKey}
 	}
 	autoRot := -1
@@ -933,20 +979,76 @@ func (s *VPNService) CreateVPNProxies(ctx context.Context, req model.CreateVPNPr
 	// Pre-select disjoint servers so each port gets a distinct server IP (H1)
 	now := time.Now().UTC()
 	created := make([]model.Proxy, 0, len(ports))
+	createdLocalLeases := make([]string, 0, len(ports))
+	cleanupCreated := func() {
+		for _, prev := range created {
+			s.engine.RemoveProxy(prev.Port, true)
+		}
+		for _, lid := range createdLocalLeases {
+			_ = s.repo.DeleteLocalVPNLease(ctx, lid)
+		}
+	}
+
 	for i, port := range ports {
-		var srvIP string
-		if i == 0 && req.ServerIP != "" {
-			candidate := strings.TrimSpace(req.ServerIP)
-			if err := s.validateServerIPForLease(ctx, *lease, locKey, candidate); err != nil {
-				return nil, err
+		var (
+			portLeaseID  string
+			portProvider string
+			portLocKey   string
+			srvIP        string
+		)
+		if isAutoWARP {
+			portLeaseID = fmt.Sprintf("%s%d", model.AutoWARPLeasePrefix, port)
+			portProvider = model.VPNProviderWARP
+			portLocKey = fmt.Sprintf("warp:%s", portLeaseID)
+			meta := map[string]string{"mode": "auto-warp"}
+			if autoWARPEp != "" {
+				meta["custom_endpoint"] = autoWARPEp
 			}
-			srvIP = candidate
+			localLease := model.VPNAccountLease{
+				ID:             portLeaseID,
+				AccountID:      portLeaseID,
+				AccountName:    fmt.Sprintf("WARP Auto :%d", port),
+				Provider:       model.VPNProviderWARP,
+				SeatBudget:     2, // 1 active + 1 spare slot for zero-downtime Blue/Green rotation
+				PartitionIndex: 0,
+				PartitionTotal: 1,
+				Owner:          "node",
+				Meta:           meta,
+			}
+			if uerr := s.repo.UpsertLocalVPNLease(ctx, localLease); uerr != nil {
+				cleanupCreated()
+				return nil, fmt.Errorf("tạo auto-warp lease cho port %d thất bại: %w", port, uerr)
+			}
+			createdLocalLeases = append(createdLocalLeases, portLeaseID)
+			if autoWARPEp != "" {
+				srvIP = autoWARPEp
+			} else {
+				picked, pickErr := s.pickServerForLease(ctx, localLease, portLocKey, usedServers)
+				if pickErr != nil {
+					srvIP = warp.DefaultAnycastEndpoints[i%len(warp.DefaultAnycastEndpoints)]
+				} else {
+					srvIP = picked
+				}
+			}
 		} else {
-			picked, pickErr := s.pickServerForLease(ctx, *lease, locKey, usedServers)
-			if pickErr != nil {
-				return nil, pickErr
+			portLeaseID = lease.ID
+			portProvider = lease.Provider
+			portLocKey = locKey
+			if i == 0 && req.ServerIP != "" {
+				candidate := strings.TrimSpace(req.ServerIP)
+				if err := s.validateServerIPForLease(ctx, *lease, locKey, candidate); err != nil {
+					cleanupCreated()
+					return nil, err
+				}
+				srvIP = candidate
+			} else {
+				picked, pickErr := s.pickServerForLease(ctx, *lease, locKey, usedServers)
+				if pickErr != nil {
+					cleanupCreated()
+					return nil, pickErr
+				}
+				srvIP = picked
 			}
-			srvIP = picked
 		}
 		usedServers[srvIP] = true
 
@@ -960,39 +1062,38 @@ func (s *VPNService) CreateVPNProxies(ctx context.Context, req model.CreateVPNPr
 		if pass == "" {
 			randPass, rerr := auth.RandomAlnum(12)
 			if rerr != nil {
+				cleanupCreated()
 				return nil, fmt.Errorf("không thể sinh password ngẫu nhiên: %w", rerr)
 			}
 			pass = randPass
 		}
 
 		p := model.Proxy{
-			Port:           port,
-			Backend:        model.BackendVPN,
-			Protocol:       proto,
-			Username:       user,
-			Password:       pass,
-			EgressIP:       "", // Populated when tunnel finishes verifying exit IP
-			EgressFamily:   model.FamilyIPv4,
-			IPv4Fallback:   false,
+			Port:              port,
+			Backend:           model.BackendVPN,
+			Protocol:          proto,
+			Username:          user,
+			Password:          pass,
+			EgressIP:          "", // Populated when tunnel finishes verifying exit IP
+			EgressFamily:      model.FamilyIPv4,
+			IPv4Fallback:      false,
 			Enabled:           true,
 			AutoRotateMin:     autoRot,
 			IdleDisconnectMin: idleDisc,
 			Generation:        1,
-			Note:           req.Note,
-			VPNLeaseID:     lease.ID,
-			VPNProvider:    lease.Provider,
-			VPNLocation:    locKey,
-			VPNServerIP:    srvIP,
-			VPNRotateScope: rotScope,
-			VPNRotatePool:  rotPool,
-			CreatedAt:      now,
-			UpdatedAt:      now,
+			Note:              req.Note,
+			VPNLeaseID:        portLeaseID,
+			VPNProvider:       portProvider,
+			VPNLocation:       portLocKey,
+			VPNServerIP:       srvIP,
+			VPNRotateScope:    rotScope,
+			VPNRotatePool:     rotPool,
+			CreatedAt:         now,
+			UpdatedAt:         now,
 		}
 		// Bind listener with nil upstream (kill-switch active until verified)
 		if err := s.engine.UpsertProxyWithUpstream(p, nil); err != nil {
-			for _, prev := range created {
-				s.engine.RemoveProxy(prev.Port, true)
-			}
+			cleanupCreated()
 			return nil, fmt.Errorf("bind port %d failed: %w", port, err)
 		}
 		created = append(created, p)
@@ -1000,9 +1101,7 @@ func (s *VPNService) CreateVPNProxies(ctx context.Context, req model.CreateVPNPr
 
 	rev, err := s.repo.UpsertProxiesBatch(ctx, created)
 	if err != nil {
-		for _, p := range created {
-			s.engine.RemoveProxy(p.Port, true)
-		}
+		cleanupCreated()
 		return nil, err
 	}
 
@@ -1187,6 +1286,9 @@ func (s *VPNService) DeleteProxies(ctx context.Context, ports []int, force bool)
 		rev, err := s.repo.DeleteProxy(ctx, port)
 		if err != nil {
 			return nil, err
+		}
+		if strings.HasPrefix(p.VPNLeaseID, model.AutoWARPLeasePrefix) {
+			_ = s.repo.DeleteLocalVPNLease(ctx, p.VPNLeaseID)
 		}
 		s.rtMu.Lock()
 		delete(s.runtimes, port)
@@ -1647,6 +1749,9 @@ func (s *VPNService) startAndVerifySlot(ctx context.Context, p model.Proxy, leas
 		}
 	case model.VPNProviderWARP:
 		// Native Cloudflare WARP Pure-Go in-process WireGuard + netstack engine (0 sing-box child processes, ~1-3MB RAM/port!)
+		if err := s.ensureAutoWARPSecret(ctx, &lease); err != nil {
+			return nil, vpnbackend.ProbeResult{}, false, err
+		}
 		sec, derr := warp.DecodeWARPSecret(lease.DerivedSecretJSON)
 		if derr != nil {
 			return nil, vpnbackend.ProbeResult{}, false, derr
@@ -2326,6 +2431,12 @@ func (s *VPNService) pickServerForLease(ctx context.Context, lease model.VPNAcco
 		return pickPartitionedIP(ips, lease, locKey, blocked, exclude)
 
 	case model.VPNProviderWARP:
+		if strings.TrimSpace(lease.DerivedSecretJSON) == "" && strings.HasPrefix(lease.ID, model.AutoWARPLeasePrefix) {
+			if customEp := strings.TrimSpace(lease.Meta["custom_endpoint"]); customEp != "" {
+				return customEp, nil
+			}
+			return pickPartitionedIP(warp.DefaultAnycastEndpoints, lease, locKey, blocked, exclude)
+		}
 		sec, err := warp.DecodeWARPSecret(lease.DerivedSecretJSON)
 		if err != nil {
 			return "", err
@@ -2733,9 +2844,19 @@ func (s *VPNService) validateServerIPForLease(ctx context.Context, lease model.V
 		}
 		return fmt.Errorf("server_ip %q không thuộc pool HMA cho vị trí %s", candidate, locKey)
 	case model.VPNProviderWARP:
-		sec, err := warp.DecodeWARPSecret(lease.DerivedSecretJSON)
-		if err != nil {
-			return err
+		var endpoints []string
+		if strings.TrimSpace(lease.DerivedSecretJSON) == "" && strings.HasPrefix(lease.ID, model.AutoWARPLeasePrefix) {
+			if customEp := strings.TrimSpace(lease.Meta["custom_endpoint"]); customEp != "" {
+				endpoints = []string{customEp}
+			} else {
+				endpoints = warp.DefaultAnycastEndpoints
+			}
+		} else {
+			sec, err := warp.DecodeWARPSecret(lease.DerivedSecretJSON)
+			if err != nil {
+				return err
+			}
+			endpoints = sec.Endpoints
 		}
 		candHost := candidate
 		if h, _, serr := net.SplitHostPort(candidate); serr == nil {
@@ -2746,7 +2867,7 @@ func (s *VPNService) validateServerIPForLease(ctx context.Context, lease model.V
 				return fmt.Errorf("server_ip %q bị chặn bởi chính sách SSRF: %w", candidate, serr)
 			}
 		}
-		for _, ep := range sec.Endpoints {
+		for _, ep := range endpoints {
 			if ep == candidate {
 				return nil
 			}
@@ -3197,25 +3318,103 @@ func (s *VPNService) RestoreFromHub(ctx context.Context, hubURL, nodeID, restore
 	}
 
 	restored := make([]model.Proxy, 0, len(out.Proxies))
+	var autoWARPToStart []model.Proxy
 	sort.Slice(out.Proxies, func(i, j int) bool { return out.Proxies[i].Port < out.Proxies[j].Port })
 	for _, p := range out.Proxies {
 		if p.Backend == "" {
 			p.Backend = model.BackendVPN
 		}
+		if strings.HasPrefix(p.VPNLeaseID, model.AutoWARPLeasePrefix) {
+			_ = s.repo.UpsertLocalVPNLease(ctx, model.VPNAccountLease{
+				ID:             p.VPNLeaseID,
+				AccountID:      p.VPNLeaseID,
+				AccountName:    fmt.Sprintf("WARP Auto :%d", p.Port),
+				Provider:       model.VPNProviderWARP,
+				SeatBudget:     2,
+				PartitionIndex: 0,
+				PartitionTotal: 1,
+				Owner:          "node",
+				Meta:           map[string]string{"mode": "auto-warp"},
+			})
+		}
 		if p.Enabled {
 			if err := s.engine.UpsertProxyWithUpstream(p, nil); err != nil {
 				s.logger.Warn("vpn restore bind port failed", "port", p.Port, "err", err)
 			}
-			s.setRuntimeState(p.Port, model.VPNStateStopped, "", "", 0, "đang chờ Hub đồng bộ lease VPN...", nil)
+			if strings.HasPrefix(p.VPNLeaseID, model.AutoWARPLeasePrefix) {
+				s.setRuntimeState(p.Port, model.VPNStateQueued, "", "", 0, "", nil)
+				autoWARPToStart = append(autoWARPToStart, p)
+			} else {
+				s.setRuntimeState(p.Port, model.VPNStateStopped, "", "", 0, "đang chờ Hub đồng bộ lease VPN...", nil)
+			}
 		}
 		restored = append(restored, p)
 	}
 	if _, err := s.repo.UpsertProxiesBatch(ctx, restored); err != nil {
 		return nil, err
 	}
+	for _, p := range autoWARPToStart {
+		s.launchPortSupervisor(p)
+	}
 	_ = s.StartTunnelIfEnrolled(context.Background())
 	out.Proxies = restored
 	return &out, nil
+}
+
+// ensureAutoWARPSecret lazily registers a dedicated Cloudflare WARP Free device for a node-owned
+// auto-warp:<port> lease if it has not been registered yet, serializing calls with pacing to avoid 429s.
+func (s *VPNService) ensureAutoWARPSecret(ctx context.Context, lease *model.VPNAccountLease) error {
+	if lease == nil || lease.Provider != model.VPNProviderWARP {
+		return nil
+	}
+	if strings.TrimSpace(lease.DerivedSecretJSON) != "" {
+		return nil
+	}
+	if !strings.HasPrefix(lease.ID, model.AutoWARPLeasePrefix) {
+		return errors.New("warp: lease thiếu thông tin xác thực")
+	}
+
+	s.warpRegMu.Lock()
+	defer s.warpRegMu.Unlock()
+
+	// Double-check DB in case another goroutine already completed registration.
+	if fresh, err := s.repo.GetVPNLease(ctx, lease.ID); err == nil && fresh != nil && strings.TrimSpace(fresh.DerivedSecretJSON) != "" {
+		lease.DerivedSecretJSON = fresh.DerivedSecretJSON
+		return nil
+	}
+
+	if s.cfg.WARPRegInterval > 0 && !s.lastWARPReg.IsZero() {
+		if wait := s.cfg.WARPRegInterval - time.Since(s.lastWARPReg); wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+
+	customEp := ""
+	if lease.Meta != nil {
+		customEp = strings.TrimSpace(lease.Meta["custom_endpoint"])
+	}
+	sec, err := warp.RegisterDevice(ctx, s.warpHTTPClient, s.cfg.WARPAPIBase, "", customEp)
+	s.lastWARPReg = time.Now()
+	if err != nil {
+		return fmt.Errorf("auto-warp đăng ký thiết bị thất bại: %w", err)
+	}
+	raw, err := json.Marshal(sec)
+	if err != nil {
+		return err
+	}
+	if err := s.repo.UpdateVPNLeaseSecret(ctx, lease.ID, string(raw)); err != nil {
+		return fmt.Errorf("lưu auto-warp secret thất bại: %w", err)
+	}
+	lease.DerivedSecretJSON = string(raw)
+	s.logger.Info("auto-registered Cloudflare WARP device for port lease",
+		"lease_id", lease.ID, "client_id", sec.ClientID, "endpoint", customEp)
+	return nil
 }
 
 // WriteSnapshotGzip streams a consistent WAL read-TX snapshot of all VPN proxies.

@@ -124,6 +124,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   const [vpnAutoRot, setVpnAutoRot] = useState(-1);
   const [vpnIdleDisc, setVpnIdleDisc] = useState(-1);
   const [vpnRotateScope, setVpnRotateScope] = useState<'' | 'same_location' | 'same_country' | 'any_geo'>('');
+  const [vpnWarpEndpoint, setVpnWarpEndpoint] = useState('');
   const [vpnLocLoading, setVpnLocLoading] = useState(false);
 
   // Node-level default rotation & idle-sleep policies (VPN defaults to 15 min idle sleep + Wake-on-Demand)
@@ -261,37 +262,58 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   };
 
   const openCreateVPNModal = () => {
-    const firstLease = vpnLeases[0]?.id || '';
-    setVpnLeaseId(firstLease);
+    const initialSource = vpnLeases[0]?.id || 'auto-warp';
+    setVpnLeaseId(initialSource);
     setVpnLocFilter('');
+    setVpnWarpEndpoint('');
     setVpnCount(1);
     setShowCreateVPN(true);
-    if (firstLease) {
-      void loadLocationsForLease(firstLease, vpnLeases);
+    if (initialSource !== 'auto-warp') {
+      void loadLocationsForLease(initialSource, vpnLeases);
+    } else {
+      setVpnLocations([]);
+      setVpnLocKey('');
     }
   };
 
   const handleCreateVPN = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!vpnLeaseId || !vpnLocKey) return;
+    const isAutoWarp = vpnLeaseId === 'auto-warp';
+    if (!vpnLeaseId || (!isAutoWarp && !vpnLocKey)) return;
     setBusy(true);
     try {
       await apiFetch(`/api/v1/nodes/${nodeId}/vpn/proxies`, {
         method: 'POST',
-        body: {
-          lease_id: vpnLeaseId,
-          location_key: vpnLocKey,
-          count: Number(vpnCount),
-          protocol: vpnProto,
-          username: vpnUser.trim(),
-          password: vpnPass,
-          auto_rotate_min: Number(vpnAutoRot),
-          idle_disconnect_min: Number(vpnIdleDisc),
-          vpn_rotate_scope: vpnRotateScope,
-        },
+        body: isAutoWarp
+          ? {
+              auto_warp: true,
+              warp_endpoint: vpnWarpEndpoint.trim() || undefined,
+              count: Number(vpnCount),
+              protocol: vpnProto,
+              username: vpnUser.trim(),
+              password: vpnPass,
+              auto_rotate_min: Number(vpnAutoRot),
+              idle_disconnect_min: Number(vpnIdleDisc),
+            }
+          : {
+              lease_id: vpnLeaseId,
+              location_key: vpnLocKey,
+              count: Number(vpnCount),
+              protocol: vpnProto,
+              username: vpnUser.trim(),
+              password: vpnPass,
+              auto_rotate_min: Number(vpnAutoRot),
+              idle_disconnect_min: Number(vpnIdleDisc),
+              vpn_rotate_scope: vpnRotateScope,
+            },
       });
       setShowCreateVPN(false);
-      notify('ok', `Đã khởi tạo ${vpnCount} VPN proxy (đang kết nối sing-box & xác minh Exit IP)...`);
+      notify(
+        'ok',
+        isAutoWarp
+          ? `Đã khởi tạo ${vpnCount} Cloudflare WARP proxy (Node đang tự đăng ký thiết bị & xác minh Exit IP)...`
+          : `Đã khởi tạo ${vpnCount} VPN proxy (đang kết nối & xác minh Exit IP)...`
+      );
       await loadAll();
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Tạo VPN proxy thất bại');
@@ -2769,42 +2791,60 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
           <div className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl space-y-4">
             <h3 className="text-lg font-bold text-white">Tạo VPN Geo-IPv4 Proxy trên {node.name}</h3>
-            {vpnLeases.length === 0 ? (
-              <div className="space-y-4">
-                <p className="text-sm text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg p-3">
-                  VPN Node này chưa được cấp Lease nào. Hãy vào mục <strong>Tài khoản VPN</strong> ở menu trái để thêm tài khoản HMA / NordVPN / ExpressVPN / ZoogVPN / Surfshark / Cloudflare WARP / MicroWARP / file <code>.conf/.ovpn</code> và bấm <strong>Cấp Lease</strong> cho node này.
-                </p>
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    onClick={() => setShowCreateVPN(false)}
-                    className="rounded-lg bg-slate-800 px-4 py-2 text-xs text-white cursor-pointer"
-                  >
-                    Đóng
-                  </button>
-                </div>
+            <form onSubmit={handleCreateVPN} className="space-y-3">
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">Nguồn VPN / Lease *</label>
+                <select
+                  required
+                  value={vpnLeaseId}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setVpnLeaseId(val);
+                    if (val === 'auto-warp') {
+                      setVpnLocations([]);
+                      setVpnLocKey('');
+                    } else {
+                      void loadLocationsForLease(val);
+                    }
+                  }}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                >
+                  <option value="auto-warp">
+                    ⚡ Cloudflare WARP Free (Tự khởi tạo từng port — 0 cần Lease, 0 sing-box)
+                  </option>
+                  {vpnLeases.map((l) => (
+                    <option key={l.id} value={l.id}>
+                      {l.account_name} ({l.provider.toUpperCase()}) · budget {l.seat_budget} seats · partition #{l.partition_index + 1}/{l.partition_total}
+                    </option>
+                  ))}
+                </select>
+                {vpnLeases.length === 0 && (
+                  <p className="mt-1 text-[11px] text-slate-400">
+                    Muốn dùng HMA / NordVPN / ExpressVPN / ZoogVPN / Surfshark / WARP+ / MicroWARP? Vào mục <strong>Tài khoản VPN</strong> để thêm &amp; cấp Lease cho node này.
+                  </p>
+                )}
               </div>
-            ) : (
-              <form onSubmit={handleCreateVPN} className="space-y-3">
-                <div>
-                  <label className="block text-xs text-slate-300 mb-1">VPN Lease đã cấp cho Node *</label>
-                  <select
-                    required
-                    value={vpnLeaseId}
-                    onChange={(e) => {
-                      setVpnLeaseId(e.target.value);
-                      void loadLocationsForLease(e.target.value);
-                    }}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                  >
-                    {vpnLeases.map((l) => (
-                      <option key={l.id} value={l.id}>
-                        {l.account_name} ({l.provider.toUpperCase()}) · budget {l.seat_budget} seats · partition #{l.partition_index + 1}/{l.partition_total}
-                      </option>
-                    ))}
-                  </select>
-                </div>
 
+              {vpnLeaseId === 'auto-warp' ? (
+                <div className="space-y-2.5">
+                  <div className="rounded-lg border border-orange-500/30 bg-orange-500/10 p-3 text-xs text-orange-200 space-y-1">
+                    <div className="font-semibold">Cloudflare WARP Free tự quản lý (1 device độc lập / port)</div>
+                    <p className="text-orange-200/80 text-[11px]">
+                      Node sẽ tự đăng ký thiết bị WARP riêng cho từng port, mã hóa cục bộ trong <code>node.db</code>, chạy <strong>Pure-Go in-process (0 sing-box, ~1–3MB RAM/port)</strong> và tự dọn sạch khi xóa port.
+                    </p>
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Custom Endpoint IP:PORT (tùy chọn, trống = Anycast tự động)</label>
+                    <input
+                      type="text"
+                      placeholder="vd: 162.159.192.1:2408"
+                      value={vpnWarpEndpoint}
+                      onChange={(e) => setVpnWarpEndpoint(e.target.value)}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-mono text-white"
+                    />
+                  </div>
+                </div>
+              ) : (
                 <div>
                   <label className="block text-xs text-slate-300 mb-1">
                     Vị trí / Quốc gia Exit IP {vpnLocLoading ? '(đang tải...)' : `(${filteredVpnLocs.length} vị trí)`} *
@@ -2831,6 +2871,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                     ))}
                   </select>
                 </div>
+              )}
 
                 <div className="grid grid-cols-2 gap-3">
                   <div>
@@ -2879,7 +2920,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-3 gap-2.5">
+                <div className={`grid ${vpnLeaseId === 'auto-warp' ? 'grid-cols-2' : 'grid-cols-3'} gap-2.5`}>
                   <div>
                     <label className="block text-[11px] text-slate-400 mb-1">Tự xoay (phút, -1=mặc định Node)</label>
                     <input
@@ -2900,23 +2941,25 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                       className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
                     />
                   </div>
-                  <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">Chiến lược xoay IP</label>
-                    <select
-                      value={vpnRotateScope}
-                      onChange={(e) => setVpnRotateScope(e.target.value as '' | 'same_location' | 'same_country' | 'any_geo')}
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
-                    >
-                      <option value="">Theo mặc định Node</option>
-                      <option value="same_location">Cùng thành phố / vị trí</option>
-                      <option value="same_country">Cùng quốc gia (đổi TP)</option>
-                      <option value="any_geo">Toàn cầu (đổi quốc gia)</option>
-                    </select>
-                  </div>
+                  {vpnLeaseId !== 'auto-warp' && (
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">Chiến lược xoay IP</label>
+                      <select
+                        value={vpnRotateScope}
+                        onChange={(e) => setVpnRotateScope(e.target.value as '' | 'same_location' | 'same_country' | 'any_geo')}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
+                      >
+                        <option value="">Theo mặc định Node</option>
+                        <option value="same_location">Cùng thành phố / vị trí</option>
+                        <option value="same_country">Cùng quốc gia (đổi TP)</option>
+                        <option value="any_geo">Toàn cầu (đổi quốc gia)</option>
+                      </select>
+                    </div>
+                  )}
                 </div>
 
                 <div className="text-[11px] text-slate-400 bg-slate-950/60 border border-slate-800 rounded-lg p-2.5">
-                  Lưu ý v1: Proxy VPN hỗ trợ <strong>TCP-only</strong> (HTTP/HTTPS & SOCKS5 CONNECT) và tự chống rò DNS (ATYP=0x03) + Kill-Switch tuyệt đối.
+                  Lưu ý v1: Proxy VPN hỗ trợ <strong>TCP-only</strong> (HTTP/HTTPS &amp; SOCKS5 CONNECT) và tự chống rò DNS (ATYP=0x03) + Kill-Switch tuyệt đối.
                 </div>
 
                 <div className="flex justify-end gap-2 pt-2">
@@ -2929,14 +2972,13 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                   </button>
                   <button
                     type="submit"
-                    disabled={busy || !vpnLocKey}
+                    disabled={busy || (vpnLeaseId !== 'auto-warp' && !vpnLocKey)}
                     className="rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
                   >
                     {busy ? 'Đang khởi tạo...' : 'Tạo VPN Proxy'}
                   </button>
                 </div>
               </form>
-            )}
           </div>
         </div>
       )}
