@@ -2836,12 +2836,8 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                   }}
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                 >
-                  <option value="auto-warp">
-                    ⚡ Cloudflare WARP Free (Tự khởi tạo từng port — 0 cần Lease, 0 sing-box)
-                  </option>
-                  <option value="local-microwarp">
-                    🐳 MicroWARP Sidecar (Cục bộ trên Node — 127.0.0.1:1080, 0 sing-box)
-                  </option>
+                  <option value="auto-warp">⚡ Cloudflare WARP Free (Tự động)</option>
+                  <option value="local-microwarp">🐳 MicroWARP Sidecar (Cục bộ)</option>
                   {vpnLeases.map((l) => (
                     <option key={l.id} value={l.id}>
                       {l.account_name} ({l.provider.toUpperCase()}) · budget {l.seat_budget} seats · partition #{l.partition_index + 1}/{l.partition_total}
@@ -2858,9 +2854,9 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
               {vpnLeaseId === 'auto-warp' ? (
                 <div className="space-y-2.5">
                   <div className="rounded-lg border border-orange-500/30 bg-orange-500/10 p-3 text-xs text-orange-200 space-y-1">
-                    <div className="font-semibold">Cloudflare WARP Free tự quản lý (1 device độc lập / port)</div>
+                    <div className="font-semibold">Cloudflare WARP Free — Tự khởi tạo từng port (0 cần Lease)</div>
                     <p className="text-orange-200/80 text-[11px]">
-                      Node sẽ tự đăng ký thiết bị WARP riêng cho từng port, mã hóa cục bộ trong <code>node.db</code>, chạy <strong>Pure-Go in-process (0 sing-box, ~1–3MB RAM/port)</strong> và tự dọn sạch khi xóa port.
+                      Node tự đăng ký 1 thiết bị WARP độc lập cho mỗi port, mã hóa cục bộ trong <code>node.db</code>, chạy <strong>Pure-Go in-process (0 sing-box, ~1–3MB RAM/port)</strong> và tự dọn sạch khi xóa port.
                     </p>
                   </div>
                   <div>
@@ -2895,8 +2891,8 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                         onChange={(e) => setVpnMwProtocol(e.target.value as 'masque' | 'wg')}
                         className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
                       >
-                        <option value="masque">MASQUE HTTP/3 (khuyến nghị — vượt chặn UDP)</option>
-                        <option value="wg">Kernel WireGuard (~800KB RAM, mở UDP 2408)</option>
+                        <option value="masque">MASQUE HTTP/3 (Khuyến nghị)</option>
+                        <option value="wg">Kernel WireGuard (~800KB RAM)</option>
                       </select>
                     </div>
                   </div>
