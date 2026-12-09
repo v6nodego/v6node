@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"sort"
 	"sync"
 	"syscall"
 	"time"
@@ -116,24 +115,33 @@ func (d *LinuxNetlinkDriver) detectOnce(ifaceOverride, subnetOverride string) er
 	}
 
 	var defaultLinkIdx int
+	var defaultIsRA bool
 	var gwAddr netip.Addr
 	for _, r := range routes {
+		if r.Table != 0 && r.Table != unix.RT_TABLE_MAIN {
+			continue
+		}
 		isDefault := r.Dst == nil
 		if !isDefault {
 			ones, _ := r.Dst.Mask.Size()
 			isDefault = ones == 0
 		}
-		if !isDefault {
+		if !isDefault || r.LinkIndex <= 0 {
 			continue
 		}
-		if r.LinkIndex > 0 {
+		isRA := r.Protocol == unix.RTPROT_RA
+		if defaultLinkIdx == 0 || (isRA && !defaultIsRA) {
 			defaultLinkIdx = r.LinkIndex
+			defaultIsRA = isRA
+			gwAddr = netip.Addr{}
 			if r.Gw != nil {
 				if a, ok := netip.AddrFromSlice(r.Gw); ok {
 					gwAddr = a.Unmap()
 				}
 			}
-			break
+			if isRA {
+				break
+			}
 		}
 	}
 
@@ -152,20 +160,35 @@ func (d *LinuxNetlinkDriver) detectOnce(ifaceOverride, subnetOverride string) er
 		return errors.New("no default IPv6 route found and no interface specified")
 	}
 
+	// Collect live router-advertised (proto ra) / DHCPv6 prefixes on this link so dynamic ISP prefixes
+	// always take priority over stale permanent/forever addresses left over from earlier prefixes!
+	linkIdx := link.Attrs().Index
+	var raPrefixes []netip.Prefix
+	for _, r := range routes {
+		if r.LinkIndex != linkIdx || r.Dst == nil {
+			continue
+		}
+		if r.Protocol != unix.RTPROT_RA && r.Protocol != unix.RTPROT_DHCP {
+			continue
+		}
+		ones, bits := r.Dst.Mask.Size()
+		if bits != 128 || ones <= 0 || ones > 64 {
+			continue
+		}
+		if ip, ok := netip.AddrFromSlice(r.Dst.IP); ok {
+			ip = ip.Unmap()
+			if ip.Is6() && !ip.IsLinkLocalUnicast() && !ip.IsLoopback() && !ip.IsMulticast() && !ip.IsPrivate() {
+				raPrefixes = append(raPrefixes, netip.PrefixFrom(ip, ones).Masked())
+			}
+		}
+	}
+
 	v6Addrs, err := d.handle.AddrList(link, netlink.FAMILY_V6)
 	if err != nil {
 		return fmt.Errorf("list ipv6 addrs on %s: %w", link.Attrs().Name, err)
 	}
 
-	type candidate struct {
-		score       [5]int
-		addr        netip.Addr
-		prefixLen   int
-		preferedLft int
-		validLft    int
-		tentative   bool
-	}
-	var cands []candidate
+	cands := make([]linuxIPv6Candidate, 0, len(v6Addrs))
 	for _, a := range v6Addrs {
 		if a.IPNet == nil {
 			continue
@@ -175,61 +198,32 @@ func (d *LinuxNetlinkDriver) detectOnce(ifaceOverride, subnetOverride string) er
 			continue
 		}
 		ip = ip.Unmap()
-		if !ip.Is6() || ip.IsLinkLocalUnicast() || ip.IsLoopback() || ip.IsMulticast() || ip.IsPrivate() {
-			continue
-		}
 		ones, _ := a.Mask.Size()
 		isTentative := (a.Flags & unix.IFA_F_TENTATIVE) != 0
-		isDeprecated := (a.Flags&unix.IFA_F_DEPRECATED) != 0 || (a.ValidLft > 0 && a.PreferedLft == 0)
+		isDeprecated := (a.Flags&unix.IFA_F_DEPRECATED) != 0 || (a.ValidLft != 0 && a.PreferedLft == 0)
 		isTemporary := (a.Flags & unix.IFA_F_TEMPORARY) != 0
 		isDynamic := (a.Flags & unix.IFA_F_PERMANENT) == 0
 		isNoPrefixRoute := (a.Flags & unix.IFA_F_NOPREFIXROUTE) != 0
+		isManagedProxy := isDeprecated && isNoPrefixRoute && (a.ValidLft == InfinityLifeTime || a.ValidLft < 0)
 
-		// Skip our own managed onlink proxy IPv6 addresses (/128 with PreferedLft=0 & IFA_F_NOPREFIXROUTE)
-		if ones == 128 && isDeprecated && isNoPrefixRoute {
-			continue
-		}
-
-		score := [5]int{
-			boolToInt(isTentative),
-			boolToInt(isDeprecated),
-			boolToInt(isTemporary),
-			boolToInt(ones > 64 || ones == 0), // prefer usable <= /64 prefix over /128
-			boolToInt(isDynamic),              // permanent/SLAAC tie-break when both are valid
-		}
-		cands = append(cands, candidate{
-			score:       score,
-			addr:        ip,
-			prefixLen:   ones,
-			preferedLft: a.PreferedLft,
-			validLft:    a.ValidLft,
-			tentative:   isTentative,
+		cands = append(cands, linuxIPv6Candidate{
+			addr:            ip,
+			prefixLen:       ones,
+			preferedLft:     a.PreferedLft,
+			validLft:        a.ValidLft,
+			isTentative:     isTentative,
+			isDeprecated:    isDeprecated,
+			isTemporary:     isTemporary,
+			isDynamic:       isDynamic,
+			isNoPrefixRoute: isNoPrefixRoute,
+			isManagedProxy:  isManagedProxy,
 		})
 	}
-	if len(cands) == 0 {
+	best, ok := selectBestLinuxIPv6Candidate(cands, raPrefixes)
+	if !ok {
 		return fmt.Errorf("no global IPv6 address found on %s", link.Attrs().Name)
 	}
-	sort.Slice(cands, func(i, j int) bool {
-		for k := range cands[i].score {
-			if cands[i].score[k] != cands[j].score[k] {
-				return cands[i].score[k] < cands[j].score[k]
-			}
-		}
-		// When multiple dynamic ISP prefixes exist (router rebooted without deprecating old RA),
-		// the newly advertised prefix always has the largest remaining PreferedLft / ValidLft!
-		if cands[i].preferedLft != cands[j].preferedLft {
-			return cands[i].preferedLft > cands[j].preferedLft
-		}
-		if cands[i].validLft != cands[j].validLft {
-			return cands[i].validLft > cands[j].validLft
-		}
-		if cands[i].prefixLen != cands[j].prefixLen {
-			return cands[i].prefixLen < cands[j].prefixLen
-		}
-		return cands[i].addr.Compare(cands[j].addr) < 0
-	})
-	best := cands[0]
-	if best.tentative {
+	if best.cand.isTentative {
 		return fmt.Errorf("ipv6_base %s on %s is still tentative (DAD in progress)", best.addr, link.Attrs().Name)
 	}
 
@@ -241,7 +235,7 @@ func (d *LinuxNetlinkDriver) detectOnce(ifaceOverride, subnetOverride string) er
 		}
 		subnet = subnet.Masked()
 	} else {
-		subnet = netip.PrefixFrom(best.addr, best.prefixLen).Masked()
+		subnet = best.subnet
 	}
 	if err := ValidatePrefix(subnet); err != nil {
 		return err
@@ -271,13 +265,6 @@ func (d *LinuxNetlinkDriver) detectOnce(ifaceOverride, subnetOverride string) er
 	}
 	d.mu.Unlock()
 	return nil
-}
-
-func boolToInt(b bool) int {
-	if b {
-		return 1
-	}
-	return 0
 }
 
 func (d *LinuxNetlinkDriver) Mode() string {

@@ -832,6 +832,16 @@ func (s *Service) ProcessVerifiedIPv4(ctx context.Context, nodeID, reportedIP, o
 // SyncNodeNow pulls outbox deltas from nodeID (or full gzipped snapshot if epoch/rev diverged)
 // and sends ack(rev) back to Node so Node prunes its outbox.
 func (s *Service) SyncNodeNow(ctx context.Context, nodeID string) error {
+	return s.syncNodeNow(ctx, nodeID, false)
+}
+
+// SyncNodeNowWithRefresh forces the node to re-probe its OS IPv6 prefix and rebind any stale proxies
+// before pulling the outbox & node status (used by manual "Sync" button on Web UI / API).
+func (s *Service) SyncNodeNowWithRefresh(ctx context.Context, nodeID string) error {
+	return s.syncNodeNow(ctx, nodeID, true)
+}
+
+func (s *Service) syncNodeNow(ctx context.Context, nodeID string, refreshPrefix bool) error {
 	mu := s.getSyncMutex(nodeID)
 	mu.Lock()
 	defer mu.Unlock()
@@ -841,9 +851,14 @@ func (s *Service) SyncNodeNow(ctx context.Context, nodeID string) error {
 		return errors.New("node not found")
 	}
 
-	outboxCtx, outboxCancel := context.WithTimeout(ctx, 30*time.Second)
-	req, _ := http.NewRequestWithContext(outboxCtx, http.MethodGet,
-		fmt.Sprintf("/agent/v1/sync/outbox?since_rev=%d&limit=500", node.LastAppliedRev), nil)
+	outboxTimeout := 30 * time.Second
+	outboxURL := fmt.Sprintf("/agent/v1/sync/outbox?since_rev=%d&limit=500", node.LastAppliedRev)
+	if refreshPrefix {
+		outboxTimeout = 60 * time.Second
+		outboxURL += "&refresh_prefix=1"
+	}
+	outboxCtx, outboxCancel := context.WithTimeout(ctx, outboxTimeout)
+	req, _ := http.NewRequestWithContext(outboxCtx, http.MethodGet, outboxURL, nil)
 	resp, err := s.broker.DoNodeRequest(outboxCtx, nodeID, req)
 	if err != nil {
 		outboxCancel()

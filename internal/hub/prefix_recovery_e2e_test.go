@@ -343,4 +343,35 @@ func TestDynamicIPv6PrefixRecoveryOnExitAndIPv6NodesE2E(t *testing.T) {
 		}
 		return true
 	})
+
+	// --- Scenario D: Manual Hub "Sync" button on IPv6 Node immediately detects new prefix & rebinds all proxies! ---
+	if err := v6MockDrv.SimulateSubnetChange("2001:db8:c003::/64", "2001:db8:c003::1"); err != nil {
+		t.Fatalf("v6 SimulateSubnetChange #2: %v", err)
+	}
+	respSync, rawSync := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+v6Enr.NodeID+"/sync", "", sessCookie, csrf, nil)
+	if respSync.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/v1/nodes/{id}/sync failed: %d %s", respSync.StatusCode, string(rawSync))
+	}
+	v6NewSub3 := netip.MustParsePrefix("2001:db8:c003::/64")
+	waitCond("Hub ipv6_subnet updated to 2001:db8:c003::/64 after manual Sync", 6*time.Second, func() bool {
+		n, err := hubSvc.Repo().GetNode(ctx, v6Enr.NodeID)
+		return err == nil && n != nil && n.IPv6Subnet == "2001:db8:c003::/64" && n.IPv6Base == "2001:db8:c003::1"
+	})
+	waitCond("Hub mirror ipv6 proxies updated to 2001:db8:c003::/64 after manual Sync", 6*time.Second, func() bool {
+		respP, rawP := doJSON(t, cli, http.MethodGet, ts.URL+"/api/v1/nodes/"+v6Enr.NodeID+"/proxies", "", sessCookie, csrf, nil)
+		if respP.StatusCode != http.StatusOK {
+			return false
+		}
+		var list []model.HubMirrorProxy
+		if err := json.Unmarshal(rawP, &list); err != nil || len(list) != 3 {
+			return false
+		}
+		for _, p := range list {
+			ip, err := netip.ParseAddr(p.EgressIP)
+			if err != nil || !v6NewSub3.Contains(ip.Unmap()) {
+				return false
+			}
+		}
+		return true
+	})
 }

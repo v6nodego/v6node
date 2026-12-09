@@ -27,6 +27,7 @@ func (s *Service) runScheduler(ctx context.Context) {
 	defer watchdogTicker.Stop()
 	defer retentionTicker.Stop()
 
+	lastPrefixErr := ""
 	for {
 		select {
 		case <-ctx.Done():
@@ -34,7 +35,13 @@ func (s *Service) runScheduler(ctx context.Context) {
 
 		case <-prefixTicker.C:
 			if _, err := s.CheckAndRebindSubnet(ctx); err != nil {
-				s.logger.Debug("ipv6 prefix refresh check skipped", "err", err)
+				if errStr := err.Error(); errStr != lastPrefixErr {
+					lastPrefixErr = errStr
+					s.logger.Warn("ipv6 prefix refresh check failed", "err", err)
+				}
+			} else if lastPrefixErr != "" {
+				lastPrefixErr = ""
+				s.logger.Info("ipv6 prefix refresh check recovered")
 			}
 
 		case <-autoRotTicker.C:

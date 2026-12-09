@@ -79,6 +79,7 @@ type Service struct {
 	startedAt time.Time
 
 	applyMu    sync.Mutex
+	rebindMu   sync.Mutex
 	ipv4Mu     sync.RWMutex
 	ipv4Public string
 	pendingV4  string
@@ -329,6 +330,9 @@ func (s *Service) Close() error {
 // If the IPv6 prefix changed (e.g. router reset / dynamic PD), all IPv6 proxies outside the new prefix
 // are automatically reassigned fresh IPv6 addresses while keeping 100% of ports and credentials intact.
 func (s *Service) CheckAndRebindSubnet(ctx context.Context) (int, error) {
+	s.rebindMu.Lock()
+	defer s.rebindMu.Unlock()
+
 	oldSubnet := s.driver.Info().IPv6Subnet
 	newInfo, changed, err := s.driver.RefreshInfo()
 	if err != nil {

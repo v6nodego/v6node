@@ -627,7 +627,7 @@ func (s *Service) Handler() http.Handler {
 		if !ok {
 			return
 		}
-		if err := s.SyncNodeNow(r.Context(), node.ID); err != nil {
+		if err := s.SyncNodeNowWithRefresh(r.Context(), node.ID); err != nil {
 			code := http.StatusBadGateway
 			if errors.Is(err, tunnel.ErrNodeOffline) {
 				code = http.StatusServiceUnavailable

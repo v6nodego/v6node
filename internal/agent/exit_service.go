@@ -2277,6 +2277,9 @@ func (s *ExitService) HubRPCHandler() http.Handler {
 	})
 	// Standard Hub sync endpoints (Exit Node does not own proxy listeners directly; Relay owns them)
 	mux.HandleFunc("GET /agent/v1/sync/outbox", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("refresh_prefix") == "1" {
+			_, _ = s.rebindStaleIPv6(r.Context(), "manual-sync")
+		}
 		st := s.Status(r.Context())
 		writeJSON(w, http.StatusOK, model.SyncOutboxResponse{
 			DBEpoch:    s.repo.DBEpoch(),

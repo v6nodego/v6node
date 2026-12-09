@@ -363,6 +363,9 @@ func (s *Service) buildMux() *http.ServeMux {
 	})
 
 	mux.HandleFunc("GET /agent/v1/sync/outbox", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("refresh_prefix") == "1" {
+			_, _ = s.CheckAndRebindSubnet(r.Context())
+		}
 		sinceRev, _ := strconv.ParseInt(r.URL.Query().Get("since_rev"), 10, 64)
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		events, needSnap, err := s.repo.FetchOutboxSince(r.Context(), sinceRev, limit)
