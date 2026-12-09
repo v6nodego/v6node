@@ -37,7 +37,7 @@ import (
 )
 
 // HubVersion is stamped at build time via -ldflags "-X v6node/internal/hub.HubVersion=v1.x.y".
-var HubVersion = "1.9.1"
+var HubVersion = "1.9.2"
 
 // Config configures the Central Hub server.
 type Config struct {
