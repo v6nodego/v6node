@@ -11,10 +11,14 @@ import {
   ChevronRight,
   BookOpen,
   MonitorDown,
+  ArrowUpCircle,
 } from 'lucide-react';
 import { apiFetch } from '../api';
-import { HubNode, OverviewData } from '../types';
+import { AsyncJobResponse, FleetUpdateStatus, HubNode, OverviewData } from '../types';
+import { isOutdatedVer, normalizeVer } from '../semver';
 import { ExitInstallersModal } from './ExitInstallersModal';
+import { JobProgressBanner } from './JobProgressBanner';
+import { Toast } from './Toast';
 
 interface Props {
   onSelectNode: (nodeId: string) => void;
@@ -23,7 +27,11 @@ interface Props {
 export const DashboardView: React.FC<Props> = ({ onSelectNode }) => {
   const [overview, setOverview] = useState<OverviewData | null>(null);
   const [nodes, setNodes] = useState<HubNode[]>([]);
+  const [updateStatus, setUpdateStatus] = useState<FleetUpdateStatus | null>(null);
   const [loading, setLoading] = useState(true);
+  const [rollingBusy, setRollingBusy] = useState(false);
+  const [jobRefreshKey, setJobRefreshKey] = useState(0);
+  const [toastMsg, setToastMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [showEnroll, setShowEnroll] = useState(false);
   const [showExitInstallers, setShowExitInstallers] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
@@ -44,17 +52,48 @@ export const DashboardView: React.FC<Props> = ({ onSelectNode }) => {
   const [enrollErr, setEnrollErr] = useState('');
   const [copied, setCopied] = useState(false);
 
+  const notify = (type: 'ok' | 'err', text: string) => {
+    setToastMsg({ type, text });
+    window.setTimeout(() => setToastMsg((cur) => (cur?.text === text ? null : cur)), 4000);
+  };
+
   const loadData = async () => {
     setLoading(true);
     try {
-      const [ov, nd] = await Promise.all([
+      const [ov, nd, up] = await Promise.all([
         apiFetch<OverviewData>('/api/v1/overview'),
         apiFetch<HubNode[]>('/api/v1/nodes'),
+        apiFetch<FleetUpdateStatus>('/api/v1/updates/status').catch(() => null),
       ]);
       setOverview(ov);
       setNodes(nd);
+      if (up) setUpdateStatus(up);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleRollingUpdateExits = async () => {
+    if (!updateStatus || updateStatus.outdated_windows_exits <= 0) return;
+    if (
+      !confirm(
+        `Cập nhật cuốn chiếu ${updateStatus.outdated_windows_exits} máy Windows NAT Exit online lên v${updateStatus.windows_exit_target}?\n\nHệ thống sẽ cập nhật từng đợt 3 máy (ưu tiên máy đang rảnh trước), tải binary trực tiếp từ cache Hub và tự động rollback nếu gặp lỗi.`
+      )
+    ) {
+      return;
+    }
+    setRollingBusy(true);
+    try {
+      const res = await apiFetch<Partial<AsyncJobResponse>>('/api/v1/fleet/update-exits', {
+        method: 'POST',
+        body: { batch_size: 3 },
+      });
+      setJobRefreshKey((k) => k + 1);
+      notify('ok', res?.message || `Đã xếp hàng cập nhật cuốn chiếu lên v${updateStatus.windows_exit_target}!`);
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Không khởi chạy được cập nhật cuốn chiếu');
+    } finally {
+      setRollingBusy(false);
     }
   };
 
@@ -165,6 +204,36 @@ export const DashboardView: React.FC<Props> = ({ onSelectNode }) => {
           </button>
         </div>
       </div>
+
+      <Toast message={toastMsg} onClose={() => setToastMsg(null)} />
+
+      <JobProgressBanner
+        kindFilter="exit_rolling_update"
+        refreshSignal={jobRefreshKey}
+        onProgress={() => void loadData()}
+        onNotify={notify}
+      />
+
+      {updateStatus && updateStatus.outdated_windows_exits > 0 && (
+        <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs text-amber-100">
+            <ArrowUpCircle className="h-4 w-4 text-amber-300 shrink-0" />
+            <span>
+              Có <strong className="text-white">{updateStatus.outdated_windows_exits} máy Windows NAT Exit</strong> đang ở phiên bản cũ (mới nhất:{' '}
+              <code className="font-mono text-amber-200">v{updateStatus.windows_exit_target}</code>). Hỗ trợ cập nhật từ xa 0-UAC có tự động rollback.
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={rollingBusy}
+            onClick={() => void handleRollingUpdateExits()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-slate-950 cursor-pointer"
+          >
+            <ArrowUpCircle className="h-3.5 w-3.5" />
+            {rollingBusy ? 'Đang gửi lệnh...' : `Cập nhật cuốn chiếu (${updateStatus.outdated_windows_exits} máy)`}
+          </button>
+        </div>
+      )}
 
       {/* Quick Install & Upgrade Guide */}
       {showGuide && (
@@ -374,6 +443,14 @@ journalctl -u v6node-vpn -f`}</pre>
                                 className="rounded bg-slate-800/90 border border-slate-700 px-1.5 py-0.5 text-[10px] text-emerald-300"
                               >
                                 Cùng VPS: {siblings.map((s) => s.name).join(', ')}
+                              </span>
+                            )}
+                            {updateStatus && isOutdatedVer(n.version, updateStatus.hub_version) && (
+                              <span
+                                title={`Phiên bản cũ (${n.version || 'unknown'}) — Hub hiện tại v${updateStatus.hub_version}`}
+                                className="rounded bg-amber-500/15 border border-amber-500/35 px-1.5 py-0.5 text-[10px] font-mono text-amber-300"
+                              >
+                                v{normalizeVer(n.version) || '?'} → v{updateStatus.hub_version}
                               </span>
                             )}
                           </div>

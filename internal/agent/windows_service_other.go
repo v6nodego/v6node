@@ -31,3 +31,5 @@ func UninstallWindowsExitAll(dataDir string, requestElevation bool) (bool, error
 }
 
 func EnsureTrayStartupHeadless() {}
+
+func launchHeadlessProcess(_ string, _ ...string) error { return nil }

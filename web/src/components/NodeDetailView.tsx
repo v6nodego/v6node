@@ -26,6 +26,7 @@ import {
   Radio,
   Unlink,
   Undo2,
+  ArrowUpCircle,
 } from 'lucide-react';
 import { apiFetch, formatBytes } from '../api';
 import {
@@ -43,6 +44,7 @@ import {
   AsyncJobResponse,
   AsyncRotateResponse,
   ExitCapabilities,
+  FleetUpdateStatus,
   HubDomain,
   HubMirrorProxy,
   HubNode,
@@ -53,6 +55,7 @@ import {
   VPNAccountLease,
   VPNLocation,
 } from '../types';
+import { isOutdatedVer, normalizeVer } from '../semver';
 import { Toast } from './Toast';
 import { JobProgressBanner } from './JobProgressBanner';
 import { VPNSourceForwardModal, formatForwardRemaining } from './VPNSourceForwardModal';
@@ -89,6 +92,8 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   const [busy, setBusy] = useState(false);
   const [probingExit, setProbingExit] = useState(false);
   const [jobRefreshKey, setJobRefreshKey] = useState(0);
+  const [hubTargetVer, setHubTargetVer] = useState('');
+  const [updatingNode, setUpdatingNode] = useState(false);
 
   // Create Relay Proxy modal (for Relay Node & NAT Exit Node)
   const [showCreateRelay, setShowCreateRelay] = useState(false);
@@ -217,6 +222,10 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
       if (n.node_kind === 'exit' && !exitLimitsLoadedRef.current) {
         exitLimitsLoadedRef.current = true;
         setExitMaxConns(n.exit_max_conns || 0);
+      }
+      const up = await apiFetch<FleetUpdateStatus>('/api/v1/updates/status').catch(() => null);
+      if (up?.hub_version) {
+        setHubTargetVer(up.hub_version);
       }
       if (n.node_kind === 'vpn') {
         const ls = await apiFetch<VPNAccountLease[]>(`/api/v1/nodes/${nodeId}/vpn/leases`).catch(() => [] as VPNAccountLease[]);
@@ -637,6 +646,30 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
       notify('err', err instanceof Error ? err.message : 'Kiểm tra IPv6 thất bại');
     } finally {
       setProbingExit(false);
+    }
+  };
+
+  const handleUpdateWindowsExit = async () => {
+    if (!node) return;
+    if (
+      !confirm(
+        `Cập nhật Windows Exit Node "${node.name}" từ v${normalizeVer(node.version) || '?'} lên v${hubTargetVer}?\n\nBinary sẽ tải trực tiếp từ cache Hub qua tunnel đã xác thực, kiểm tra SHA-256 + PE + smoke test và tự động rollback nếu có lỗi.`
+      )
+    ) {
+      return;
+    }
+    setUpdatingNode(true);
+    try {
+      const res = await apiFetch<Partial<AsyncJobResponse>>(`/api/v1/nodes/${node.id}/update`, {
+        method: 'POST',
+        body: {},
+      });
+      setJobRefreshKey((k) => k + 1);
+      notify('ok', res?.message || `Đã gửi lệnh cập nhật ${node.name} lên v${hubTargetVer}!`);
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Không khởi chạy được cập nhật');
+    } finally {
+      setUpdatingNode(false);
     }
   };
 
@@ -1466,6 +1499,11 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                 >
                   {node.online ? 'Online' : 'Offline (chỉ đọc Mirror)'}
                 </span>
+                {node.version && (
+                  <span className="rounded bg-slate-800/80 border border-slate-700 px-2 py-0.5 text-[11px] font-mono text-slate-300">
+                    v{normalizeVer(node.version)}
+                  </span>
+                )}
                 {node.tags?.map((t) => (
                   <span key={t} className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300">
                     {t}
@@ -1506,6 +1544,32 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
               <Radio className={`h-3.5 w-3.5 ${probingExit ? 'animate-spin' : ''}`} />
               {probingExit ? 'Đang kiểm tra...' : 'Kiểm tra IPv6 ngay'}
             </button>
+          )}
+          {hubTargetVer && isOutdatedVer(node.version, hubTargetVer) && (
+            isExit && (node.os_type || '').toLowerCase() === 'windows' ? (
+              <button
+                onClick={() => void handleUpdateWindowsExit()}
+                disabled={!node.online || updatingNode}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-40 px-3 py-2 text-xs font-semibold text-slate-950 cursor-pointer"
+              >
+                <ArrowUpCircle className="h-3.5 w-3.5" />
+                {updatingNode ? 'Đang gửi lệnh...' : `Cập nhật lên v${hubTargetVer}`}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  void copyTextSafe('sudo v6node update').then((ok) =>
+                    notify(ok ? 'ok' : 'err', ok ? 'Đã copy lệnh: sudo v6node update' : 'Không copy được lệnh')
+                  );
+                }}
+                title="VPS Linux chạy chế độ sandboxing an toàn (0-root). Copy lệnh SSH để nâng cấp:"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 px-3 py-2 text-xs text-amber-200 cursor-pointer"
+              >
+                <ArrowUpCircle className="h-3.5 w-3.5 text-amber-300" />
+                Bản cũ → Copy <code>sudo v6node update</code>
+              </button>
+            )
           )}
           {(isNativeIPv6 || isVPN) && (
             <>

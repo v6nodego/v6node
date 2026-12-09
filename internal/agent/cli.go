@@ -112,6 +112,8 @@ func RunCLI(args []string) int {
 		err = cmdRestore(subArgs)
 	case "update":
 		err = cmdUpdate(subArgs)
+	case "exit-apply-update":
+		err = cmdExitApplyUpdate(subArgs)
 	case "version":
 		fmt.Printf("v6node %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
 		return 0

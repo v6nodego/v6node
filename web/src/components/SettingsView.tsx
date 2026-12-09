@@ -9,6 +9,9 @@ export const SettingsView: React.FC = () => {
   const [tgToken, setTgToken] = useState('');
   const [tgChat, setTgChat] = useState('');
   const [tgHasToken, setTgHasToken] = useState(false);
+  const [autoUpdWinExit, setAutoUpdWinExit] = useState(false);
+  const [autoUpdIdleOnly, setAutoUpdIdleOnly] = useState(true);
+  const [hubVersion, setHubVersion] = useState('');
 
   // Password change
   const [curPass, setCurPass] = useState('');
@@ -25,13 +28,24 @@ export const SettingsView: React.FC = () => {
 
   const load = async () => {
     const [st, ks] = await Promise.all([
-      apiFetch<{ public_api_url: string; public_ui_url: string; telegram_chat_id: string; telegram_has_token: boolean }>('/api/v1/settings'),
+      apiFetch<{
+        public_api_url: string;
+        public_ui_url: string;
+        telegram_chat_id: string;
+        telegram_has_token: boolean;
+        auto_update_windows_exit?: boolean;
+        auto_update_idle_only?: boolean;
+        hub_version?: string;
+      }>('/api/v1/settings'),
       apiFetch<HubAPIKey[]>('/api/v1/api-keys'),
     ]);
     setApiURL(st.public_api_url || '');
     setUiURL(st.public_ui_url || '');
     setTgChat(st.telegram_chat_id || '');
     setTgHasToken(st.telegram_has_token);
+    setAutoUpdWinExit(!!st.auto_update_windows_exit);
+    setAutoUpdIdleOnly(st.auto_update_idle_only !== false);
+    setHubVersion(st.hub_version || '');
     setKeys(ks);
   };
 
@@ -50,6 +64,8 @@ export const SettingsView: React.FC = () => {
           public_ui_url: uiURL,
           telegram_bot_token: tgToken || undefined,
           telegram_chat_id: tgChat,
+          auto_update_windows_exit: autoUpdWinExit,
+          auto_update_idle_only: autoUpdIdleOnly,
         },
       });
       setTgToken('');
@@ -177,6 +193,39 @@ export const SettingsView: React.FC = () => {
             />
           </div>
         </div>
+
+        <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3.5 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-amber-300">
+              Tự động cập nhật Windows NAT Exit {hubVersion ? `(Hub v${hubVersion})` : ''}
+            </span>
+            <span className="text-[10px] text-slate-500">0-UAC · tải từ cache Hub qua tunnel · tự rollback</span>
+          </div>
+          <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={autoUpdWinExit}
+              onChange={(e) => setAutoUpdWinExit(e.target.checked)}
+              className="rounded border-slate-600 bg-slate-900 accent-emerald-500"
+            />
+            Bật tự động cập nhật cho các máy Windows NAT Exit khi có phiên bản mới trên Hub (kiểm tra mỗi 6 giờ kèm random jitter)
+          </label>
+          <label
+            className={`flex items-center gap-2 text-xs pl-5 cursor-pointer ${
+              autoUpdWinExit ? 'text-slate-300' : 'text-slate-500'
+            }`}
+          >
+            <input
+              type="checkbox"
+              disabled={!autoUpdWinExit}
+              checked={autoUpdIdleOnly}
+              onChange={(e) => setAutoUpdIdleOnly(e.target.checked)}
+              className="rounded border-slate-600 bg-slate-900 accent-emerald-500 disabled:opacity-40"
+            />
+            Chỉ tự cập nhật khi máy đang rảnh (0 kết nối proxy đang hoạt động — nếu bận sẽ tự hoãn 15 phút)
+          </label>
+        </div>
+
         <div className="flex flex-wrap items-center justify-between gap-2">
           <button
             type="button"

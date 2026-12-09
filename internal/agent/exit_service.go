@@ -51,8 +51,12 @@ type ExitConfig struct {
 	BlockPort25        bool
 	IdleTimeoutSec     int
 	GraceDrainSec      int
-	CleanupIPv6OnExit  bool // Remove managed IPv6 addresses from PC NIC on clean stop (default true)
-	Logger             *slog.Logger
+	CleanupIPv6OnExit    bool // Remove managed IPv6 addresses from PC NIC on clean stop (default true)
+	VersionOverride      string
+	OSTypeOverride       string
+	OnSelfUpdateShutdown func()
+	ApplyUpdateHook      func(ctx context.Context, stagingPath, targetVersion, gotSHA256 string) error
+	Logger               *slog.Logger
 }
 
 // ExitTrayStatus is returned over the local control socket to the Windows System Tray Companion.
@@ -137,6 +141,9 @@ type ExitService struct {
 	maxConns    atomic.Int64
 	bytesIn     atomic.Int64
 	bytesOut    atomic.Int64
+
+	updating    atomic.Bool
+	verOverride atomic.Value // string (optional test override)
 
 	tunnelMu     sync.RWMutex
 	tunnelCli    *tunnel.AgentClient
@@ -248,6 +255,9 @@ func NewExitService(ctx context.Context, cfg ExitConfig) (*ExitService, error) {
 		ctx:              runCtx,
 		cancel:           runCancel,
 	}
+	if cfg.VersionOverride != "" {
+		s.verOverride.Store(cfg.VersionOverride)
+	}
 	if rawMax, _ := repo.GetMeta(ctx, "exit_max_conns"); rawMax != "" {
 		if v, err := strconv.Atoi(strings.TrimSpace(rawMax)); err == nil && v > 0 {
 			s.maxConns.Store(int64(v))
@@ -275,6 +285,26 @@ func (s *ExitService) LocalToken() string { return s.localToken }
 
 // Driver returns the underlying NetDriver (useful for tests, e.g. SimulateSubnetChange).
 func (s *ExitService) Driver() netmgr.NetDriver { return s.driver }
+
+func (s *ExitService) effectiveVersion() string {
+	if v, ok := s.verOverride.Load().(string); ok && v != "" {
+		return v
+	}
+	return Version
+}
+
+func (s *ExitService) effectiveOSType() string {
+	if s.cfg.OSTypeOverride != "" {
+		return s.cfg.OSTypeOverride
+	}
+	return runtime.GOOS
+}
+
+// SetVersionForTest updates the reported version and clears the updating flag (used by E2E tests simulating restart).
+func (s *ExitService) SetVersionForTest(v string) {
+	s.verOverride.Store(v)
+	s.updating.Store(false)
+}
 
 // Start sets up the OS driver, probes real IPv6 capabilities, restores local slots & assigned relays,
 // and starts outbound Relay tunnels + Hub WSS control plane.
@@ -322,6 +352,16 @@ func (s *ExitService) Start(ctx context.Context) error {
 		go func() {
 			defer s.wg.Done()
 			s.reconciler.Run(s.ctx)
+		}()
+	}
+
+	// Best-effort cleanup of stale Windows updater files and opt-in idle auto-update loop
+	go s.cleanupStaleUpdateFiles()
+	if runtime.GOOS == "windows" {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.autoUpdateLoop(s.ctx)
 		}()
 	}
 
@@ -1622,14 +1662,14 @@ func (s *ExitService) Status(ctx context.Context) model.NodeStatus {
 		Rev:             rev,
 		MachineID:       s.machineID,
 		BootID:          s.bootID,
-		Version:         Version,
+		Version:         s.effectiveVersion(),
 		UptimeSec:       int64(time.Since(s.startedAt).Seconds()),
 		HubConnected:    hubConn,
 		Enrolled:        nodeID != "",
 		BlockPort25:     s.cfg.BlockPort25,
 		IdleTimeoutSec:  s.cfg.IdleTimeoutSec,
 		ActiveConns:     s.activeConns.Load(),
-		OSType:          runtime.GOOS,
+		OSType:          s.effectiveOSType(),
 		Arch:            runtime.GOARCH,
 		IPv4Ready:       caps.IPv4Ready,
 		IPv6BaseReady:   caps.IPv6BaseReady,
@@ -1668,7 +1708,7 @@ func (s *ExitService) TrayStatus(ctx context.Context) ExitTrayStatus {
 		BytesOut:       s.bytesOut.Load(),
 		Capabilities:   s.getCaps(),
 		DataDir:        s.cfg.DataDir,
-		Version:        Version,
+		Version:        s.effectiveVersion(),
 	}
 }
 
@@ -1705,8 +1745,8 @@ func (s *ExitService) Enroll(ctx context.Context, hubURL, token string) (*model.
 		IPv6Subnet:      st.IPv6Subnet,
 		PrefixLen:       st.PrefixLen,
 		MaxProxies:      500,
-		Version:         Version,
-		OSType:          runtime.GOOS,
+		Version:         s.effectiveVersion(),
+		OSType:          s.effectiveOSType(),
 		Arch:            runtime.GOARCH,
 		IPv4Ready:       st.IPv4Ready,
 		IPv6BaseReady:   st.IPv6BaseReady,
@@ -1780,6 +1820,7 @@ func (s *ExitService) StartTunnelIfEnrolled(ctx context.Context) error {
 				s.ipv4Public = obs
 				s.ipv4Mu.Unlock()
 			}
+			go s.checkPendingRollbackReport(cctx)
 		},
 		Logger: s.logger,
 	})
@@ -1827,6 +1868,22 @@ func (s *ExitService) HubRPCHandler() http.Handler {
 	mux.HandleFunc("POST /agent/v1/exit/probe", func(w http.ResponseWriter, r *http.Request) {
 		caps := s.ProbeCapabilities(r.Context())
 		writeJSON(w, http.StatusOK, caps)
+	})
+	mux.HandleFunc("POST /agent/v1/exit/update", func(w http.ResponseWriter, r *http.Request) {
+		var req model.ExitUpdateTriggerRequest
+		if r.Body != nil {
+			_ = json.NewDecoder(r.Body).Decode(&req)
+		}
+		res, err := s.TriggerSelfUpdate(r.Context(), req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if res.Accepted {
+			writeJSON(w, http.StatusAccepted, res)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 	})
 	mux.HandleFunc("GET /agent/v1/exit/slots", func(w http.ResponseWriter, r *http.Request) {
 		list, err := s.repo.ListExitSlots(r.Context())

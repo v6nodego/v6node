@@ -25,8 +25,9 @@ type Snapshot struct {
 
 // Callbacks connects the pure-Go System Tray UI to the local Exit Service (in-process or over loopback socket).
 type Callbacks struct {
-	FetchStatus func(ctx context.Context) Snapshot
-	OnProbeIPv6 func(ctx context.Context) string
-	OnUninstall func() (cancelled bool, err error)
-	OnQuit      func()
+	FetchStatus   func(ctx context.Context) Snapshot
+	OnProbeIPv6   func(ctx context.Context) string
+	OnCheckUpdate func(ctx context.Context) string
+	OnUninstall   func() (cancelled bool, err error)
+	OnQuit        func()
 }

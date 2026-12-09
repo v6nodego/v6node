@@ -1606,6 +1606,56 @@ func (s *Service) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, j)
 	}))
 
+	// --- Fleet Remote & Auto-Update (Plan 012) ---
+
+	mux.HandleFunc("GET /api/v1/updates/status", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		allowed := s.accessibleNodeSet(r.Context(), p)
+		st, err := s.GetFleetUpdateStatus(r.Context(), allowed)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	}))
+
+	mux.HandleFunc("POST /api/v1/nodes/{id}/update", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		var body struct {
+			Force bool `json:"force"`
+		}
+		if r.Body != nil {
+			_ = json.NewDecoder(r.Body).Decode(&body)
+		}
+		allowed := s.accessibleNodeSet(r.Context(), p)
+		job, code, err := s.EnqueueWindowsExitRollingUpdate(r.Context(), []string{node.ID}, 1, body.Force, allowed)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		writeAsyncJob(w, job)
+	}))
+
+	mux.HandleFunc("POST /api/v1/fleet/update-exits", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		var body struct {
+			NodeIDs   []string `json:"node_ids"`
+			BatchSize int      `json:"batch_size"`
+			Force     bool     `json:"force"`
+		}
+		if r.Body != nil {
+			_ = json.NewDecoder(r.Body).Decode(&body)
+		}
+		allowed := s.accessibleNodeSet(r.Context(), p)
+		job, code, err := s.EnqueueWindowsExitRollingUpdate(r.Context(), body.NodeIDs, body.BatchSize, body.Force, allowed)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		writeAsyncJob(w, job)
+	}))
+
 	mux.HandleFunc("GET /api/v1/fleet/export", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
 		if !p.canReadSecrets() {
 			writeErr(w, http.StatusForbidden, "export yêu cầu quyền secrets:read")
@@ -1738,20 +1788,26 @@ func (s *Service) Handler() http.Handler {
 		uiURL, _ := s.repo.GetMeta(r.Context(), "public_ui_url")
 		tgChat, _ := s.repo.GetMeta(r.Context(), "telegram_chat_id")
 		tgTok, _ := s.repo.GetMeta(r.Context(), "telegram_bot_token")
+		autoUpd, idleOnly := s.GetAutoUpdateSettings(r.Context())
 		writeJSON(w, http.StatusOK, map[string]any{
-			"public_api_url":     apiURL,
-			"public_ui_url":      uiURL,
-			"telegram_chat_id":   tgChat,
-			"telegram_has_token": tgTok != "",
+			"public_api_url":           apiURL,
+			"public_ui_url":            uiURL,
+			"telegram_chat_id":         tgChat,
+			"telegram_has_token":       tgTok != "",
+			"auto_update_windows_exit": autoUpd,
+			"auto_update_idle_only":    idleOnly,
+			"hub_version":              model.NormalizeVersion(HubVersion),
 		})
 	}))
 
 	mux.HandleFunc("PUT /api/v1/settings", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
 		var body struct {
-			PublicAPIURL     *string `json:"public_api_url"`
-			PublicUIURL      *string `json:"public_ui_url"`
-			TelegramBotToken *string `json:"telegram_bot_token"`
-			TelegramChatID   *string `json:"telegram_chat_id"`
+			PublicAPIURL          *string `json:"public_api_url"`
+			PublicUIURL           *string `json:"public_ui_url"`
+			TelegramBotToken      *string `json:"telegram_bot_token"`
+			TelegramChatID        *string `json:"telegram_chat_id"`
+			AutoUpdateWindowsExit *bool   `json:"auto_update_windows_exit"`
+			AutoUpdateIdleOnly    *bool   `json:"auto_update_idle_only"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -1778,6 +1834,20 @@ func (s *Service) Handler() http.Handler {
 		}
 		if body.TelegramChatID != nil {
 			_ = s.repo.SetMeta(r.Context(), "telegram_chat_id", strings.TrimSpace(*body.TelegramChatID))
+		}
+		if body.AutoUpdateWindowsExit != nil {
+			val := "0"
+			if *body.AutoUpdateWindowsExit {
+				val = "1"
+			}
+			_ = s.repo.SetMeta(r.Context(), "auto_update_windows_exit", val)
+		}
+		if body.AutoUpdateIdleOnly != nil {
+			val := "0"
+			if *body.AutoUpdateIdleOnly {
+				val = "1"
+			}
+			_ = s.repo.SetMeta(r.Context(), "auto_update_idle_only", val)
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}))

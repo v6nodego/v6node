@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -153,6 +155,90 @@ func (c *AgentClient) CallHubJSON(ctx context.Context, path string, reqBody, res
 		return json.Unmarshal(raw, respOut)
 	}
 	return nil
+}
+
+// GetHubJSON sends an authenticated GET request over the active yamux tunnel and decodes JSON into respOut.
+func (c *AgentClient) GetHubJSON(ctx context.Context, path string, respOut any) error {
+	c.mu.RLock()
+	hc := c.client
+	c.mu.RUnlock()
+	if hc == nil {
+		return errors.New("hub tunnel not connected")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://hub.internal"+path, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode >= 300 {
+		var errObj struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(raw, &errObj) == nil && errObj.Error != "" {
+			return fmt.Errorf("%s", errObj.Error)
+		}
+		return fmt.Errorf("hub tunnel get %s returned %d", path, resp.StatusCode)
+	}
+	if respOut != nil && len(raw) > 0 {
+		return json.Unmarshal(raw, respOut)
+	}
+	return nil
+}
+
+// DownloadFromHub streams a binary asset from the Hub over the authenticated yamux tunnel into dst,
+// computing SHA-256 on the fly with a bounded 32 KiB buffer and enforcing maxBytes.
+func (c *AgentClient) DownloadFromHub(ctx context.Context, path string, dst io.Writer, maxBytes int64) (string, int64, http.Header, error) {
+	c.mu.RLock()
+	hc := c.client
+	c.mu.RUnlock()
+	if hc == nil || hc.Transport == nil {
+		return "", 0, nil, errors.New("hub tunnel not connected")
+	}
+	if maxBytes <= 0 {
+		maxBytes = 128 << 20 // 128 MiB safety cap
+	}
+	dlCli := &http.Client{
+		Transport: hc.Transport,
+		Timeout:   0, // controlled strictly by ctx
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://hub.internal"+path, nil)
+	if err != nil {
+		return "", 0, nil, err
+	}
+	resp, err := dlCli.Do(req)
+	if err != nil {
+		return "", 0, nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		var errObj struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(raw, &errObj) == nil && errObj.Error != "" {
+			return "", 0, resp.Header, fmt.Errorf("%s", errObj.Error)
+		}
+		return "", 0, resp.Header, fmt.Errorf("tải binary qua tunnel %s thất bại (HTTP %d)", path, resp.StatusCode)
+	}
+
+	hasher := sha256.New()
+	buf := make([]byte, 32*1024)
+	n, err := io.CopyBuffer(io.MultiWriter(dst, hasher), io.LimitReader(resp.Body, maxBytes+1), buf)
+	if err != nil {
+		return "", n, resp.Header, err
+	}
+	if n > maxBytes {
+		return "", n, resp.Header, fmt.Errorf("kích thước file vượt giới hạn an toàn (%d bytes)", maxBytes)
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), n, resp.Header, nil
 }
 
 // Run loops forever with exponential backoff + random jitter until ctx is cancelled.

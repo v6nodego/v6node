@@ -6,6 +6,7 @@ import type { HubJob } from '../types';
 interface Props {
   nodeId?: string;
   fleetOnly?: boolean;
+  kindFilter?: string;
   refreshSignal: number;
   onProgress?: () => void;
   onNotify?: (type: 'ok' | 'err', text: string) => void;
@@ -21,6 +22,7 @@ const JOB_KIND_LABELS: Record<string, string> = {
   vpn_delete: 'Xóa VPN Proxy hàng loạt',
   egress_mode_batch: 'Đổi chế độ IP hàng loạt',
   fleet_allocate: 'Cấp phát Fleet hàng loạt',
+  exit_rolling_update: 'Cập nhật cuốn chiếu Windows Exit',
 };
 
 const ACTIVE_STATUSES = new Set(['queued', 'running']);
@@ -28,6 +30,7 @@ const ACTIVE_STATUSES = new Set(['queued', 'running']);
 export const JobProgressBanner: React.FC<Props> = ({
   nodeId,
   fleetOnly = false,
+  kindFilter,
   refreshSignal,
   onProgress,
   onNotify,
@@ -60,6 +63,8 @@ export const JobProgressBanner: React.FC<Props> = ({
       if (!mountedRef.current) return;
       if (fleetOnly) {
         list = list.filter((j) => j.kind === 'fleet_allocate');
+      } else if (kindFilter) {
+        list = list.filter((j) => j.kind === kindFilter);
       }
 
       let shouldTriggerProgress = false;
@@ -104,7 +109,7 @@ export const JobProgressBanner: React.FC<Props> = ({
     } catch {
       // Ignore transient poll errors silently
     }
-  }, [nodeId, fleetOnly]);
+  }, [nodeId, fleetOnly, kindFilter]);
 
   useEffect(() => {
     mountedRef.current = true;

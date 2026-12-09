@@ -306,3 +306,12 @@ export interface AsyncJobResponse {
   message?: string;
   job?: HubJob;
 }
+
+export interface FleetUpdateStatus {
+  hub_version: string;
+  windows_exit_target: string;
+  auto_update_windows_exit: boolean;
+  auto_update_idle_only: boolean;
+  outdated_windows_exits: number;
+  outdated_linux_nodes: number;
+}

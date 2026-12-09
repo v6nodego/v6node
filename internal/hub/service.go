@@ -61,9 +61,10 @@ type Config struct {
 	ZoogCatalog      *zoogvpn.Catalog
 	SurfsharkCatalog *surfshark.Catalog
 	WARPAPIBase      string
-	WindowsExitBin   string // optional local path to clean v6node-windows-amd64.exe (air-gapped / tests)
-	ReleaseBaseURL   string // optional override for GitHub release download base URL (tests)
-	Logger           *slog.Logger
+	WindowsExitBin      string        // optional local path to clean v6node-windows-amd64.exe (air-gapped / tests)
+	ReleaseBaseURL      string        // optional override for GitHub release download base URL (tests)
+	UpdateVerifyTimeout time.Duration // optional override for rolling-update reconnect verify wait (default 75s)
+	Logger              *slog.Logger
 }
 
 type nodeStatsBucket struct {
@@ -126,7 +127,11 @@ type Service struct {
 	enrollLimiter   *auth.BoundedLimiter
 	downloadLimiter *auth.BoundedLimiter
 
-	winBinMu sync.Mutex
+	winBinMu       sync.Mutex
+	winBinHashPath string
+	winBinHashSize int64
+	winBinHashMod  time.Time
+	winBinHashHex  string
 
 	httpClient *http.Client
 }
@@ -587,6 +592,86 @@ func (s *Service) tunnelPushHandler() http.Handler {
 		var updates []model.RelayExitSlotSync
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&updates); err == nil && nodeID != "" && len(updates) > 0 {
 			s.HandleExitSlotSyncPush(r.Context(), nodeID, updates)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	// Authenticated tunnel endpoints for Windows NAT Exit remote/auto-update (Plan 012)
+	mux.HandleFunc("GET /_tunnel/exit/update-info", func(w http.ResponseWriter, r *http.Request) {
+		nodeID := r.Header.Get("X-V6Node-ID")
+		node, err := s.repo.GetNode(r.Context(), nodeID)
+		if err != nil || node == nil || node.Revoked || node.NodeKind != model.NodeKindExit {
+			writeErr(w, http.StatusForbidden, "chỉ NAT Exit Node đã xác thực mới được phép kiểm tra cập nhật")
+			return
+		}
+		autoEn, idleOnly := s.GetAutoUpdateSettings(r.Context())
+		binInfo, err := s.EnsureWindowsExitBinaryInfo(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, model.ExitUpdateInfo{
+			TargetVersion:      binInfo.Version,
+			SHA256:             binInfo.SHA256,
+			Size:               binInfo.Size,
+			AutoUpdateEnabled:  autoEn,
+			AutoUpdateIdleOnly: idleOnly,
+		})
+	})
+
+	mux.HandleFunc("GET /_tunnel/exit/binary", func(w http.ResponseWriter, r *http.Request) {
+		nodeID := r.Header.Get("X-V6Node-ID")
+		node, err := s.repo.GetNode(r.Context(), nodeID)
+		if err != nil || node == nil || node.Revoked || node.NodeKind != model.NodeKindExit {
+			writeErr(w, http.StatusForbidden, "chỉ NAT Exit Node đã xác thực mới được tải binary cập nhật")
+			return
+		}
+		binInfo, err := s.EnsureWindowsExitBinaryInfo(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		f, err := os.Open(binInfo.Path)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "không mở được file cache binary: "+err.Error())
+			return
+		}
+		defer f.Close()
+
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", strconv.FormatInt(binInfo.Size, 10))
+		w.Header().Set("X-V6Node-Version", binInfo.Version)
+		w.Header().Set("X-V6Node-SHA256", binInfo.SHA256)
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		buf := make([]byte, 32*1024)
+		_, _ = io.CopyBuffer(w, f, buf)
+	})
+
+	mux.HandleFunc("POST /_tunnel/exit/update-report", func(w http.ResponseWriter, r *http.Request) {
+		nodeID := r.Header.Get("X-V6Node-ID")
+		var rep model.ExitUpdateReport
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&rep); err == nil && nodeID != "" {
+			nodeName := nodeID
+			if n, nerr := s.repo.GetNode(r.Context(), nodeID); nerr == nil && n != nil {
+				nodeName = n.Name
+			}
+			switch rep.Status {
+			case "rolled_back":
+				msg := fmt.Sprintf("Windows Exit Node %s đã tự ROLLBACK về bản cũ v%s khi cập nhật lên v%s thất bại: %s",
+					nodeName, model.NormalizeVersion(rep.FromVersion), model.NormalizeVersion(rep.TargetVersion), rep.Error)
+				_ = s.repo.RecordAlert(r.Context(), "critical", "update", nodeID, msg)
+				s.notifyTelegram(r.Context(), "⚠️ "+msg)
+			case "failed":
+				msg := fmt.Sprintf("Windows Exit Node %s cập nhật v%s -> v%s thất bại: %s",
+					nodeName, model.NormalizeVersion(rep.FromVersion), model.NormalizeVersion(rep.TargetVersion), rep.Error)
+				_ = s.repo.RecordAlert(r.Context(), "warning", "update", nodeID, msg)
+				s.notifyTelegram(r.Context(), "⚠️ "+msg)
+			case "succeeded":
+				msg := fmt.Sprintf("Windows Exit Node %s đã cập nhật thành công v%s -> v%s",
+					nodeName, model.NormalizeVersion(rep.FromVersion), model.NormalizeVersion(rep.TargetVersion))
+				_ = s.repo.RecordAlert(r.Context(), "info", "update", nodeID, msg)
+			}
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})

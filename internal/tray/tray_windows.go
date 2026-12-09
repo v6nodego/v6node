@@ -76,11 +76,12 @@ const (
 	tpmBottomAlign = 0x0020
 	tpmReturnCmd  = 0x0100
 
-	cmdProbeIPv6 = 1001
-	cmdOpenDir   = 1002
-	cmdOpenHub   = 1003
-	cmdQuit      = 1004
-	cmdUninstall = 1005
+	cmdProbeIPv6   = 1001
+	cmdOpenDir     = 1002
+	cmdOpenHub     = 1003
+	cmdQuit        = 1004
+	cmdUninstall   = 1005
+	cmdCheckUpdate = 1006
 
 	mbOK              = 0x00000000
 	mbYesNo           = 0x00000004
@@ -361,6 +362,9 @@ func (r *trayRunner) showPopupMenu() {
 	}
 	appendItem(mfSeparator, 0, "")
 	appendItem(mfString, cmdProbeIPv6, "Kiểm tra IPv6 ngay")
+	if r.cb.OnCheckUpdate != nil {
+		appendItem(mfString, cmdCheckUpdate, "Kiểm tra && Cập nhật phiên bản")
+	}
 	if snap.DataDir != "" {
 		appendItem(mfString, cmdOpenDir, "Mở thư mục cấu hình && Logs")
 	}
@@ -401,6 +405,17 @@ func (r *trayRunner) handleCommand(cmd uint32) {
 				}
 				r.mu.Lock()
 				r.pendingToastT = "v6node Exit — Kiểm tra IPv6"
+				r.pendingToastB = msgText
+				r.mu.Unlock()
+				_, _, _ = procPostMessageW.Call(uintptr(r.hwnd), wmTrayBalloon, 0, 0)
+			}()
+		}
+	case cmdCheckUpdate:
+		if r.cb.OnCheckUpdate != nil {
+			go func() {
+				msgText := r.cb.OnCheckUpdate(r.ctx)
+				r.mu.Lock()
+				r.pendingToastT = "v6node Exit — Cập nhật phiên bản"
 				r.pendingToastB = msgText
 				r.mu.Unlock()
 				_, _, _ = procPostMessageW.Call(uintptr(r.hwnd), wmTrayBalloon, 0, 0)

@@ -24,6 +24,110 @@ import (
 
 const windowsExitAssetName = "v6node-windows-amd64.exe"
 
+// WindowsExitBinaryInfo describes the Hub-cached verified Windows Exit executable ready for distribution.
+type WindowsExitBinaryInfo struct {
+	Path    string
+	Version string // normalized semver without leading "v", e.g. "1.9.0"
+	SHA256  string // 64 lowercase hex
+	Size    int64
+}
+
+// EnsureWindowsExitBinaryInfo ensures the verified Windows Exit base binary is cached on disk and returns
+// its path, target version (matching HubVersion), file size, and cached SHA-256 checksum.
+func (s *Service) EnsureWindowsExitBinaryInfo(ctx context.Context) (*WindowsExitBinaryInfo, error) {
+	path, err := s.EnsureWindowsExitBaseBinary(ctx)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+
+	s.winBinMu.Lock()
+	defer s.winBinMu.Unlock()
+
+	hashHex := ""
+	if s.winBinHashPath == path && s.winBinHashSize == fi.Size() && s.winBinHashMod.Equal(fi.ModTime()) && len(s.winBinHashHex) == 64 {
+		hashHex = s.winBinHashHex
+	} else {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		h := sha256.New()
+		buf := make([]byte, 32*1024)
+		_, copyErr := io.CopyBuffer(h, f, buf)
+		_ = f.Close()
+		if copyErr != nil {
+			return nil, copyErr
+		}
+		hashHex = hex.EncodeToString(h.Sum(nil))
+		s.winBinHashPath = path
+		s.winBinHashSize = fi.Size()
+		s.winBinHashMod = fi.ModTime()
+		s.winBinHashHex = hashHex
+	}
+
+	ver := model.NormalizeVersion(HubVersion)
+	if ver == "" {
+		ver = "dev"
+	}
+	return &WindowsExitBinaryInfo{
+		Path:    path,
+		Version: ver,
+		SHA256:  hashHex,
+		Size:    fi.Size(),
+	}, nil
+}
+
+// GetAutoUpdateSettings returns the Hub-level Windows Exit auto-update policy from hub_meta.
+func (s *Service) GetAutoUpdateSettings(ctx context.Context) (enabled bool, idleOnly bool) {
+	rawEn, _ := s.repo.GetMeta(ctx, "auto_update_windows_exit")
+	rawIdle, _ := s.repo.GetMeta(ctx, "auto_update_idle_only")
+	enabled = strings.EqualFold(strings.TrimSpace(rawEn), "true") || strings.TrimSpace(rawEn) == "1"
+	idleOnly = true
+	if strings.EqualFold(strings.TrimSpace(rawIdle), "false") || strings.TrimSpace(rawIdle) == "0" {
+		idleOnly = false
+	}
+	return enabled, idleOnly
+}
+
+// GetFleetUpdateStatus computes current target version and counts of online outdated Windows Exit / Linux nodes.
+func (s *Service) GetFleetUpdateStatus(ctx context.Context, allowed map[string]bool) (*model.FleetUpdateStatus, error) {
+	target := model.NormalizeVersion(HubVersion)
+	autoEn, idleOnly := s.GetAutoUpdateSettings(ctx)
+	nodes, err := s.repo.ListNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	outWin, outLinux := 0, 0
+	for _, n := range nodes {
+		if n.Revoked || !s.broker.IsOnline(n.ID) {
+			continue
+		}
+		if allowed != nil && !allowed[n.ID] {
+			continue
+		}
+		if !model.IsOutdatedVersion(n.Version, target) {
+			continue
+		}
+		if n.NodeKind == model.NodeKindExit && strings.EqualFold(n.OSType, "windows") {
+			outWin++
+		} else {
+			outLinux++
+		}
+	}
+	return &model.FleetUpdateStatus{
+		HubVersion:            target,
+		WindowsExitTarget:     target,
+		AutoUpdateWindowsExit: autoEn,
+		AutoUpdateIdleOnly:    idleOnly,
+		OutdatedWindowsExits:  outWin,
+		OutdatedLinuxNodes:    outLinux,
+	}, nil
+}
+
 // EnsureWindowsExitBaseBinary guarantees a verified clean v6node-windows-amd64.exe
 // exists on disk (either via explicit -windows-exit-bin override or cached in <DataDir>/cache/)
 // without consuming RAM or recompiling per download.

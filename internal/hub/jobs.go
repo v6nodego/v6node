@@ -985,3 +985,260 @@ func (s *Service) EnqueueFleetAllocate(ctx context.Context, req model.FleetAlloc
 		}
 	})
 }
+
+const exitUpdateQueueKey = "__exit_update__"
+
+// EnqueueWindowsExitRollingUpdate validates targets, pre-warms Hub's verified Windows Exit binary cache,
+// and enqueues a rolling wave update job (default 3 machines/wave, idle nodes first, with circuit breaker).
+func (s *Service) EnqueueWindowsExitRollingUpdate(ctx context.Context, nodeIDs []string, batchSize int, force bool, allowedNodeIDs map[string]bool) (*model.HubJob, int, error) {
+	if batchSize <= 0 {
+		batchSize = 3
+	}
+	if batchSize > 10 {
+		batchSize = 10
+	}
+
+	binInfo, err := s.EnsureWindowsExitBinaryInfo(ctx)
+	if err != nil {
+		return nil, http.StatusBadGateway, err
+	}
+
+	allNodes, err := s.repo.ListNodes(ctx)
+	if err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
+	allNodes = s.EnrichNodes(allNodes)
+	byID := make(map[string]model.HubNode, len(allNodes))
+	for _, n := range allNodes {
+		byID[n.ID] = n
+	}
+
+	var targets []model.HubNode
+	if len(nodeIDs) > 0 {
+		seen := make(map[string]bool, len(nodeIDs))
+		for _, id := range nodeIDs {
+			id = strings.TrimSpace(id)
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			if allowedNodeIDs != nil && !allowedNodeIDs[id] {
+				return nil, http.StatusForbidden, errors.New("API key không có quyền truy cập node này")
+			}
+			n, ok := byID[id]
+			if !ok {
+				if len(nodeIDs) == 1 {
+					return nil, http.StatusNotFound, errors.New("không tìm thấy node")
+				}
+				continue
+			}
+			if n.Revoked {
+				if len(nodeIDs) == 1 {
+					return nil, http.StatusBadRequest, errors.New("node đã bị thu hồi")
+				}
+				continue
+			}
+			if n.NodeKind != model.NodeKindExit || !strings.EqualFold(n.OSType, "windows") {
+				if len(nodeIDs) == 1 {
+					return nil, http.StatusBadRequest, errors.New("Node Linux sử dụng chế độ sandboxing an toàn (không cấp quyền root cho agent). Hãy SSH chạy: sudo v6node update")
+				}
+				continue
+			}
+			if !s.broker.IsOnline(n.ID) {
+				if len(nodeIDs) == 1 {
+					return nil, http.StatusServiceUnavailable, fmt.Errorf("Windows Exit Node %q đang offline", n.Name)
+				}
+				continue
+			}
+			if !force && !model.IsOutdatedVersion(n.Version, binInfo.Version) {
+				if len(nodeIDs) == 1 {
+					return nil, http.StatusBadRequest, fmt.Errorf("Windows Exit Node %q đã ở phiên bản mới nhất (v%s)", n.Name, model.NormalizeVersion(n.Version))
+				}
+				continue
+			}
+			targets = append(targets, n)
+		}
+	} else {
+		for _, n := range allNodes {
+			if n.Revoked || !s.broker.IsOnline(n.ID) {
+				continue
+			}
+			if allowedNodeIDs != nil && !allowedNodeIDs[n.ID] {
+				continue
+			}
+			if n.NodeKind != model.NodeKindExit || !strings.EqualFold(n.OSType, "windows") {
+				continue
+			}
+			if !force && !model.IsOutdatedVersion(n.Version, binInfo.Version) {
+				continue
+			}
+			targets = append(targets, n)
+		}
+	}
+
+	if len(targets) == 0 {
+		return nil, http.StatusBadRequest, fmt.Errorf("không có Windows NAT Exit Node online nào cần cập nhật lên v%s", binInfo.Version)
+	}
+
+	// Prioritize idle machines (active_conns == 0) first so active proxy traffic is disrupted last.
+	sort.Slice(targets, func(i, j int) bool {
+		if targets[i].ActiveConns != targets[j].ActiveConns {
+			return targets[i].ActiveConns < targets[j].ActiveConns
+		}
+		return targets[i].Name < targets[j].Name
+	})
+
+	queueKey := exitUpdateQueueKey
+	jobNodeID := ""
+	if len(targets) == 1 {
+		queueKey = targets[0].ID
+		jobNodeID = targets[0].ID
+	}
+
+	verifyTimeout := s.cfg.UpdateVerifyTimeout
+	if verifyTimeout <= 0 {
+		verifyTimeout = 75 * time.Second
+	}
+
+	job := model.HubJob{
+		Kind:    model.JobKindExitRollingUpdate,
+		NodeID:  jobNodeID,
+		Total:   len(targets),
+		Message: fmt.Sprintf("Đang xếp hàng cập nhật %d Windows Exit Node lên v%s...", len(targets), binInfo.Version),
+	}
+
+	return s.jobs.enqueue(queueKey, job, func(jobCtx context.Context, j *model.HubJob, save func()) {
+		total := len(targets)
+		for start := 0; start < total; start += batchSize {
+			if jobCtx.Err() != nil {
+				j.Message = fmt.Sprintf("Đã hủy sau khi cập nhật %d/%d Windows Exit Node", j.Succeeded, total)
+				return
+			}
+			end := min(start+batchSize, total)
+			wave := targets[start:end]
+			j.Message = fmt.Sprintf("Đang cập nhật đợt %d–%d / %d Windows Exit Node lên v%s...", start+1, end, total, binInfo.Version)
+			save()
+
+			type waveOutcome struct {
+				nodeName string
+				ok       bool
+				errMsg   string
+			}
+			outcomes := make([]waveOutcome, len(wave))
+			var wg sync.WaitGroup
+			for idx, targetNode := range wave {
+				wg.Add(1)
+				go func(i int, tn model.HubNode) {
+					defer wg.Done()
+					oldEpoch := tn.SessionEpoch
+					if fresh, ferr := s.repo.GetNode(jobCtx, tn.ID); ferr == nil && fresh != nil {
+						oldEpoch = fresh.SessionEpoch
+					}
+
+					var trigResp model.ExitUpdateTriggerResponse
+					_, callErr := s.CallNodeJSONWithTimeout(jobCtx, tn.ID, http.MethodPost, "/agent/v1/exit/update", model.ExitUpdateTriggerRequest{
+						TargetVersion:  binInfo.Version,
+						ExpectedSHA256: binInfo.SHA256,
+						Force:          force,
+					}, &trigResp, 3*time.Minute)
+					if callErr != nil {
+						outcomes[i] = waveOutcome{nodeName: tn.Name, ok: false, errMsg: fmt.Sprintf("%s: %v", tn.Name, callErr)}
+						return
+					}
+					if trigResp.AlreadyLatest {
+						outcomes[i] = waveOutcome{nodeName: tn.Name, ok: true}
+						return
+					}
+					if !trigResp.Accepted {
+						msg := trigResp.Message
+						if msg == "" {
+							msg = "agent từ chối lệnh cập nhật"
+						}
+						outcomes[i] = waveOutcome{nodeName: tn.Name, ok: false, errMsg: fmt.Sprintf("%s: %s", tn.Name, msg)}
+						return
+					}
+
+					// Wait for the Exit Node to restart, reconnect with a newer session_epoch, and report target version.
+					deadline := time.Now().Add(verifyTimeout)
+					ticker := time.NewTicker(400 * time.Millisecond)
+					defer ticker.Stop()
+					var rollbackSeenAt time.Time
+					for {
+						select {
+						case <-jobCtx.Done():
+							outcomes[i] = waveOutcome{nodeName: tn.Name, ok: false, errMsg: "đã hủy"}
+							return
+						case <-ticker.C:
+							fresh, _ := s.repo.GetNode(jobCtx, tn.ID)
+							if fresh != nil && s.broker.IsOnline(tn.ID) && fresh.SessionEpoch > oldEpoch {
+								if force || model.CompareSemver(fresh.Version, binInfo.Version) >= 0 {
+									outcomes[i] = waveOutcome{nodeName: tn.Name, ok: true}
+									return
+								}
+								// Node restarted and reconnected still on older version -> likely auto-rolled back!
+								if rollbackSeenAt.IsZero() {
+									rollbackSeenAt = time.Now()
+								} else if time.Since(rollbackSeenAt) >= 1500*time.Millisecond {
+									outcomes[i] = waveOutcome{
+										nodeName: tn.Name,
+										ok:       false,
+										errMsg:   fmt.Sprintf("%s: đã khởi động lại nhưng vẫn ở v%s (đã tự rollback)", tn.Name, model.NormalizeVersion(fresh.Version)),
+									}
+									return
+								}
+							}
+							if time.Now().After(deadline) {
+								outcomes[i] = waveOutcome{
+									nodeName: tn.Name,
+									ok:       false,
+									errMsg:   fmt.Sprintf("%s: quá thời gian chờ kết nối lại với bản v%s", tn.Name, binInfo.Version),
+								}
+								return
+							}
+						}
+					}
+				}(idx, targetNode)
+			}
+			wg.Wait()
+
+			if jobCtx.Err() != nil {
+				j.Message = fmt.Sprintf("Đã hủy sau khi cập nhật %d/%d Windows Exit Node", j.Succeeded, total)
+				return
+			}
+
+			waveFailed := 0
+			for _, o := range outcomes {
+				if o.ok {
+					j.Succeeded++
+				} else {
+					j.Failed++
+					waveFailed++
+					if o.errMsg != "" {
+						j.LastError = o.errMsg
+					}
+				}
+				j.Done = j.Succeeded + j.Failed
+			}
+			save()
+
+			// Circuit Breaker: halt remaining waves if >50% (and at least 2 nodes) of this wave failed!
+			remaining := total - end
+			if remaining > 0 && waveFailed >= 2 && waveFailed*2 > len(wave) {
+				j.Failed += remaining
+				j.Done = total
+				j.LastError = fmt.Sprintf("Circuit Breaker: dừng cập nhật cuốn chiếu vì %d/%d máy ở đợt trước thất bại (%s)", waveFailed, len(wave), j.LastError)
+				j.Message = fmt.Sprintf("Tự động dừng để bảo vệ Fleet: %d thành công, %d lỗi/chưa chạy", j.Succeeded, j.Failed)
+				save()
+				return
+			}
+		}
+
+		if j.Failed == 0 {
+			j.Message = fmt.Sprintf("Đã cập nhật thành công %d/%d Windows Exit Node lên v%s", j.Succeeded, total, binInfo.Version)
+		} else if j.Succeeded > 0 {
+			j.Message = fmt.Sprintf("Cập nhật hoàn tất một phần: %d thành công, %d lỗi", j.Succeeded, j.Failed)
+		} else {
+			j.Message = fmt.Sprintf("Cập nhật thất bại (%d máy lỗi)", j.Failed)
+		}
+	})
+}

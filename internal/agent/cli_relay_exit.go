@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"v6node/internal/model"
 	"v6node/internal/netmgr"
 	"v6node/internal/tray"
 )
@@ -181,6 +182,9 @@ func cmdExitAgent(args []string) error {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	if useTray {
+		cfg.OnSelfUpdateShutdown = func() { cancel() }
+	}
 
 	svc, err := NewExitService(ctx, cfg)
 	if err != nil {
@@ -244,6 +248,16 @@ func cmdExitAgent(args []string) error {
 					return fmt.Sprintf("Đa IPv6 SẴN SÀNG (%s trên %s)!", caps.IPv6Subnet, caps.Iface)
 				}
 				return "Chưa bật đa IPv6: " + caps.IPv6MultiReason
+			},
+			OnCheckUpdate: func(c context.Context) string {
+				res, err := svc.TriggerSelfUpdate(c, model.ExitUpdateTriggerRequest{})
+				if err != nil {
+					return "Lỗi cập nhật: " + err.Error()
+				}
+				if res.Message != "" {
+					return res.Message
+				}
+				return "Đã kiểm tra cập nhật xong."
 			},
 			OnUninstall: func() (bool, error) {
 				// Release in-process ExitService first (without cancelling tray message loop yet)
@@ -342,6 +356,12 @@ func cmdTray(args []string) error {
 		return strings.TrimSpace(string(b))
 	}
 
+	var (
+		reloadMu      sync.Mutex
+		mismatchCount int
+		reloading     bool
+	)
+
 	return tray.Run(ctx, tray.Callbacks{
 		FetchStatus: func(c context.Context) tray.Snapshot {
 			req, _ := http.NewRequestWithContext(c, http.MethodGet, baseURL+"/agent/v1/exit/tray-status", nil)
@@ -372,6 +392,37 @@ func cmdTray(args []string) error {
 					QuitLabel:  "Thoát khay hệ thống",
 				}
 			}
+			// Seamless Session-1 Tray Companion auto-reload when background Windows Service upgraded to a newer version!
+			if runtime.GOOS == "windows" && ts.Version != "" && model.CompareSemver(ts.Version, Version) != 0 {
+				reloadMu.Lock()
+				mismatchCount++
+				shouldReload := mismatchCount >= 2 && !reloading
+				if shouldReload {
+					reloading = true
+				}
+				reloadMu.Unlock()
+				if shouldReload {
+					go func() {
+						if exePath, eerr := os.Executable(); eerr == nil {
+							newExe := filepath.Join(filepath.Dir(exePath), "v6node.exe")
+							if _, serr := os.Stat(newExe); serr == nil {
+								if lerr := launchHeadlessProcess(newExe, "tray", "-data-dir", *dataDir, "-socket", *socketPath); lerr == nil {
+									time.Sleep(300 * time.Millisecond)
+									cancel()
+									return
+								}
+							}
+						}
+						reloadMu.Lock()
+						reloading = false
+						reloadMu.Unlock()
+					}()
+				}
+			} else if ts.Version != "" {
+				reloadMu.Lock()
+				mismatchCount = 0
+				reloadMu.Unlock()
+			}
 			return formatExitTraySnapshot(ts, "Thoát khay hệ thống")
 		},
 		OnProbeIPv6: func(c context.Context) string {
@@ -392,6 +443,37 @@ func cmdTray(args []string) error {
 				return fmt.Sprintf("Đa IPv6 SẴN SÀNG (%s trên %s)!", caps.IPv6Subnet, caps.Iface)
 			}
 			return "Chưa bật đa IPv6: " + caps.IPv6MultiReason
+		},
+		OnCheckUpdate: func(c context.Context) string {
+			updCli := &http.Client{Timeout: 3 * time.Minute}
+			req, _ := http.NewRequestWithContext(c, http.MethodPost, baseURL+"/agent/v1/exit/update", strings.NewReader("{}"))
+			req.Header.Set("Content-Type", "application/json")
+			if tok := readToken(); tok != "" {
+				req.Header.Set("X-V6Node-Local-Token", tok)
+			}
+			resp, err := updCli.Do(req)
+			if err != nil {
+				return "Không kết nối được dịch vụ v6node-exit: " + err.Error()
+			}
+			defer resp.Body.Close()
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			if resp.StatusCode >= 300 {
+				var errObj struct {
+					Error string `json:"error"`
+				}
+				if json.Unmarshal(raw, &errObj) == nil && errObj.Error != "" {
+					return errObj.Error
+				}
+				return fmt.Sprintf("Cập nhật thất bại (HTTP %d)", resp.StatusCode)
+			}
+			var res model.ExitUpdateTriggerResponse
+			if err := json.Unmarshal(raw, &res); err != nil {
+				return "Đã gửi lệnh cập nhật."
+			}
+			if res.Message != "" {
+				return res.Message
+			}
+			return "Đã kiểm tra cập nhật xong."
 		},
 		OnUninstall: func() (bool, error) {
 			return UninstallWindowsExitAll(*dataDir, true)

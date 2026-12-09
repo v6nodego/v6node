@@ -172,8 +172,9 @@ const (
 	JobKindIPv6Rotate      = "ipv6_rotate"
 	JobKindIPv6Delete      = "ipv6_delete"
 	JobKindVPNDelete       = "vpn_delete"
-	JobKindEgressModeBatch = "egress_mode_batch"
-	JobKindFleetAllocate   = "fleet_allocate"
+	JobKindEgressModeBatch   = "egress_mode_batch"
+	JobKindFleetAllocate     = "fleet_allocate"
+	JobKindExitRollingUpdate = "exit_rolling_update"
 )
 
 // API Key scopes.
@@ -1164,4 +1165,49 @@ type AsyncJobResponse struct {
 	Total    int     `json:"total"`
 	Message  string  `json:"message,omitempty"`
 	Job      *HubJob `json:"job,omitempty"`
+}
+
+// ExitUpdateInfo is returned by Central Hub over the authenticated yamux tunnel (GET /_tunnel/exit/update-info).
+type ExitUpdateInfo struct {
+	TargetVersion     string `json:"target_version"`
+	SHA256            string `json:"sha256,omitempty"`
+	Size              int64  `json:"size,omitempty"`
+	AutoUpdateEnabled bool   `json:"auto_update_enabled"`
+	AutoUpdateIdleOnly bool  `json:"auto_update_idle_only"`
+}
+
+// ExitUpdateTriggerRequest instructs a Windows NAT Exit Node to download, verify, and apply a new binary.
+type ExitUpdateTriggerRequest struct {
+	TargetVersion  string `json:"target_version,omitempty"`
+	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
+	Force          bool   `json:"force,omitempty"`
+	CheckOnly      bool   `json:"check_only,omitempty"`
+}
+
+// ExitUpdateTriggerResponse reports whether an Exit Node accepted a self-update or is already up to date.
+type ExitUpdateTriggerResponse struct {
+	Accepted       bool   `json:"accepted"`
+	AlreadyLatest  bool   `json:"already_latest,omitempty"`
+	CurrentVersion string `json:"current_version"`
+	TargetVersion  string `json:"target_version"`
+	Mode           string `json:"mode,omitempty"` // service | portable | mock
+	Message        string `json:"message,omitempty"`
+}
+
+// ExitUpdateReport is pushed by an Exit Node over yamux after a rollback or update failure.
+type ExitUpdateReport struct {
+	Status        string `json:"status"` // rolled_back | failed | succeeded
+	FromVersion   string `json:"from_version"`
+	TargetVersion string `json:"target_version"`
+	Error         string `json:"error,omitempty"`
+}
+
+// FleetUpdateStatus summarizes current Hub target version, auto-update settings, and outdated node counts.
+type FleetUpdateStatus struct {
+	HubVersion             string `json:"hub_version"`
+	WindowsExitTarget      string `json:"windows_exit_target"`
+	AutoUpdateWindowsExit  bool   `json:"auto_update_windows_exit"`
+	AutoUpdateIdleOnly     bool   `json:"auto_update_idle_only"`
+	OutdatedWindowsExits   int    `json:"outdated_windows_exits"`
+	OutdatedLinuxNodes     int    `json:"outdated_linux_nodes"`
 }
