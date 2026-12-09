@@ -9,6 +9,11 @@ import {
   ShieldCheck,
   MonitorDown,
   Info,
+  Link2,
+  Link2Off,
+  Copy,
+  Check,
+  RotateCw,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { ExitInstaller, HubNode } from '../types';
@@ -34,11 +39,13 @@ export const ExitInstallersModal: React.FC<Props> = ({ relayNodes, onClose }) =>
   const [relayTransport, setRelayTransport] = useState<'auto' | 'quic' | 'tcp'>('auto');
   const [maxUses, setMaxUses] = useState(0);
   const [expiresHours, setExpiresHours] = useState(0);
+  const [publicDownload, setPublicDownload] = useState(true);
   const [creating, setCreating] = useState(false);
 
   // Per-row action state
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const loadList = async () => {
     setLoading(true);
@@ -78,6 +85,7 @@ export const ExitInstallersModal: React.FC<Props> = ({ relayNodes, onClose }) =>
           relay_transport: relayTransport,
           max_uses: Number(maxUses) || 0,
           expires_hours: Number(expiresHours) || 0,
+          public_download: publicDownload,
         },
       });
       setItems((prev) => [created, ...prev]);
@@ -86,8 +94,9 @@ export const ExitInstallersModal: React.FC<Props> = ({ relayNodes, onClose }) =>
       setTags('');
       setMaxUses(0);
       setExpiresHours(0);
+      setPublicDownload(true);
       setShowForm(false);
-      setOkMsg(`Đã tạo bộ cài "${created.name}". Nhấn "Tải .exe" để tải về và gửi cho các máy Windows.`);
+      setOkMsg(`Đã tạo bộ cài "${created.name}". Bạn có thể bấm "Tải .exe" hoặc "Copy link" để gửi trực tiếp cho máy Windows.`);
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : 'Tạo bộ cài thất bại');
     } finally {
@@ -144,13 +153,44 @@ export const ExitInstallersModal: React.FC<Props> = ({ relayNodes, onClose }) =>
     setOkMsg('');
     try {
       await apiFetch(`/api/v1/exit-installers/${inst.id}/revoke`, { method: 'POST' });
-      setItems((prev) => prev.map((x) => (x.id === inst.id ? { ...x, revoked: true } : x)));
+      setItems((prev) => prev.map((x) => (x.id === inst.id ? { ...x, revoked: true, download_url: '' } : x)));
       setOkMsg(`Đã thu hồi bộ cài "${inst.name}".`);
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : 'Thu hồi thất bại');
     } finally {
       setBusyId(null);
     }
+  };
+
+  const handleUpdateShare = async (inst: ExitInstaller, opts: { public_download?: boolean; rotate_token?: boolean }) => {
+    setBusyId(inst.id);
+    setErrMsg('');
+    setOkMsg('');
+    try {
+      const updated = await apiFetch<ExitInstaller>(`/api/v1/exit-installers/${inst.id}/share`, {
+        method: 'POST',
+        body: opts,
+      });
+      setItems((prev) => prev.map((x) => (x.id === inst.id ? updated : x)));
+      if (opts.rotate_token) {
+        setOkMsg(`Đã đổi link tải mới cho "${inst.name}" (link cũ lập tức vô hiệu, các máy đã cài không bị ảnh hưởng).`);
+      } else if (opts.public_download === false) {
+        setOkMsg(`Đã tắt link tải công khai của "${inst.name}".`);
+      } else if (opts.public_download === true) {
+        setOkMsg(`Đã bật link tải công khai cho "${inst.name}".`);
+      }
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Cập nhật link tải thất bại');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleCopyLink = (inst: ExitInstaller) => {
+    if (!inst.download_url) return;
+    void navigator.clipboard.writeText(inst.download_url);
+    setCopiedId(inst.id);
+    setTimeout(() => setCopiedId((cur) => (cur === inst.id ? null : cur)), 1800);
   };
 
   const handleDelete = async (inst: ExitInstaller) => {
@@ -358,6 +398,15 @@ export const ExitInstallersModal: React.FC<Props> = ({ relayNodes, onClose }) =>
                   />
                 </div>
               </div>
+              <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none pt-0.5">
+                <input
+                  type="checkbox"
+                  checked={publicDownload}
+                  onChange={(e) => setPublicDownload(e.target.checked)}
+                  className="rounded border-slate-600 bg-slate-900 text-amber-500"
+                />
+                <span>Bật link tải trực tiếp (người nhận mở trình duyệt trên máy Windows là tải được <code>.exe</code> ngay, không cần đăng nhập Hub)</span>
+              </label>
               <div className="flex justify-end gap-2 pt-1">
                 <button
                   type="button"
@@ -504,6 +553,76 @@ export const ExitInstallersModal: React.FC<Props> = ({ relayNodes, onClose }) =>
                         </button>
                       </div>
                     </div>
+
+                    {/* Shareable Direct Download Link Bar */}
+                    {!inst.revoked && !expired && (
+                      <div className="mt-3 pt-3 border-t border-slate-800/80 flex flex-wrap items-center gap-2">
+                        {inst.public_download && inst.download_url ? (
+                          <>
+                            <div className="flex-1 min-w-[200px] flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/90 px-2.5 py-1.5">
+                              <Link2 className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+                              <code className="text-[11px] text-sky-300 truncate select-all" title={inst.download_url}>
+                                {inst.download_url}
+                              </code>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyLink(inst)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 px-2.5 py-1.5 text-xs font-medium text-sky-200 cursor-pointer"
+                              title="Copy link tải trực tiếp để gửi cho máy Windows"
+                            >
+                              {copiedId === inst.id ? (
+                                <>
+                                  <Check className="h-3.5 w-3.5 text-emerald-400" />
+                                  Đã copy
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="h-3.5 w-3.5" />
+                                  Copy link
+                                </>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyId === inst.id}
+                              onClick={() => void handleUpdateShare(inst, { rotate_token: true })}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 px-2 py-1.5 text-xs text-slate-300 cursor-pointer"
+                              title="Đổi sang link tải mới (link cũ lập tức vô hiệu)"
+                            >
+                              <RotateCw className="h-3.5 w-3.5" />
+                              Đổi link
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyId === inst.id}
+                              onClick={() => void handleUpdateShare(inst, { public_download: false })}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 px-2 py-1.5 text-xs text-slate-400 hover:text-amber-200 cursor-pointer"
+                              title="Tắt link tải công khai (chỉ Admin mới tải được trong Web UI)"
+                            >
+                              <Link2Off className="h-3.5 w-3.5" />
+                              Tắt link
+                            </button>
+                          </>
+                        ) : (
+                          <div className="flex items-center justify-between w-full gap-2 text-xs text-slate-500">
+                            <span className="inline-flex items-center gap-1.5">
+                              <Link2Off className="h-3.5 w-3.5" />
+                              Link tải công khai đang tắt (chỉ Admin đã đăng nhập mới tải được).
+                            </span>
+                            <button
+                              type="button"
+                              disabled={busyId === inst.id}
+                              onClick={() => void handleUpdateShare(inst, { public_download: true })}
+                              className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 px-2.5 py-1 text-xs text-sky-200 cursor-pointer"
+                            >
+                              <Link2 className="h-3.5 w-3.5" />
+                              Bật link tải
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -529,7 +648,7 @@ export const ExitInstallersModal: React.FC<Props> = ({ relayNodes, onClose }) =>
             </ul>
             <div className="flex items-center gap-1.5 text-[11px] text-slate-500 pt-0.5">
               <Info className="h-3.5 w-3.5 shrink-0" />
-              <span>Mỗi máy Windows mới tự đăng ký qua bộ cài sẽ xuất hiện ngay trong Cảnh báo gần đây & Danh sách Node.</span>
+              <span>Link tải <code>/api/v1/d/&lt;token&gt;</code> có chống bot preview (Zalo/Telegram), rate-limit 10 lượt/phút/IP và tự khóa khi thu hồi, hết hạn hoặc đủ lượt. Nếu bật Cloudflare Access trên domain Hub, hãy Bypass thêm <code>/api/v1/d/*</code>.</span>
             </div>
           </div>
         </div>

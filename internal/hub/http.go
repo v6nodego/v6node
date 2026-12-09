@@ -128,6 +128,11 @@ func (s *Service) Handler() http.Handler {
 	// Quick Rotate Link (H9): 128-bit token, anti-bot preview, GET requires ?go=1, POST rotates immediately, 15s cooldown, no creds.
 	mux.HandleFunc("/api/v1/r/{token}", s.handleQuickRotate)
 
+	// Shareable 1-Click Windows Exit Installer Download Link: 192-bit token, rate-limited, anti-bot preview, enforces revoked/expired/max_uses.
+	mux.HandleFunc("GET /api/v1/d/{token}", func(w http.ResponseWriter, r *http.Request) {
+		s.ServePublicExitInstaller(w, r, r.PathValue("token"))
+	})
+
 	// --- Session Auth Endpoints ---
 
 	mux.HandleFunc("POST /api/v1/auth/login", func(w http.ResponseWriter, r *http.Request) {
@@ -365,6 +370,9 @@ func (s *Service) Handler() http.Handler {
 		if list == nil {
 			list = []model.ExitInstaller{}
 		}
+		for i := range list {
+			s.attachInstallerDownloadURL(r, &list[i])
+		}
 		writeJSON(w, http.StatusOK, list)
 	}))
 
@@ -379,7 +387,26 @@ func (s *Service) Handler() http.Handler {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		s.attachInstallerDownloadURL(r, inst)
 		writeJSON(w, http.StatusCreated, inst)
+	}))
+
+	mux.HandleFunc("POST /api/v1/exit-installers/{id}/share", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		var body struct {
+			PublicDownload *bool `json:"public_download"`
+			RotateToken    bool  `json:"rotate_token"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		inst, err := s.repo.UpdateExitInstallerShare(r.Context(), r.PathValue("id"), body.PublicDownload, body.RotateToken)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.attachInstallerDownloadURL(r, inst)
+		writeJSON(w, http.StatusOK, inst)
 	}))
 
 	mux.HandleFunc("POST /api/v1/exit-installers/{id}/revoke", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {

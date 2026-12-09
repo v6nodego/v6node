@@ -157,6 +157,9 @@ func TestHubReusableWindowsExitInstallerE2E(t *testing.T) {
 	if inst.ID == "" || inst.RelayNodeID != relayEnr.NodeID || inst.MaxUses != 2 {
 		t.Fatalf("unexpected created installer: %+v", inst)
 	}
+	if !inst.PublicDownload || !strings.HasPrefix(inst.DownloadURL, ts.URL+"/api/v1/d/") {
+		t.Fatalf("expected public download URL on created installer, got: public=%v url=%q", inst.PublicDownload, inst.DownloadURL)
+	}
 
 	// Ensure GET /api/v1/exit-installers lists it without exposing raw token fields
 	respL, rawL := doJSON(t, cli, http.MethodGet, ts.URL+"/api/v1/exit-installers", "", sessCookie, "", nil)
@@ -195,6 +198,80 @@ func TestHubReusableWindowsExitInstallerE2E(t *testing.T) {
 	if !bytes.Equal(exe1, exe2) {
 		t.Fatalf("re-downloading same installer profile produced different bytes (non-deterministic SHA-256)")
 	}
+
+	// Verify unauthenticated public share link downloads exact same SHA-256 .exe,
+	// HEAD returns Content-Length with empty body, and chat preview bots get lightweight HTML instead of binary.
+	pubResp, err := cli.Get(inst.DownloadURL)
+	if err != nil {
+		t.Fatalf("public share download failed: %v", err)
+	}
+	pubBytes, _ := io.ReadAll(pubResp.Body)
+	_ = pubResp.Body.Close()
+	if pubResp.StatusCode != http.StatusOK || !bytes.Equal(pubBytes, exe1) {
+		t.Fatalf("public share download mismatch: status=%d len=%d wantLen=%d", pubResp.StatusCode, len(pubBytes), len(exe1))
+	}
+
+	headReq, _ := http.NewRequest(http.MethodHead, inst.DownloadURL, nil)
+	headResp, err := cli.Do(headReq)
+	if err != nil {
+		t.Fatalf("HEAD public share link: %v", err)
+	}
+	headBody, _ := io.ReadAll(headResp.Body)
+	_ = headResp.Body.Close()
+	if headResp.StatusCode != http.StatusOK || len(headBody) != 0 || headResp.Header.Get("Content-Length") != fmt.Sprintf("%d", len(exe1)) {
+		t.Fatalf("unexpected HEAD response: status=%d bodyLen=%d cl=%s", headResp.StatusCode, len(headBody), headResp.Header.Get("Content-Length"))
+	}
+
+	botReq, _ := http.NewRequest(http.MethodGet, inst.DownloadURL, nil)
+	botReq.Header.Set("User-Agent", "TelegramBot (like TwitterBot)")
+	botResp, err := cli.Do(botReq)
+	if err != nil {
+		t.Fatalf("bot preview request: %v", err)
+	}
+	botBody, _ := io.ReadAll(botResp.Body)
+	_ = botResp.Body.Close()
+	if botResp.StatusCode != http.StatusOK || !strings.Contains(botResp.Header.Get("Content-Type"), "text/html") || len(botBody) > 2048 {
+		t.Fatalf("expected lightweight HTML preview for chat bot, got status=%d ct=%s len=%d", botResp.StatusCode, botResp.Header.Get("Content-Type"), len(botBody))
+	}
+
+	// Toggle public download OFF -> must reject 403; then re-enable + rotate token -> old URL 404, new URL 200!
+	oldShareURL := inst.DownloadURL
+	respOff, _ := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/exit-installers/"+inst.ID+"/share", "", sessCookie, csrf, map[string]any{
+		"public_download": false,
+	})
+	if respOff.StatusCode != http.StatusOK {
+		t.Fatalf("disable public share failed: %d", respOff.StatusCode)
+	}
+	respBlockedOff, _ := cli.Get(oldShareURL)
+	_ = respBlockedOff.Body.Close()
+	if respBlockedOff.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when public_download=false, got %d", respBlockedOff.StatusCode)
+	}
+
+	respRot, rawRot := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/exit-installers/"+inst.ID+"/share", "", sessCookie, csrf, map[string]any{
+		"public_download": true,
+		"rotate_token":    true,
+	})
+	if respRot.StatusCode != http.StatusOK {
+		t.Fatalf("rotate share token failed: %d %s", respRot.StatusCode, string(rawRot))
+	}
+	var instRot model.ExitInstaller
+	_ = json.Unmarshal(rawRot, &instRot)
+	if instRot.DownloadURL == "" || instRot.DownloadURL == oldShareURL {
+		t.Fatalf("expected rotated download URL, old=%q new=%q", oldShareURL, instRot.DownloadURL)
+	}
+	respOld404, _ := cli.Get(oldShareURL)
+	_ = respOld404.Body.Close()
+	if respOld404.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for rotated-out share URL, got %d", respOld404.StatusCode)
+	}
+	respNew200, _ := cli.Get(instRot.DownloadURL)
+	newBytes, _ := io.ReadAll(respNew200.Body)
+	_ = respNew200.Body.Close()
+	if respNew200.StatusCode != http.StatusOK || !bytes.Equal(newBytes, exe1) {
+		t.Fatalf("expected rotated share URL to stream identical .exe, status=%d len=%d", respNew200.StatusCode, len(newBytes))
+	}
+	inst.DownloadURL = instRot.DownloadURL
 	if !strings.Contains(hdr1.Get("Content-Disposition"), "v6node-exit-van-phong-hn.exe") {
 		t.Fatalf("unexpected Content-Disposition: %s", hdr1.Get("Content-Disposition"))
 	}
@@ -267,10 +344,15 @@ func TestHubReusableWindowsExitInstallerE2E(t *testing.T) {
 		t.Fatalf("expected collision-free PC #2 name 'vp-DESKTOP-PC-2', got %q", enr2.Name)
 	}
 
-	// PC #3 must be rejected because max_uses == 2
+	// PC #3 must be rejected because max_uses == 2, and public download link must now return 410 Gone
 	r3, b3 := enrollFakePC("win-machine-003", "DESKTOP-PC", embCfg.EnrollToken)
 	if r3.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected PC #3 to fail with 400 (max_uses reached), got %d: %s", r3.StatusCode, string(b3))
+	}
+	respExhausted, _ := cli.Get(inst.DownloadURL)
+	_ = respExhausted.Body.Close()
+	if respExhausted.StatusCode != http.StatusGone {
+		t.Fatalf("expected 410 Gone on exhausted public share link, got %d", respExhausted.StatusCode)
 	}
 
 	// Verify both enrolled nodes have tags + auto-attached to relay-win-test, and Hub recorded enroll alerts
@@ -350,6 +432,11 @@ func TestHubReusableWindowsExitInstallerE2E(t *testing.T) {
 	_ = respRevDL.Body.Close()
 	if respRevDL.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected revoked installer download to return 400, got %d", respRevDL.StatusCode)
+	}
+	respRevPub, _ := cli.Get(instU.DownloadURL)
+	_ = respRevPub.Body.Close()
+	if respRevPub.StatusCode != http.StatusGone {
+		t.Fatalf("expected revoked public download URL to return 410 Gone, got %d", respRevPub.StatusCode)
 	}
 
 	rBlocked, _ := enrollFakePC("win-machine-revoked", "LATE-PC", cfgU.EnrollToken)

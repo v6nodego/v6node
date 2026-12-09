@@ -99,11 +99,12 @@ type Service struct {
 	revLatest map[string]int64
 
 	// Rate limiters
-	loginLimiter  *auth.BoundedLimiter
-	echoLimiter   *auth.BoundedLimiter
-	rotateLimiter *auth.BoundedLimiter
-	checkLimiter  *auth.BoundedLimiter
-	enrollLimiter *auth.BoundedLimiter
+	loginLimiter    *auth.BoundedLimiter
+	echoLimiter     *auth.BoundedLimiter
+	rotateLimiter   *auth.BoundedLimiter
+	checkLimiter    *auth.BoundedLimiter
+	enrollLimiter   *auth.BoundedLimiter
+	downloadLimiter *auth.BoundedLimiter
 
 	winBinMu sync.Mutex
 
@@ -200,11 +201,12 @@ func NewService(cfg Config) (*Service, error) {
 		stats:         make(map[string]*nodeStatsBucket),
 		revConds:      make(map[string]*sync.Cond),
 		revLatest:     make(map[string]int64),
-		loginLimiter:  auth.NewBoundedLimiter(10000, 10, time.Minute, 5*time.Minute),
-		echoLimiter:   auth.NewBoundedLimiter(20000, 120, time.Minute, time.Minute),
-		rotateLimiter: auth.NewBoundedLimiter(20000, 30, time.Minute, 2*time.Minute),
-		checkLimiter:  auth.NewBoundedLimiter(5000, 30, time.Minute, time.Minute),
-		enrollLimiter: auth.NewBoundedLimiter(10000, 15, time.Minute, 5*time.Minute),
+		loginLimiter:    auth.NewBoundedLimiter(10000, 10, time.Minute, 5*time.Minute),
+		echoLimiter:     auth.NewBoundedLimiter(20000, 120, time.Minute, time.Minute),
+		rotateLimiter:   auth.NewBoundedLimiter(20000, 30, time.Minute, 2*time.Minute),
+		checkLimiter:    auth.NewBoundedLimiter(5000, 30, time.Minute, time.Minute),
+		enrollLimiter:   auth.NewBoundedLimiter(10000, 15, time.Minute, 5*time.Minute),
+		downloadLimiter: auth.NewBoundedLimiter(10000, 10, time.Minute, 5*time.Minute),
 		httpClient:    &http.Client{Timeout: 10 * time.Second},
 	}
 

@@ -1091,6 +1091,9 @@ type ExitInstaller struct {
 	UsedCount      int        `json:"used_count"`
 	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
 	Revoked        bool       `json:"revoked"`
+	PublicDownload bool       `json:"public_download"`
+	DownloadURL    string     `json:"download_url,omitempty"`
+	ShareToken     string     `json:"-"` // decrypted in memory only to assemble DownloadURL
 	LastUsedAt     *time.Time `json:"last_used_at,omitempty"`
 	CreatedAt      time.Time  `json:"created_at"`
 	UpdatedAt      time.Time  `json:"updated_at"`
@@ -1106,4 +1109,5 @@ type CreateExitInstallerRequest struct {
 	Tags           []string `json:"tags,omitempty"`
 	MaxUses        int      `json:"max_uses,omitempty"`       // 0 = unlimited
 	ExpiresHours   int      `json:"expires_hours,omitempty"`  // 0 = never expires
+	PublicDownload *bool    `json:"public_download,omitempty"` // default true
 }

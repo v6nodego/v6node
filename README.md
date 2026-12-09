@@ -42,7 +42,7 @@ curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/instal
 - **Cách đơn giản nhất (1 domain duy nhất)**: Tạo 1 Public Hostname (vd `hub.domain.com`) trỏ về `http://127.0.0.1:8038`. Dùng luôn trang đăng nhập sẵn có của `v6node-hub` (bcrypt + HttpOnly cookie + CSRF + rate-limit). *(Mặc định Cloudflare đã đặt **Pseudo IPv4 = Off**, chỉ cần kiểm tra nếu bạn từng tự bật lên.)*
 - **Tùy chọn nâng cao (nếu muốn bật thêm Cloudflare Access/OTP trước Web UI)**: Tách 2 Public Hostname cùng trỏ về `http://127.0.0.1:8038`:
   - `hub.domain.com` → Bật Cloudflare Access cho Web UI.
-  - `api.domain.com` → Bypass Access + WAF Skip Rule cho `/api/v1/agent/*`, `/api/v1/r/*`, `/api/v1/echo`.
+  - `api.domain.com` → Bypass Access + WAF Skip Rule cho `/api/v1/agent/*`, `/api/v1/r/*`, `/api/v1/d/*`, `/api/v1/echo`.
 
 ### Bước 2 — Cài VPS Node & Tự động Enroll vào Hub (hỗ trợ chạy chung ngay trên VPS Hub!)
 > **Chỉ có 1 VPS?** Bạn hoàn toàn có thể cài `v6node` (Node) **ngay trên chính VPS đang chạy `v6node-hub`** (tổng RAM cả Hub + Node + `cloudflared` chỉ ~40–60 MB, tách biệt user & port nên không xung đột).
@@ -67,7 +67,7 @@ curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/instal
 
 ### Bước 2B — Cài NAT Exit Node trên máy Windows (Bộ cài 1-Click `.exe` hoặc PowerShell, không cần mở port router)
 - **Cách 1 — Bộ cài 1-Click `.exe` dùng nhiều máy (Khuyên dùng, giống MeshCentral)**:
-  Mở Web UI → nhấn **Bộ cài Windows (.exe)** → tạo hồ sơ bộ cài (chọn sẵn Relay Node, Tags, chế độ `Auto` / `Service` / `Portable`, giới hạn lượt dùng hoặc không giới hạn) → nhấn **Tải `.exe`**.
+  Mở Web UI → nhấn **Bộ cài Windows (.exe)** → tạo hồ sơ bộ cài (chọn sẵn Relay Node, Tags, chế độ `Auto` / `Service` / `Portable`, giới hạn lượt dùng hoặc không giới hạn) → bấm **Tải `.exe`** hoặc **Copy link** (`/api/v1/d/<token>`, mở trực tiếp trên trình duyệt máy Windows không cần đăng nhập Hub; có thể tắt/đổi link độc lập, chống bot preview & rate-limit).
   Chép và click đúp file `.exe` đó trên bất kỳ máy Windows nào — tự ẩn cửa sổ terminal hoàn toàn (`conhost --headless`), tự gỡ token trước khi chép `v6node.exe` sạch vào hệ thống, tự đặt tên theo `ComputerName` (tự tránh trùng `-2`, `-3`), tự gắn Relay và chạy ẩn trong System Tray. Thu hồi bộ cài trên Hub chỉ chặn máy mới, không ngắt các máy đã cài.
 - **Cách 2 — PowerShell 1-liner (cho từng máy đơn lẻ)**:
   Mở Web UI → nhấn **Thêm VPS Node** → chọn **NAT Exit (Windows / Linux)** → mở **PowerShell (Run as Administrator)** và dán:

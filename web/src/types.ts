@@ -274,5 +274,7 @@ export interface ExitInstaller {
   used_count: number;
   expires_at?: string;
   revoked: boolean;
+  public_download?: boolean;
+  download_url?: string;
   created_at: string;
 }

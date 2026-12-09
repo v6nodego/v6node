@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"os"
@@ -17,6 +18,8 @@ import (
 	"unicode"
 
 	"v6node/internal/installer"
+	"v6node/internal/model"
+	"v6node/internal/tunnel"
 )
 
 const windowsExitAssetName = "v6node-windows-amd64.exe"
@@ -224,8 +227,95 @@ func slugifyInstallerFile(name string) string {
 	return s
 }
 
+func (s *Service) attachInstallerDownloadURL(r *http.Request, inst *model.ExitInstaller) {
+	if inst == nil {
+		return
+	}
+	if !inst.PublicDownload || inst.Revoked || inst.ShareToken == "" {
+		inst.DownloadURL = ""
+		return
+	}
+	baseURL := s.resolveInstallerHubURL(r)
+	if baseURL == "" {
+		inst.DownloadURL = ""
+		return
+	}
+	inst.DownloadURL = baseURL + "/api/v1/d/" + inst.ShareToken
+}
+
+func isLinkPreviewBot(ua string) bool {
+	u := strings.ToLower(ua)
+	for _, bot := range []string{
+		"telegrambot", "slackbot", "discordbot", "whatsapp",
+		"facebookexternalhit", "twitterbot", "linkedinbot",
+		"skypeuripreview", "viber", "zalo",
+	} {
+		if strings.Contains(u, bot) {
+			return true
+		}
+	}
+	return false
+}
+
+func writePublicDownloadError(w http.ResponseWriter, r *http.Request, code int, msg string) {
+	if strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html") {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(code)
+		_, _ = fmt.Fprintf(w, `<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>v6node — Không thể tải bộ cài</title></head><body style="font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px"><div style="max-width:460px;background:#1e293b;border:1px solid #334155;border-radius:16px;padding:28px;text-align:center"><h2 style="margin:0 0 12px;color:#fda4af;font-size:20px">Không thể tải bộ cài Windows</h2><p style="margin:0;color:#cbd5e1;font-size:14px;line-height:1.6">%s</p></div></body></html>`, html.EscapeString(msg))
+		return
+	}
+	writeErr(w, code, msg)
+}
+
+// ServePublicExitInstaller streams a stamped Windows .exe installer via an unauthenticated
+// 192-bit share link (/api/v1/d/{token}) with rate limiting, anti-bot preview guard,
+// and revocation/expiry/max_uses enforcement.
+func (s *Service) ServePublicExitInstaller(w http.ResponseWriter, r *http.Request, rawShareTok string) {
+	if isLinkPreviewBot(r.UserAgent()) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `<!doctype html><html lang="vi"><head><meta charset="utf-8"><title>v6node — Bộ cài 1-Click Windows NAT Exit (.exe)</title><meta property="og:title" content="v6node — Bộ cài Windows NAT Exit (.exe)"><meta property="og:description" content="Mở liên kết trên trình duyệt máy Windows để tải xuống file cài đặt tự động."></head><body>v6node Windows NAT Exit Installer</body></html>`)
+		return
+	}
+
+	clientIP := tunnel.ExtractClientIP(r)
+	if !s.downloadLimiter.Allow(clientIP) {
+		writePublicDownloadError(w, r, http.StatusTooManyRequests, "Quá nhiều lượt tải từ IP của bạn. Vui lòng thử lại sau 1 phút.")
+		return
+	}
+
+	inst, rawTok, err := s.repo.GetExitInstallerByShareToken(r.Context(), rawShareTok)
+	if err != nil {
+		writePublicDownloadError(w, r, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if inst == nil {
+		writePublicDownloadError(w, r, http.StatusNotFound, "Liên kết tải bộ cài không tồn tại hoặc đã bị quản trị viên thay đổi.")
+		return
+	}
+	if !inst.PublicDownload {
+		writePublicDownloadError(w, r, http.StatusForbidden, "Liên kết tải công khai của bộ cài này đang bị tắt.")
+		return
+	}
+	if inst.Revoked {
+		writePublicDownloadError(w, r, http.StatusGone, "Bộ cài Windows này đã bị thu hồi trên Central Hub.")
+		return
+	}
+	if inst.ExpiresAt != nil && time.Now().UTC().After(*inst.ExpiresAt) {
+		writePublicDownloadError(w, r, http.StatusGone, "Bộ cài Windows này đã hết hạn sử dụng.")
+		return
+	}
+	if inst.MaxUses > 0 && inst.UsedCount >= inst.MaxUses {
+		writePublicDownloadError(w, r, http.StatusGone, "Bộ cài Windows này đã đạt giới hạn lượt cài đặt tối đa.")
+		return
+	}
+
+	s.streamStampedExitInstaller(w, r, inst, rawTok, true)
+}
+
 // ServeStampedExitInstaller streams a deterministic PE-overlay-stamped v6node-exit-<slug>.exe
-// directly to the browser using ~32 KiB RAM and zero recompilation.
+// directly to the authenticated admin browser using ~32 KiB RAM and zero recompilation.
 func (s *Service) ServeStampedExitInstaller(w http.ResponseWriter, r *http.Request, installerID string) {
 	inst, rawTok, err := s.repo.GetExitInstallerWithToken(r.Context(), installerID)
 	if err != nil {
@@ -245,20 +335,32 @@ func (s *Service) ServeStampedExitInstaller(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	s.streamStampedExitInstaller(w, r, inst, rawTok, false)
+}
+
+func (s *Service) streamStampedExitInstaller(w http.ResponseWriter, r *http.Request, inst *model.ExitInstaller, rawTok string, publicView bool) {
+	fail := func(code int, msg string) {
+		if publicView {
+			writePublicDownloadError(w, r, code, msg)
+		} else {
+			writeErr(w, code, msg)
+		}
+	}
+
 	hubURL := s.resolveInstallerHubURL(r)
 	if hubURL == "" {
-		writeErr(w, http.StatusBadRequest, "chưa cấu hình public_api_url cho Hub")
+		fail(http.StatusBadRequest, "chưa cấu hình public_api_url cho Hub")
 		return
 	}
 
 	basePath, err := s.EnsureWindowsExitBaseBinary(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		fail(http.StatusBadGateway, err.Error())
 		return
 	}
 	f, err := os.Open(basePath)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		fail(http.StatusInternalServerError, err.Error())
 		return
 	}
 	defer f.Close()
@@ -273,7 +375,7 @@ func (s *Service) ServeStampedExitInstaller(w http.ResponseWriter, r *http.Reque
 	}
 	totalLen, err := installer.StampedSize(f, cfg)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		fail(http.StatusInternalServerError, err.Error())
 		return
 	}
 
@@ -282,8 +384,12 @@ func (s *Service) ServeStampedExitInstaller(w http.ResponseWriter, r *http.Reque
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, fileName))
 	w.Header().Set("Content-Length", strconv.FormatInt(totalLen, 10))
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 
+	if r.Method == http.MethodHead {
+		return
+	}
 	if _, err := installer.StampStream(w, f, cfg); err != nil {
 		s.logger.Warn("stream stamped exit installer failed", "installer_id", inst.ID, "err", err)
 	}

@@ -86,6 +86,20 @@ func (r *HubRepo) CreateExitInstaller(ctx context.Context, req model.CreateExitI
 		return nil, fmt.Errorf("encrypt exit installer token: %w", err)
 	}
 
+	shareTok, err := auth.RandomTokenURL(24)
+	if err != nil {
+		return nil, err
+	}
+	shareHash := auth.SHA256Hex(shareTok)
+	shareEnc, err := r.cipher.Encrypt(shareTok)
+	if err != nil {
+		return nil, fmt.Errorf("encrypt exit installer share token: %w", err)
+	}
+	pubDL := 1
+	if req.PublicDownload != nil && !*req.PublicDownload {
+		pubDL = 0
+	}
+
 	cleanTags := make([]string, 0, len(req.Tags))
 	seenTag := make(map[string]bool)
 	for _, t := range req.Tags {
@@ -106,12 +120,14 @@ func (r *HubRepo) CreateExitInstaller(ctx context.Context, req model.CreateExitI
 	id := "inst_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 	_, err = r.db.ExecContext(ctx, `
 		INSERT INTO exit_installers(
-			id, name, name_prefix, token_hash, token_enc, relay_node_id,
-			relay_transport, install_mode, tags_json, max_uses, used_count,
+			id, name, name_prefix, token_hash, token_enc,
+			share_token_hash, share_token_enc, public_download,
+			relay_node_id, relay_transport, install_mode, tags_json, max_uses, used_count,
 			expires_at, revoked, created_at, updated_at
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?)
-	`, id, name, prefix, tokHash, tokEnc, relayID,
-		transport, mode, string(tagsJSON), req.MaxUses,
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?)
+	`, id, name, prefix, tokHash, tokEnc,
+		shareHash, shareEnc, pubDL,
+		relayID, transport, mode, string(tagsJSON), req.MaxUses,
 		expVal, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano))
 	if err != nil {
 		return nil, err
@@ -120,12 +136,33 @@ func (r *HubRepo) CreateExitInstaller(ctx context.Context, req model.CreateExitI
 	return inst, err
 }
 
-// ListExitInstallers lists all reusable Windows Exit Installer profiles (without decrypted tokens).
+func (r *HubRepo) backfillShareToken(ctx context.Context, id string) (string, error) {
+	shareTok, err := auth.RandomTokenURL(24)
+	if err != nil {
+		return "", err
+	}
+	shareHash := auth.SHA256Hex(shareTok)
+	shareEnc, err := r.cipher.Encrypt(shareTok)
+	if err != nil {
+		return "", err
+	}
+	_, err = r.db.ExecContext(ctx, `
+		UPDATE exit_installers SET share_token_hash = ?, share_token_enc = ?, updated_at = ? WHERE id = ?
+	`, shareHash, shareEnc, time.Now().UTC().Format(time.RFC3339Nano), id)
+	if err != nil {
+		return "", err
+	}
+	return shareTok, nil
+}
+
+// ListExitInstallers lists all reusable Windows Exit Installer profiles (without decrypted enroll tokens).
+// ShareToken (json:"-") is populated in memory so Hub HTTP handlers can assemble shareable DownloadURLs.
 func (r *HubRepo) ListExitInstallers(ctx context.Context) ([]model.ExitInstaller, error) {
 	rows, err := r.db.QueryContext(ctx, `
 		SELECT e.id, e.name, e.name_prefix, e.relay_node_id, COALESCE(n.name, ''),
 		       e.relay_transport, e.install_mode, e.tags_json, e.max_uses, e.used_count,
-		       e.expires_at, e.revoked, e.last_used_at, e.created_at, e.updated_at
+		       e.expires_at, e.revoked, e.public_download, e.share_token_enc,
+		       e.last_used_at, e.created_at, e.updated_at
 		FROM exit_installers e
 		LEFT JOIN nodes n ON n.id = e.relay_node_id
 		ORDER BY e.created_at DESC
@@ -136,31 +173,62 @@ func (r *HubRepo) ListExitInstallers(ctx context.Context) ([]model.ExitInstaller
 	defer rows.Close()
 
 	var out []model.ExitInstaller
+	var missingShareIDs []int
 	for rows.Next() {
-		inst, err := scanExitInstaller(rows)
+		inst, shareEnc, err := scanExitInstaller(rows)
 		if err != nil {
 			return nil, err
 		}
+		if shareEnc != "" {
+			if plain, derr := r.cipher.Decrypt(shareEnc); derr == nil {
+				inst.ShareToken = plain
+			}
+		} else {
+			missingShareIDs = append(missingShareIDs, len(out))
+		}
 		out = append(out, inst)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Backfill share tokens for any legacy rows created before share links existed (after closing rows)
+	for _, idx := range missingShareIDs {
+		if tok, berr := r.backfillShareToken(ctx, out[idx].ID); berr == nil {
+			out[idx].ShareToken = tok
+		}
+	}
+	return out, nil
 }
 
-// GetExitInstallerWithToken fetches an installer profile AND decrypts its raw token (for Hub .exe stamping only).
+// GetExitInstallerWithToken fetches an installer profile AND decrypts its raw enroll token (for Hub .exe stamping only).
 func (r *HubRepo) GetExitInstallerWithToken(ctx context.Context, id string) (*model.ExitInstaller, string, error) {
+	return r.getExitInstallerByQuery(ctx, `WHERE e.id = ?`, id)
+}
+
+// GetExitInstallerByShareToken looks up an installer profile by its 192-bit public download share token.
+func (r *HubRepo) GetExitInstallerByShareToken(ctx context.Context, rawShareToken string) (*model.ExitInstaller, string, error) {
+	rawShareToken = strings.TrimSpace(rawShareToken)
+	if rawShareToken == "" {
+		return nil, "", nil
+	}
+	return r.getExitInstallerByQuery(ctx, `WHERE e.share_token_hash = ?`, auth.SHA256Hex(rawShareToken))
+}
+
+func (r *HubRepo) getExitInstallerByQuery(ctx context.Context, whereClause, arg string) (*model.ExitInstaller, string, error) {
 	var inst model.ExitInstaller
-	var tagsStr, tokEnc, created, updated string
+	var tagsStr, tokEnc, shareEnc, created, updated string
 	var expAt, lastUsed sql.NullString
-	var revoked int
+	var revoked, pubDL int
 	err := r.db.QueryRowContext(ctx, `
-		SELECT e.id, e.name, e.name_prefix, e.token_enc, e.relay_node_id, COALESCE(n.name, ''),
+		SELECT e.id, e.name, e.name_prefix, e.token_enc, e.share_token_enc, e.public_download,
+		       e.relay_node_id, COALESCE(n.name, ''),
 		       e.relay_transport, e.install_mode, e.tags_json, e.max_uses, e.used_count,
 		       e.expires_at, e.revoked, e.last_used_at, e.created_at, e.updated_at
 		FROM exit_installers e
 		LEFT JOIN nodes n ON n.id = e.relay_node_id
-		WHERE e.id = ?
-	`, id).Scan(
-		&inst.ID, &inst.Name, &inst.NamePrefix, &tokEnc, &inst.RelayNodeID, &inst.RelayNodeName,
+		`+whereClause, arg).Scan(
+		&inst.ID, &inst.Name, &inst.NamePrefix, &tokEnc, &shareEnc, &pubDL,
+		&inst.RelayNodeID, &inst.RelayNodeName,
 		&inst.RelayTransport, &inst.InstallMode, &tagsStr, &inst.MaxUses, &inst.UsedCount,
 		&expAt, &revoked, &lastUsed, &created, &updated,
 	)
@@ -175,6 +243,7 @@ func (r *HubRepo) GetExitInstallerWithToken(ctx context.Context, id string) (*mo
 		inst.Tags = []string{}
 	}
 	inst.Revoked = revoked != 0
+	inst.PublicDownload = pubDL != 0
 	if expAt.Valid && expAt.String != "" {
 		if t, perr := time.Parse(time.RFC3339Nano, expAt.String); perr == nil {
 			inst.ExpiresAt = &t
@@ -192,7 +261,64 @@ func (r *HubRepo) GetExitInstallerWithToken(ctx context.Context, id string) (*mo
 	if err != nil {
 		return nil, "", fmt.Errorf("decrypt exit installer token: %w", err)
 	}
+	if shareEnc != "" {
+		if plainShare, serr := r.cipher.Decrypt(shareEnc); serr == nil {
+			inst.ShareToken = plainShare
+		}
+	} else {
+		if tok, berr := r.backfillShareToken(ctx, inst.ID); berr == nil {
+			inst.ShareToken = tok
+		}
+	}
 	return &inst, plainTok, nil
+}
+
+// UpdateExitInstallerShare toggles public download link access and/or rotates the 192-bit share token
+// without affecting the installer's enroll token or already-enrolled machines.
+func (r *HubRepo) UpdateExitInstallerShare(ctx context.Context, id string, publicDownload *bool, rotateToken bool) (*model.ExitInstaller, error) {
+	inst, _, err := r.GetExitInstallerWithToken(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if inst == nil {
+		return nil, errors.New("không tìm thấy bộ cài Exit")
+	}
+	pubDL := 0
+	if inst.PublicDownload {
+		pubDL = 1
+	}
+	if publicDownload != nil {
+		if *publicDownload {
+			pubDL = 1
+		} else {
+			pubDL = 0
+		}
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if rotateToken || inst.ShareToken == "" {
+		shareTok, err := auth.RandomTokenURL(24)
+		if err != nil {
+			return nil, err
+		}
+		shareHash := auth.SHA256Hex(shareTok)
+		shareEnc, err := r.cipher.Encrypt(shareTok)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := r.db.ExecContext(ctx, `
+			UPDATE exit_installers SET public_download = ?, share_token_hash = ?, share_token_enc = ?, updated_at = ? WHERE id = ?
+		`, pubDL, shareHash, shareEnc, nowStr, id); err != nil {
+			return nil, err
+		}
+	} else {
+		if _, err := r.db.ExecContext(ctx, `
+			UPDATE exit_installers SET public_download = ?, updated_at = ? WHERE id = ?
+		`, pubDL, nowStr, id); err != nil {
+			return nil, err
+		}
+	}
+	updated, _, err := r.GetExitInstallerWithToken(ctx, id)
+	return updated, err
 }
 
 // RevokeExitInstaller marks an installer profile as revoked so no new machines can enroll with it
@@ -328,23 +454,24 @@ func composeExitNodeBaseName(prefix, hostname string) string {
 	return base
 }
 
-func scanExitInstaller(s rowScanner) (model.ExitInstaller, error) {
+func scanExitInstaller(s rowScanner) (model.ExitInstaller, string, error) {
 	var inst model.ExitInstaller
-	var tagsStr, created, updated string
+	var tagsStr, shareEnc, created, updated string
 	var expAt, lastUsed sql.NullString
-	var revoked int
+	var revoked, pubDL int
 	if err := s.Scan(
 		&inst.ID, &inst.Name, &inst.NamePrefix, &inst.RelayNodeID, &inst.RelayNodeName,
 		&inst.RelayTransport, &inst.InstallMode, &tagsStr, &inst.MaxUses, &inst.UsedCount,
-		&expAt, &revoked, &lastUsed, &created, &updated,
+		&expAt, &revoked, &pubDL, &shareEnc, &lastUsed, &created, &updated,
 	); err != nil {
-		return inst, err
+		return inst, "", err
 	}
 	_ = json.Unmarshal([]byte(tagsStr), &inst.Tags)
 	if inst.Tags == nil {
 		inst.Tags = []string{}
 	}
 	inst.Revoked = revoked != 0
+	inst.PublicDownload = pubDL != 0
 	if expAt.Valid && expAt.String != "" {
 		if t, err := time.Parse(time.RFC3339Nano, expAt.String); err == nil {
 			inst.ExpiresAt = &t
@@ -357,5 +484,5 @@ func scanExitInstaller(s rowScanner) (model.ExitInstaller, error) {
 	}
 	inst.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
 	inst.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
-	return inst, nil
+	return inst, shareEnc, nil
 }

@@ -231,6 +231,9 @@ CREATE TABLE IF NOT EXISTS exit_installers (
 	name_prefix TEXT NOT NULL DEFAULT '',
 	token_hash TEXT UNIQUE NOT NULL,
 	token_enc TEXT NOT NULL,
+	share_token_hash TEXT NOT NULL DEFAULT '',
+	share_token_enc TEXT NOT NULL DEFAULT '',
+	public_download INTEGER NOT NULL DEFAULT 1,
 	relay_node_id TEXT NOT NULL DEFAULT '',
 	relay_transport TEXT NOT NULL DEFAULT 'auto',
 	install_mode TEXT NOT NULL DEFAULT 'auto',
@@ -311,6 +314,15 @@ func OpenHubRepo(path string, cipher *auth.CipherBox) (*HubRepo, error) {
 		_ = sqldb.Close()
 		return nil, err
 	}
+	if err := EnsureColumns(sqldb, "exit_installers", []struct{ Name, Def string }{
+		{"share_token_hash", "TEXT NOT NULL DEFAULT ''"},
+		{"share_token_enc", "TEXT NOT NULL DEFAULT ''"},
+		{"public_download", "INTEGER NOT NULL DEFAULT 1"},
+	}); err != nil {
+		_ = sqldb.Close()
+		return nil, err
+	}
+	_, _ = sqldb.Exec(`CREATE INDEX IF NOT EXISTS idx_exit_installers_share_hash ON exit_installers(share_token_hash)`)
 	_, _ = sqldb.Exec(`CREATE INDEX IF NOT EXISTS idx_hub_proxies_exit ON hub_node_proxies(relay_exit_node_id)`)
 	r := &HubRepo{db: sqldb, cipher: cipher}
 	r.repairHMAMillisecondExpiries()
