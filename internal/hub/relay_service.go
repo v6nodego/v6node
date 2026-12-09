@@ -939,9 +939,9 @@ func (s *Service) HandleExitSlotSyncPush(ctx context.Context, exitNodeID string,
 	for relayID, list := range byRelay {
 		if s.broker.IsOnline(relayID) {
 			go func(rid string, items []model.RelayExitSlotSync) {
-				pCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				pCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 				defer cancel()
-				_, _ = s.CallNodeJSON(pCtx, rid, http.MethodPost, "/agent/v1/relay/slots/sync", items, nil)
+				_, _ = s.CallNodeJSONWithTimeout(pCtx, rid, http.MethodPost, "/agent/v1/relay/slots/sync", items, nil, 30*time.Second)
 			}(relayID, list)
 		}
 	}

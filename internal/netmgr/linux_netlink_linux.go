@@ -158,10 +158,12 @@ func (d *LinuxNetlinkDriver) detectOnce(ifaceOverride, subnetOverride string) er
 	}
 
 	type candidate struct {
-		score     [5]int
-		addr      netip.Addr
-		prefixLen int
-		tentative bool
+		score       [5]int
+		addr        netip.Addr
+		prefixLen   int
+		preferedLft int
+		validLft    int
+		tentative   bool
 	}
 	var cands []candidate
 	for _, a := range v6Addrs {
@@ -173,7 +175,7 @@ func (d *LinuxNetlinkDriver) detectOnce(ifaceOverride, subnetOverride string) er
 			continue
 		}
 		ip = ip.Unmap()
-		if !ip.Is6() || ip.IsLinkLocalUnicast() || ip.IsLoopback() || ip.IsMulticast() {
+		if !ip.Is6() || ip.IsLinkLocalUnicast() || ip.IsLoopback() || ip.IsMulticast() || ip.IsPrivate() {
 			continue
 		}
 		ones, _ := a.Mask.Size()
@@ -181,19 +183,27 @@ func (d *LinuxNetlinkDriver) detectOnce(ifaceOverride, subnetOverride string) er
 		isDeprecated := (a.Flags&unix.IFA_F_DEPRECATED) != 0 || (a.ValidLft > 0 && a.PreferedLft == 0)
 		isTemporary := (a.Flags & unix.IFA_F_TEMPORARY) != 0
 		isDynamic := (a.Flags & unix.IFA_F_PERMANENT) == 0
+		isNoPrefixRoute := (a.Flags & unix.IFA_F_NOPREFIXROUTE) != 0
+
+		// Skip our own managed onlink proxy IPv6 addresses (/128 with PreferedLft=0 & IFA_F_NOPREFIXROUTE)
+		if ones == 128 && isDeprecated && isNoPrefixRoute {
+			continue
+		}
 
 		score := [5]int{
 			boolToInt(isTentative),
 			boolToInt(isDeprecated),
 			boolToInt(isTemporary),
-			boolToInt(isDynamic),
-			ones, // prefer wider prefix (/48, /56, /64 before /128)
+			boolToInt(ones > 64 || ones == 0), // prefer usable <= /64 prefix over /128
+			boolToInt(isDynamic),              // permanent/SLAAC tie-break when both are valid
 		}
 		cands = append(cands, candidate{
-			score:     score,
-			addr:      ip,
-			prefixLen: ones,
-			tentative: isTentative,
+			score:       score,
+			addr:        ip,
+			prefixLen:   ones,
+			preferedLft: a.PreferedLft,
+			validLft:    a.ValidLft,
+			tentative:   isTentative,
 		})
 	}
 	if len(cands) == 0 {
@@ -204,6 +214,17 @@ func (d *LinuxNetlinkDriver) detectOnce(ifaceOverride, subnetOverride string) er
 			if cands[i].score[k] != cands[j].score[k] {
 				return cands[i].score[k] < cands[j].score[k]
 			}
+		}
+		// When multiple dynamic ISP prefixes exist (router rebooted without deprecating old RA),
+		// the newly advertised prefix always has the largest remaining PreferedLft / ValidLft!
+		if cands[i].preferedLft != cands[j].preferedLft {
+			return cands[i].preferedLft > cands[j].preferedLft
+		}
+		if cands[i].validLft != cands[j].validLft {
+			return cands[i].validLft > cands[j].validLft
+		}
+		if cands[i].prefixLen != cands[j].prefixLen {
+			return cands[i].prefixLen < cands[j].prefixLen
 		}
 		return cands[i].addr.Compare(cands[j].addr) < 0
 	})

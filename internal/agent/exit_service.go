@@ -101,10 +101,12 @@ type ExitService struct {
 	cfg           ExitConfig
 	logger        *slog.Logger
 	repo          *db.NodeRepo
+	driverMu      sync.RWMutex
 	driver        netmgr.NetDriver
 	canManageIPv6 bool
 	initReason    string
 	reconciler    *netmgr.Reconciler
+	rebindMu      sync.Mutex
 	ssrf          *proxyengine.SSRFGuard
 	dialer        *proxyengine.EgressDialer
 	relayCli      *relaytunnel.Client
@@ -284,7 +286,75 @@ func NewExitService(ctx context.Context, cfg ExitConfig) (*ExitService, error) {
 func (s *ExitService) LocalToken() string { return s.localToken }
 
 // Driver returns the underlying NetDriver (useful for tests, e.g. SimulateSubnetChange).
-func (s *ExitService) Driver() netmgr.NetDriver { return s.driver }
+func (s *ExitService) Driver() netmgr.NetDriver {
+	s.driverMu.RLock()
+	defer s.driverMu.RUnlock()
+	return s.driver
+}
+
+func (s *ExitService) getDriverState() (netmgr.NetDriver, bool, string, *netmgr.Reconciler) {
+	s.driverMu.RLock()
+	defer s.driverMu.RUnlock()
+	return s.driver, s.canManageIPv6, s.initReason, s.reconciler
+}
+
+// tryUpgradeIPv6Driver attempts to hot-upgrade an IPv4-only fallback Exit Node to a real IPv6-capable driver
+// when the home ISP router finishes booting and delivers a dynamic IPv6 prefix AFTER the PC already started.
+func (s *ExitService) tryUpgradeIPv6Driver(ctx context.Context) bool {
+	if s.cfg.Driver != nil {
+		return false
+	}
+	s.driverMu.RLock()
+	alreadyCan := s.canManageIPv6
+	s.driverMu.RUnlock()
+	if alreadyCan {
+		return false
+	}
+
+	newDrv, canManage, reason, err := netmgr.NewExitNetDriver(ctx, s.cfg.DriverMode, s.cfg.Iface, s.cfg.IPv6Subnet)
+	if err != nil {
+		return false
+	}
+	if !canManage {
+		if newDrv != nil {
+			_ = newDrv.Close()
+		}
+		return false
+	}
+	if err := newDrv.Setup(ctx); err != nil {
+		s.logger.Warn("upgraded exit IPv6 driver setup warning", "err", err)
+	}
+	newRec := netmgr.NewReconciler(newDrv, s.repo, s.logger)
+
+	s.driverMu.Lock()
+	if s.canManageIPv6 {
+		s.driverMu.Unlock()
+		_ = newDrv.Close()
+		return false
+	}
+	oldDrv := s.driver
+	s.driver = newDrv
+	s.canManageIPv6 = true
+	s.initReason = reason
+	s.reconciler = newRec
+	s.driverMu.Unlock()
+
+	if oldDrv != nil {
+		_ = oldDrv.Close()
+	}
+	if s.ctx != nil && s.ctx.Err() == nil {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			newRec.Run(s.ctx)
+		}()
+	}
+	s.refreshSSRFLocalIPs()
+	info := newDrv.Info()
+	s.logger.Info("upgraded NAT exit driver to IPv6 after ISP prefix became available",
+		"driver", newDrv.Mode(), "iface", info.Iface, "subnet", info.IPv6Subnet.String())
+	return true
+}
 
 func (s *ExitService) effectiveVersion() string {
 	if v, ok := s.verOverride.Load().(string); ok && v != "" {
@@ -309,7 +379,8 @@ func (s *ExitService) SetVersionForTest(v string) {
 // Start sets up the OS driver, probes real IPv6 capabilities, restores local slots & assigned relays,
 // and starts outbound Relay tunnels + Hub WSS control plane.
 func (s *ExitService) Start(ctx context.Context) error {
-	if err := s.driver.Setup(ctx); err != nil {
+	drv, canManage, _, rec := s.getDriverState()
+	if err := drv.Setup(ctx); err != nil {
 		s.logger.Warn("exit net driver setup warning", "err", err)
 	}
 	s.refreshSSRFLocalIPs()
@@ -326,8 +397,8 @@ func (s *ExitService) Start(ctx context.Context) error {
 	s.slotCount.Store(int64(len(s.slots)))
 	s.slotsMu.Unlock()
 
-	// Probe verified IPv4 / IPv6 multi-address capabilities
-	_ = s.ProbeCapabilities(ctx)
+	// Probe verified IPv4 / IPv6 multi-address capabilities (skip blocking 500-slot rebind here; boot reconcile runs async below)
+	_ = s.probeCapabilitiesInternal(ctx, false)
 
 	// Restore persisted Relay targets & start outbound QUIC/TCP tunnel immediately (works even when Hub is offline!)
 	relays, err := s.repo.ListAssignedRelays(ctx)
@@ -337,7 +408,7 @@ func (s *ExitService) Start(ctx context.Context) error {
 	s.relayCli.Start(s.ctx)
 
 	// Restore IPv6 addresses asynchronously on boot so Windows SCM NEVER times out (30s) when 500+ slots exist!
-	if s.canManageIPv6 {
+	if canManage {
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
@@ -347,11 +418,11 @@ func (s *ExitService) Start(ctx context.Context) error {
 		}()
 	}
 
-	if s.reconciler != nil {
+	if rec != nil {
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
-			s.reconciler.Run(s.ctx)
+			rec.Run(s.ctx)
 		}()
 	}
 
@@ -392,8 +463,9 @@ func (s *ExitService) Close() error {
 	s.wg.Wait()
 
 	// Leave personal Windows/Linux PC NIC clean on graceful exit (never remove IPv6Base!)
-	if s.cfg.CleanupIPv6OnExit && s.canManageIPv6 && s.driver != nil {
-		base := s.driver.Info().IPv6Base
+	drv, canManage, _, _ := s.getDriverState()
+	if s.cfg.CleanupIPv6OnExit && canManage && drv != nil {
+		base := drv.Info().IPv6Base
 		var toDel []netip.Addr
 		s.slotsMu.RLock()
 		for _, sl := range s.slots {
@@ -407,13 +479,13 @@ func (s *ExitService) Close() error {
 		s.slotsMu.RUnlock()
 		if len(toDel) > 0 {
 			delCtx, delCancel := context.WithTimeout(context.Background(), 10*time.Second)
-			_ = netmgr.DelIPs(delCtx, s.driver, toDel)
+			_ = netmgr.DelIPs(delCtx, drv, toDel)
 			delCancel()
 		}
 		s.cleanupAllAutoSlots()
 	}
-	if s.driver != nil {
-		_ = s.driver.Close()
+	if drv != nil {
+		_ = drv.Close()
 	}
 	if s.repo != nil {
 		return s.repo.Close()
@@ -422,25 +494,63 @@ func (s *ExitService) Close() error {
 }
 
 func (s *ExitService) refreshSSRFLocalIPs() {
-	if s.driver == nil || s.ssrf == nil {
+	drv, _, _, _ := s.getDriverState()
+	if drv == nil || s.ssrf == nil {
 		return
 	}
-	if ips, err := s.driver.ListLocalIPs(); err == nil {
+	if ips, err := drv.ListLocalIPs(); err == nil {
 		s.ssrf.SetLocalIPs(ips)
 	}
 }
 
-// ProbeCapabilities runs netmgr.ProbeIPv6Multi and stores the verified result.
+// ProbeCapabilities refreshes the OS IPv6 prefix (hot-upgrading from IPv4-only if IPv6 just appeared),
+// runs netmgr.ProbeIPv6Multi, rebinds any stale slots, and notifies Hub if capabilities or subnet changed.
 func (s *ExitService) ProbeCapabilities(ctx context.Context) netmgr.ExitCapabilities {
+	return s.probeCapabilitiesInternal(ctx, true)
+}
+
+func (s *ExitService) probeCapabilitiesInternal(ctx context.Context, rebindAndNotify bool) netmgr.ExitCapabilities {
+	upgraded := s.tryUpgradeIPv6Driver(ctx)
+	drv, canManage, initReason, _ := s.getDriverState()
+	prevCaps := s.getCaps()
+	oldSubnetStr := prevCaps.IPv6Subnet
+	if oldSubnetStr == "" {
+		if sub := drv.Info().IPv6Subnet; sub.IsValid() {
+			oldSubnetStr = sub.String()
+		}
+	}
+	if canManage {
+		_, _, _ = drv.RefreshInfo()
+	}
 	hubURL, _ := s.repo.GetMeta(ctx, "hub_url")
 	probeURL := ""
 	if hubURL != "" {
 		probeURL = strings.TrimRight(hubURL, "/") + "/api/v1/echo"
 	}
-	caps := netmgr.ProbeIPv6Multi(ctx, s.driver, s.canManageIPv6, s.initReason, probeURL)
+	caps := netmgr.ProbeIPv6Multi(ctx, drv, canManage, initReason, probeURL)
 	s.capsMu.Lock()
 	s.caps = caps
 	s.capsMu.Unlock()
+	s.refreshSSRFLocalIPs()
+
+	if rebindAndNotify {
+		rebound := 0
+		if canManage {
+			if n, rerr := s.rebindStaleIPv6(ctx, "probe-prefix-changed"); rerr == nil {
+				rebound = n
+			}
+		}
+		capsChanged := upgraded ||
+			prevCaps.IPv6Subnet != caps.IPv6Subnet ||
+			prevCaps.IPv6Base != caps.IPv6Base ||
+			prevCaps.IPv6BaseReady != caps.IPv6BaseReady ||
+			prevCaps.IPv6MultiReady != caps.IPv6MultiReady ||
+			prevCaps.IPv6MultiReason != caps.IPv6MultiReason
+		if capsChanged || rebound > 0 {
+			info := drv.Info()
+			s.pushSubnetMetaToHub(ctx, oldSubnetStr, info, caps, rebound)
+		}
+	}
 	return caps
 }
 
@@ -467,10 +577,14 @@ func (s *ExitService) applyAssignedRelays(items []model.ExitRelaySyncItem) {
 }
 
 func (s *ExitService) reconcileSlotsOnBoot(ctx context.Context) error {
-	info := s.driver.Info()
 	if _, err := s.rebindStaleIPv6(ctx, "boot-prefix-changed"); err != nil {
 		return err
 	}
+	drv, canManage, _, _ := s.getDriverState()
+	if !canManage || drv == nil {
+		return nil
+	}
+	info := drv.Info()
 	s.slotsMu.RLock()
 	list := make([]model.ExitSlot, 0, len(s.slots))
 	for _, sl := range s.slots {
@@ -479,7 +593,7 @@ func (s *ExitService) reconcileSlotsOnBoot(ctx context.Context) error {
 	s.slotsMu.RUnlock()
 
 	presentSet := make(map[netip.Addr]struct{})
-	if curIPs, err := s.driver.ListGlobalIPv6(); err == nil {
+	if curIPs, err := drv.ListGlobalIPv6(); err == nil {
 		for _, cip := range curIPs {
 			presentSet[cip.Unmap()] = struct{}{}
 		}
@@ -511,7 +625,7 @@ func (s *ExitService) reconcileSlotsOnBoot(ctx context.Context) error {
 		})
 	}
 	if len(toAdd) > 0 {
-		if _, err := netmgr.AddIPs(ctx, s.driver, toAdd); err != nil {
+		if _, err := netmgr.AddIPs(ctx, drv, toAdd); err != nil {
 			return err
 		}
 	}
@@ -605,7 +719,8 @@ func (s *ExitService) resolveAutoSlot(ctx context.Context, rawSlotID string) (mo
 	mode := parts[3]
 
 	now := time.Now().UTC()
-	info := s.driver.Info()
+	drv, canManage, _, _ := s.getDriverState()
+	info := drv.Info()
 	caps := s.getCaps()
 
 	for {
@@ -613,7 +728,7 @@ func (s *ExitService) resolveAutoSlot(ctx context.Context, rawSlotID string) (mo
 		var staleIP string
 		if existing, ok := s.autoSlots[rawSlotID]; ok {
 			valid := true
-			if existing.egressFamily == model.FamilyIPv6 && !existing.sharedBase && existing.egressIP != "" && s.canManageIPv6 {
+			if existing.egressFamily == model.FamilyIPv6 && !existing.sharedBase && existing.egressIP != "" && canManage {
 				if ip, err := netip.ParseAddr(existing.egressIP); err != nil || !info.IPv6Subnet.IsValid() || !info.IPv6Subnet.Contains(ip.Unmap()) {
 					valid = false
 					if err == nil && ip.Unmap() != info.IPv6Base {
@@ -677,8 +792,11 @@ func (s *ExitService) resolveAutoSlot(ctx context.Context, rawSlotID string) (mo
 }
 
 func (s *ExitService) cleanupSingleStaleAutoIP(ipStr string) {
-	if ip, err := netip.ParseAddr(ipStr); err == nil {
-		_ = s.driver.DelIP(ip.Unmap())
+	drv, _, _, _ := s.getDriverState()
+	if drv != nil {
+		if ip, err := netip.ParseAddr(ipStr); err == nil {
+			_ = drv.DelIP(ip.Unmap())
+		}
 	}
 	cCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -708,6 +826,7 @@ func (s *ExitService) allocateAutoSlotUnlocked(
 		lastUsedAt:  now,
 	}
 
+	drv, canManage, _, _ := s.getDriverState()
 	allocateUniqueV6 := func() (string, error) {
 		select {
 		case s.autoSlotSem <- struct{}{}:
@@ -755,7 +874,7 @@ func (s *ExitService) allocateAutoSlotUnlocked(
 		if err := s.repo.UpsertManagedAddr(ctx, model.ManagedAddr{IP: ip.String(), Port: relayPort, State: model.AddrStatePending}); err != nil {
 			return "", err
 		}
-		if err := s.driver.AddIP(ip); err != nil {
+		if err := drv.AddIP(ip); err != nil {
 			rbCtx, rbCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = s.repo.DeleteManagedAddr(rbCtx, ip.String())
 			rbCancel()
@@ -775,7 +894,7 @@ func (s *ExitService) allocateAutoSlotUnlocked(
 		as.ipv4Fallback = true
 		as.egressIP = ipv4Egress
 	case "6":
-		if caps.IPv6MultiReady && s.canManageIPv6 && info.IPv6Subnet.IsValid() {
+		if caps.IPv6MultiReady && canManage && info.IPv6Subnet.IsValid() {
 			ipStr, err := allocateUniqueV6()
 			if err != nil {
 				return model.ExitSlot{}, nil, fmt.Errorf("auto-slot IPv6 alloc failed: %w", err)
@@ -792,7 +911,7 @@ func (s *ExitService) allocateAutoSlotUnlocked(
 			return model.ExitSlot{}, nil, errors.New("exit node does not support strict IPv6 auto-slot")
 		}
 	default: // "64" — IPv6 preferred, seamless IPv4 fallback on IPv4-only backup Exits
-		if caps.IPv6MultiReady && s.canManageIPv6 && info.IPv6Subnet.IsValid() {
+		if caps.IPv6MultiReady && canManage && info.IPv6Subnet.IsValid() {
 			if ipStr, err := allocateUniqueV6(); err == nil {
 				as.egressFamily = model.FamilyIPv6
 				as.ipv4Fallback = true
@@ -827,7 +946,8 @@ func (s *ExitService) allocateAutoSlotUnlocked(
 
 func (s *ExitService) cleanupIdleAutoSlots(ctx context.Context, maxIdle time.Duration) {
 	now := time.Now().UTC()
-	base := s.driver.Info().IPv6Base
+	drv, canManage, _, _ := s.getDriverState()
+	base := drv.Info().IPv6Base
 	s.autoSlotsMu.Lock()
 	var expiredIPs []string
 	for id, as := range s.autoSlots {
@@ -840,7 +960,7 @@ func (s *ExitService) cleanupIdleAutoSlots(ctx context.Context, maxIdle time.Dur
 	}
 	s.autoSlotsMu.Unlock()
 
-	if s.canManageIPv6 && s.driver != nil && len(expiredIPs) > 0 {
+	if canManage && drv != nil && len(expiredIPs) > 0 {
 		var toDel []netip.Addr
 		for _, ipStr := range expiredIPs {
 			if ip, err := netip.ParseAddr(ipStr); err == nil && ip.Unmap() != base {
@@ -848,14 +968,15 @@ func (s *ExitService) cleanupIdleAutoSlots(ctx context.Context, maxIdle time.Dur
 			}
 		}
 		if len(toDel) > 0 {
-			_ = netmgr.DelIPs(ctx, s.driver, toDel)
+			_ = netmgr.DelIPs(ctx, drv, toDel)
 		}
 		_ = s.repo.DeleteManagedAddrsBatch(ctx, expiredIPs)
 	}
 }
 
 func (s *ExitService) cleanupAllAutoSlots() {
-	base := s.driver.Info().IPv6Base
+	drv, _, _, _ := s.getDriverState()
+	base := drv.Info().IPv6Base
 	s.autoSlotsMu.Lock()
 	var ips []netip.Addr
 	for id, as := range s.autoSlots {
@@ -867,9 +988,9 @@ func (s *ExitService) cleanupAllAutoSlots() {
 		delete(s.autoSlots, id)
 	}
 	s.autoSlotsMu.Unlock()
-	if len(ips) > 0 {
+	if len(ips) > 0 && drv != nil {
 		cCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_ = netmgr.DelIPs(cCtx, s.driver, ips)
+		_ = netmgr.DelIPs(cCtx, drv, ips)
 		cancel()
 	}
 }
@@ -924,7 +1045,8 @@ func (s *ExitService) AllocateSlots(ctx context.Context, req model.CreateExitSlo
 	}
 
 	caps := s.getCaps()
-	info := s.driver.Info()
+	drv, _, _, _ := s.getDriverState()
+	info := drv.Info()
 
 	// Determine egress family & fallback from requested mode ("64", "6", "4", "46")
 	mode := strings.TrimSpace(req.EgressMode)
@@ -1071,7 +1193,7 @@ func (s *ExitService) AllocateSlots(ctx context.Context, req model.CreateExitSlo
 		rbCtx, rbCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer rbCancel()
 		if len(added) > 0 {
-			_ = netmgr.DelIPs(rbCtx, s.driver, added)
+			_ = netmgr.DelIPs(rbCtx, drv, added)
 		}
 		if len(candidateIPStrs) > 0 {
 			_ = s.repo.DeleteManagedAddrsBatch(rbCtx, candidateIPStrs)
@@ -1084,7 +1206,7 @@ func (s *ExitService) AllocateSlots(ctx context.Context, req model.CreateExitSlo
 			return nil, err
 		}
 		var addErr error
-		addedIPs, addErr = netmgr.AddIPs(ctx, s.driver, candidateIPs)
+		addedIPs, addErr = netmgr.AddIPs(ctx, drv, candidateIPs)
 		if addErr != nil {
 			rollbackAdded(addedIPs)
 			return nil, fmt.Errorf("gắn IPv6 hàng loạt thất bại: %w", addErr)
@@ -1136,7 +1258,8 @@ func (s *ExitService) BindRelayPorts(ctx context.Context, bindings map[string]in
 // Runs pipelined AddIPBatch & SQLite batch TX outside slotsMu so Tray & live traffic stay unblocked!
 func (s *ExitService) RotateSlots(ctx context.Context, req model.ExitSlotRotateRequest) ([]model.ExitSlotRotateResult, error) {
 	caps := s.getCaps()
-	info := s.driver.Info()
+	drv, _, _, _ := s.getDriverState()
+	info := drv.Info()
 
 	type rotPlan struct {
 		slot  model.ExitSlot
@@ -1227,11 +1350,11 @@ func (s *ExitService) RotateSlots(ctx context.Context, req model.ExitSlotRotateR
 	if err := s.repo.UpsertManagedAddrsBatch(ctx, pendingRows); err != nil {
 		return nil, err
 	}
-	addedIPs, addErr := netmgr.AddIPs(ctx, s.driver, newIPs)
+	addedIPs, addErr := netmgr.AddIPs(ctx, drv, newIPs)
 	if addErr != nil {
 		rbCtx, rbCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		if len(addedIPs) > 0 {
-			_ = netmgr.DelIPs(rbCtx, s.driver, addedIPs)
+			_ = netmgr.DelIPs(rbCtx, drv, addedIPs)
 		}
 		_ = s.repo.DeleteManagedAddrsBatch(rbCtx, newIPStrs)
 		rbCancel()
@@ -1311,7 +1434,7 @@ func (s *ExitService) RotateSlots(ctx context.Context, req model.ExitSlotRotateR
 		_ = s.repo.UpsertManagedAddrsBatch(ctx, drainRows)
 	}
 	if len(forceDelIPs) > 0 {
-		_ = netmgr.DelIPs(ctx, s.driver, forceDelIPs)
+		_ = netmgr.DelIPs(ctx, drv, forceDelIPs)
 	}
 	if len(forceDelStrs) > 0 {
 		_ = s.repo.DeleteManagedAddrsBatch(ctx, forceDelStrs)
@@ -1347,30 +1470,82 @@ func (s *ExitService) DeleteSlots(ctx context.Context, slotIDs []string) error {
 		return err
 	}
 	if len(toDelStrs) > 0 {
-		base := s.driver.Info().IPv6Base
+		drv, _, _, _ := s.getDriverState()
+		base := drv.Info().IPv6Base
 		toDelIPs := make([]netip.Addr, 0, len(toDelStrs))
 		for _, ipStr := range toDelStrs {
 			if ip, err := netip.ParseAddr(ipStr); err == nil && ip.Unmap() != base {
 				toDelIPs = append(toDelIPs, ip.Unmap())
 			}
 		}
-		if len(toDelIPs) > 0 {
-			_ = netmgr.DelIPs(ctx, s.driver, toDelIPs)
+		if len(toDelIPs) > 0 && drv != nil {
+			_ = netmgr.DelIPs(ctx, drv, toDelIPs)
 		}
 		_ = s.repo.DeleteManagedAddrsBatch(ctx, toDelStrs)
 	}
 	return nil
 }
 
-// rebindStaleIPv6 detects if the home ISP router changed the /64 IPv6 prefix and automatically regenerates
-// all managed IPv6 exit slots in the new prefix without blocking slotsMu during OS I/O!
+// rebindStaleIPv6 detects if the home ISP router changed the /64 IPv6 prefix (or delivered IPv6 after an
+// IPv4-only boot), updates capabilities, regenerates all managed IPv6 exit slots in the new prefix without
+// blocking slotsMu during OS I/O, sweeps dead old-prefix addresses, and syncs Hub + Relay Nodes!
 func (s *ExitService) rebindStaleIPv6(ctx context.Context, reason string) (int, error) {
-	if !s.canManageIPv6 {
+	s.rebindMu.Lock()
+	defer s.rebindMu.Unlock()
+
+	drv, canManage, initReason, _ := s.getDriverState()
+	upgraded := false
+	if !canManage {
+		upgraded = s.tryUpgradeIPv6Driver(ctx)
+		drv, canManage, initReason, _ = s.getDriverState()
+	}
+	if !canManage || drv == nil {
 		return 0, nil
 	}
-	info, _, err := s.driver.RefreshInfo()
+
+	prevCaps := s.getCaps()
+	oldSub := drv.Info().IPv6Subnet
+	oldSubnetStr := ""
+	if oldSub.IsValid() {
+		oldSubnetStr = oldSub.String()
+	} else if prevCaps.IPv6Subnet != "" {
+		oldSubnetStr = prevCaps.IPv6Subnet
+	}
+
+	info, changed, err := drv.RefreshInfo()
 	if err != nil || !info.IPv6Subnet.IsValid() || info.IPv6Subnet.Bits() > 64 {
 		return 0, err
+	}
+
+	newSubnetStr := info.IPv6Subnet.String()
+	newBaseStr := ""
+	if info.IPv6Base.IsValid() {
+		newBaseStr = info.IPv6Base.String()
+	}
+	subnetChanged := changed || upgraded ||
+		(prevCaps.IPv6Subnet != newSubnetStr) ||
+		(newBaseStr != "" && prevCaps.IPv6Base != newBaseStr)
+
+	if subnetChanged {
+		if upgraded || !prevCaps.IPv6MultiReady {
+			hubURL, _ := s.repo.GetMeta(ctx, "hub_url")
+			probeURL := ""
+			if hubURL != "" {
+				probeURL = strings.TrimRight(hubURL, "/") + "/api/v1/echo"
+			}
+			freshCaps := netmgr.ProbeIPv6Multi(ctx, drv, canManage, initReason, probeURL)
+			s.capsMu.Lock()
+			s.caps = freshCaps
+			s.capsMu.Unlock()
+		} else {
+			s.capsMu.Lock()
+			s.caps.DriverMode = drv.Mode()
+			s.caps.Iface = info.Iface
+			s.caps.IPv6Subnet = newSubnetStr
+			s.caps.IPv6Base = newBaseStr
+			s.capsMu.Unlock()
+		}
+		s.refreshSSRFLocalIPs()
 	}
 
 	type rebindPlan struct {
@@ -1392,18 +1567,6 @@ func (s *ExitService) rebindStaleIPv6(ctx context.Context, reason string) (int, 
 			stale = append(stale, sl)
 		}
 	}
-	if len(stale) == 0 {
-		s.slotsMu.Unlock()
-		return 0, nil
-	}
-
-	exclude := map[netip.Addr]struct{}{}
-	if info.IPv6Base.IsValid() {
-		exclude[info.IPv6Base] = struct{}{}
-	}
-	for rip := range s.reservingIPs {
-		exclude[rip] = struct{}{}
-	}
 
 	var (
 		plans     []rebindPlan
@@ -1411,28 +1574,45 @@ func (s *ExitService) rebindStaleIPv6(ctx context.Context, reason string) (int, 
 		newActive []model.ManagedAddr
 	)
 	now := time.Now().UTC()
-	for _, sl := range stale {
-		if sl.SharedBase {
-			if info.IPv6Base.IsValid() {
-				plans = append(plans, rebindPlan{slot: sl, oldIP: sl.EgressIP, newIP: info.IPv6Base, useBase: true})
+	if len(stale) > 0 {
+		exclude := map[netip.Addr]struct{}{}
+		if info.IPv6Base.IsValid() {
+			exclude[info.IPv6Base] = struct{}{}
+		}
+		for _, sl := range s.slots {
+			if sl.EgressFamily == model.FamilyIPv6 && sl.EgressIP != "" {
+				if curIP, perr := netip.ParseAddr(sl.EgressIP); perr == nil && info.IPv6Subnet.Contains(curIP.Unmap()) {
+					exclude[curIP.Unmap()] = struct{}{}
+				}
 			}
-			continue
 		}
-		ip, gerr := netmgr.GenerateRandom(info.IPv6Subnet, exclude)
-		if gerr != nil {
-			continue
+		for rip := range s.reservingIPs {
+			exclude[rip] = struct{}{}
 		}
-		exclude[ip] = struct{}{}
-		s.reservingIPs[ip] = struct{}{}
-		newIPs = append(newIPs, ip)
-		newActive = append(newActive, model.ManagedAddr{
-			IP:        ip.String(),
-			Port:      sl.RelayPort,
-			State:     model.AddrStateActive,
-			CreatedAt: now,
-			UpdatedAt: now,
-		})
-		plans = append(plans, rebindPlan{slot: sl, oldIP: sl.EgressIP, newIP: ip})
+
+		for _, sl := range stale {
+			if sl.SharedBase {
+				if info.IPv6Base.IsValid() {
+					plans = append(plans, rebindPlan{slot: sl, oldIP: sl.EgressIP, newIP: info.IPv6Base, useBase: true})
+				}
+				continue
+			}
+			ip, gerr := netmgr.GenerateRandom(info.IPv6Subnet, exclude)
+			if gerr != nil {
+				continue
+			}
+			exclude[ip] = struct{}{}
+			s.reservingIPs[ip] = struct{}{}
+			newIPs = append(newIPs, ip)
+			newActive = append(newActive, model.ManagedAddr{
+				IP:        ip.String(),
+				Port:      sl.RelayPort,
+				State:     model.AddrStateActive,
+				CreatedAt: now,
+				UpdatedAt: now,
+			})
+			plans = append(plans, rebindPlan{slot: sl, oldIP: sl.EgressIP, newIP: ip})
+		}
 	}
 	s.slotsMu.Unlock()
 
@@ -1449,7 +1629,7 @@ func (s *ExitService) rebindStaleIPv6(ctx context.Context, reason string) (int, 
 
 	// Phase 2: Pipelined AddIPBatch & cleanup old IPs OUTSIDE slotsMu
 	if len(newIPs) > 0 {
-		if _, err := netmgr.AddIPs(ctx, s.driver, newIPs); err != nil {
+		if _, err := netmgr.AddIPs(ctx, drv, newIPs); err != nil {
 			return 0, err
 		}
 		_ = s.repo.UpsertManagedAddrsBatch(ctx, newActive)
@@ -1461,47 +1641,70 @@ func (s *ExitService) rebindStaleIPv6(ctx context.Context, reason string) (int, 
 		oldDelIPs  []netip.Addr
 		oldDelStrs []string
 	)
-	s.slotsMu.Lock()
-	for _, pl := range plans {
-		cur, exists := s.slots[pl.slot.SlotID]
-		if !exists {
-			continue
-		}
-		newIPStr := pl.newIP.String()
-		if pl.oldIP != "" && pl.oldIP != newIPStr && !pl.useBase {
-			if oip, perr := netip.ParseAddr(pl.oldIP); perr == nil {
-				oldDelIPs = append(oldDelIPs, oip.Unmap())
+	if len(plans) > 0 {
+		s.slotsMu.Lock()
+		for _, pl := range plans {
+			cur, exists := s.slots[pl.slot.SlotID]
+			if !exists {
+				continue
 			}
-			oldDelStrs = append(oldDelStrs, pl.oldIP)
+			newIPStr := pl.newIP.String()
+			if pl.oldIP != "" && pl.oldIP != newIPStr && !pl.useBase {
+				if oip, perr := netip.ParseAddr(pl.oldIP); perr == nil && oip.Unmap() != info.IPv6Base {
+					oldDelIPs = append(oldDelIPs, oip.Unmap())
+				}
+				oldDelStrs = append(oldDelStrs, pl.oldIP)
+			}
+			cur.EgressIP = newIPStr
+			cur.Generation++
+			cur.LastRotatedAt = &now
+			cur.UpdatedAt = now
+			s.slots[cur.SlotID] = cur
+			updated = append(updated, cur)
+			syncItems = append(syncItems, model.RelayExitSlotSync{
+				SlotID:       cur.SlotID,
+				RelayNodeID:  cur.RelayNodeID,
+				RelayPort:    cur.RelayPort,
+				EgressIP:     cur.EgressIP,
+				EgressFamily: cur.EgressFamily,
+				IPv4Fallback: cur.IPv4Fallback,
+				Generation:   cur.Generation,
+			})
 		}
-		cur.EgressIP = newIPStr
-		cur.Generation++
-		cur.LastRotatedAt = &now
-		cur.UpdatedAt = now
-		s.slots[cur.SlotID] = cur
-		updated = append(updated, cur)
-		syncItems = append(syncItems, model.RelayExitSlotSync{
-			SlotID:       cur.SlotID,
-			RelayNodeID:  cur.RelayNodeID,
-			RelayPort:    cur.RelayPort,
-			EgressIP:     cur.EgressIP,
-			EgressFamily: cur.EgressFamily,
-			IPv4Fallback: cur.IPv4Fallback,
-			Generation:   cur.Generation,
-		})
+		s.slotsMu.Unlock()
 	}
-	s.slotsMu.Unlock()
 
 	if len(oldDelIPs) > 0 {
-		_ = netmgr.DelIPs(ctx, s.driver, oldDelIPs)
+		_ = netmgr.DelIPs(ctx, drv, oldDelIPs)
 	}
 	if len(oldDelStrs) > 0 {
 		_ = s.repo.DeleteManagedAddrsBatch(ctx, oldDelStrs)
 	}
 	if len(updated) > 0 {
 		_ = s.repo.UpsertExitSlotsBatch(ctx, updated)
-		s.logger.Info("rebound NAT exit IPv6 slots after prefix change", "reason", reason, "count", len(updated), "subnet", info.IPv6Subnet.String())
-		go s.pushSlotSyncToHub(s.ctx, syncItems)
+		s.logger.Info("rebound NAT exit IPv6 slots after prefix change", "reason", reason, "count", len(updated), "subnet", newSubnetStr)
+	}
+
+	// Sweep any leftover managed_addrs outside the current subnet (e.g. after power outage / crash)
+	if subnetChanged || len(updated) > 0 {
+		if managed, merr := s.repo.ListManagedAddrs(ctx); merr == nil {
+			var sweepIPs []netip.Addr
+			var sweepStrs []string
+			for _, ma := range managed {
+				if ip, perr := netip.ParseAddr(ma.IP); perr == nil && !info.IPv6Subnet.Contains(ip.Unmap()) {
+					if ip.Unmap() != info.IPv6Base {
+						sweepIPs = append(sweepIPs, ip.Unmap())
+					}
+					sweepStrs = append(sweepStrs, ma.IP)
+				}
+			}
+			if len(sweepIPs) > 0 {
+				_ = netmgr.DelIPs(ctx, drv, sweepIPs)
+			}
+			if len(sweepStrs) > 0 {
+				_ = s.repo.DeleteManagedAddrsBatch(ctx, sweepStrs)
+			}
+		}
 	}
 
 	// Drop stale IPv6 Dynamic Auto-Slots so the next connection lazily allocates in the new prefix.
@@ -1524,13 +1727,72 @@ func (s *ExitService) rebindStaleIPv6(ctx context.Context, reason string) (int, 
 	}
 	s.autoSlotsMu.Unlock()
 	if len(staleAutoIPs) > 0 {
-		_ = netmgr.DelIPs(ctx, s.driver, staleAutoIPs)
+		_ = netmgr.DelIPs(ctx, drv, staleAutoIPs)
 	}
 	if len(staleAutoStrs) > 0 {
 		_ = s.repo.DeleteManagedAddrsBatch(ctx, staleAutoStrs)
 	}
 
+	// Notify Central Hub of updated subnet + capabilities AND rebound Relay slot egress IPs!
+	if subnetChanged || len(updated) > 0 {
+		reportOld := oldSubnetStr
+		if reportOld == newSubnetStr {
+			if prevCaps.IPv6Subnet != "" && prevCaps.IPv6Subnet != newSubnetStr {
+				reportOld = prevCaps.IPv6Subnet
+			} else {
+				reportOld = ""
+			}
+		}
+		caps := s.getCaps()
+		go func(oldS string, inf netmgr.NetInfo, cp netmgr.ExitCapabilities, reb int, items []model.RelayExitSlotSync) {
+			pCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
+			defer cancel()
+			s.pushSubnetMetaToHub(pCtx, oldS, inf, cp, reb)
+			if len(items) > 0 {
+				s.pushSlotSyncToHub(pCtx, items)
+			}
+		}(reportOld, info, caps, len(updated), syncItems)
+	}
+
 	return len(updated), nil
+}
+
+func (s *ExitService) pushSubnetMetaToHub(ctx context.Context, oldSubnet string, info netmgr.NetInfo, caps netmgr.ExitCapabilities, rebound int) {
+	s.tunnelMu.RLock()
+	cli := s.tunnelCli
+	s.tunnelMu.RUnlock()
+	if cli == nil || !cli.IsConnected() {
+		return
+	}
+	v6Sub := caps.IPv6Subnet
+	if v6Sub == "" && info.IPv6Subnet.IsValid() {
+		v6Sub = info.IPv6Subnet.String()
+	}
+	v6Base := caps.IPv6Base
+	if v6Base == "" && info.IPv6Base.IsValid() {
+		v6Base = info.IPv6Base.String()
+	}
+	if v6Sub == "" && !caps.IPv4Ready {
+		return
+	}
+	s.metaMu.RLock()
+	nodeID := s.nodeID
+	s.metaMu.RUnlock()
+	_ = cli.PushToHub(ctx, "/_tunnel/meta", map[string]any{
+		"node_id":           nodeID,
+		"old_subnet":        oldSubnet,
+		"ipv6_subnet":       v6Sub,
+		"ipv6_base":         v6Base,
+		"prefix_len":        info.PrefixLen,
+		"rebound_proxies":   rebound,
+		"has_caps":          true,
+		"os_type":           s.effectiveOSType(),
+		"arch":              runtime.GOARCH,
+		"ipv4_ready":        caps.IPv4Ready,
+		"ipv6_base_ready":   caps.IPv6BaseReady,
+		"ipv6_multi_ready":  caps.IPv6MultiReady,
+		"ipv6_multi_reason": caps.IPv6MultiReason,
+	})
 }
 
 func (s *ExitService) pushSlotSyncToHub(ctx context.Context, items []model.RelayExitSlotSync) {
@@ -1540,7 +1802,37 @@ func (s *ExitService) pushSlotSyncToHub(ctx context.Context, items []model.Relay
 	if cli == nil || !cli.IsConnected() || len(items) == 0 {
 		return
 	}
-	_ = cli.PushToHub(ctx, "/_tunnel/exit-slots-sync", items)
+	const chunkSize = 250
+	for start := 0; start < len(items); start += chunkSize {
+		end := start + chunkSize
+		if end > len(items) {
+			end = len(items)
+		}
+		_ = cli.PushToHub(ctx, "/_tunnel/exit-slots-sync", items[start:end])
+	}
+}
+
+func (s *ExitService) pushAllSlotsSyncToHub(ctx context.Context) {
+	s.slotsMu.RLock()
+	items := make([]model.RelayExitSlotSync, 0, len(s.slots))
+	for _, sl := range s.slots {
+		if sl.RelayNodeID == "" || sl.RelayPort <= 0 {
+			continue
+		}
+		items = append(items, model.RelayExitSlotSync{
+			SlotID:       sl.SlotID,
+			RelayNodeID:  sl.RelayNodeID,
+			RelayPort:    sl.RelayPort,
+			EgressIP:     sl.EgressIP,
+			EgressFamily: sl.EgressFamily,
+			IPv4Fallback: sl.IPv4Fallback,
+			Generation:   sl.Generation,
+		})
+	}
+	s.slotsMu.RUnlock()
+	if len(items) > 0 {
+		s.pushSlotSyncToHub(ctx, items)
+	}
 }
 
 func (s *ExitService) schedulerLoop(ctx context.Context) {
@@ -1555,7 +1847,8 @@ func (s *ExitService) schedulerLoop(ctx context.Context) {
 			return
 		case <-drainTick.C:
 			// Clean up expired draining IPv6 addresses in batch
-			if s.canManageIPv6 {
+			drv, canManage, _, _ := s.getDriverState()
+			if canManage && drv != nil {
 				if addrs, err := s.repo.ListManagedAddrs(ctx); err == nil {
 					now := time.Now().UTC()
 					var delIPs []netip.Addr
@@ -1570,7 +1863,7 @@ func (s *ExitService) schedulerLoop(ctx context.Context) {
 						delStrs = append(delStrs, a.IP)
 					}
 					if len(delIPs) > 0 {
-						_ = netmgr.DelIPs(ctx, s.driver, delIPs)
+						_ = netmgr.DelIPs(ctx, drv, delIPs)
 					}
 					if len(delStrs) > 0 {
 						_ = s.repo.DeleteManagedAddrsBatch(ctx, delStrs)
@@ -1580,9 +1873,8 @@ func (s *ExitService) schedulerLoop(ctx context.Context) {
 			// Check per-slot AutoRotateMin
 			s.runDueAutoRotations(ctx)
 		case <-prefixTick.C:
-			if s.canManageIPv6 {
-				_, _ = s.rebindStaleIPv6(ctx, "isp-prefix-changed")
-			}
+			// Always check dynamic ISP IPv6 prefix changes AND hot-upgrade IPv4-only boot once router IPv6 comes online!
+			_, _ = s.rebindStaleIPv6(ctx, "isp-prefix-changed")
 			s.cleanupIdleAutoSlots(ctx, 60*time.Minute)
 		}
 	}
@@ -1616,7 +1908,8 @@ func (s *ExitService) Status(ctx context.Context) model.NodeStatus {
 	nodeID, name := s.nodeID, s.nodeName
 	s.metaMu.RUnlock()
 	rev, _ := s.repo.CurrentRev(ctx)
-	info := s.driver.Info()
+	drv, _, _, _ := s.getDriverState()
+	info := drv.Info()
 	caps := s.getCaps()
 	rc := s.relayCli.Status()
 
@@ -1648,7 +1941,7 @@ func (s *ExitService) Status(ctx context.Context) model.NodeStatus {
 		HostID:          s.machineID,
 		Hostname:        currentHostname(),
 		Name:            name,
-		Driver:          s.driver.Mode(),
+		Driver:          drv.Mode(),
 		Iface:           info.Iface,
 		IPv4LAN:         info.IPv4LAN,
 		IPv4Public:      ipv4Pub,
@@ -1821,6 +2114,20 @@ func (s *ExitService) StartTunnelIfEnrolled(ctx context.Context) error {
 				s.ipv4Mu.Unlock()
 			}
 			go s.checkPendingRollbackReport(cctx)
+			// Re-check dynamic ISP prefix & push latest subnet/capabilities + all slot egress IPs to Hub
+			// so any prefix change or slot rebind that occurred while offline (e.g. power outage) syncs immediately!
+			go func() {
+				syncCtx, cancel := context.WithTimeout(cctx, 45*time.Second)
+				defer cancel()
+				_, _ = s.rebindStaleIPv6(syncCtx, "hub-reconnect")
+				drv, _, _, _ := s.getDriverState()
+				info := drv.Info()
+				caps := s.getCaps()
+				if info.IPv6Subnet.IsValid() || caps.IPv6Subnet != "" {
+					s.pushSubnetMetaToHub(syncCtx, "", info, caps, 0)
+				}
+				s.pushAllSlotsSyncToHub(syncCtx)
+			}()
 		},
 		Logger: s.logger,
 	})

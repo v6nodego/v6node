@@ -25,6 +25,8 @@ var (
 	procCreateUnicastIpAddressEntry    = modIphlpapi.NewProc("CreateUnicastIpAddressEntry")
 	procDeleteUnicastIpAddressEntry    = modIphlpapi.NewProc("DeleteUnicastIpAddressEntry")
 	procGetUnicastIpAddressEntry       = modIphlpapi.NewProc("GetUnicastIpAddressEntry")
+	procGetUnicastIpAddressTable       = modIphlpapi.NewProc("GetUnicastIpAddressTable")
+	procFreeMibTable                   = modIphlpapi.NewProc("FreeMibTable")
 	procNotifyUnicastIpAddressChange   = modIphlpapi.NewProc("NotifyUnicastIpAddressChange")
 	procCancelMibChangeNotify2         = modIphlpapi.NewProc("CancelMibChangeNotify2")
 )
@@ -34,8 +36,10 @@ const (
 	winAFInet   = 2
 	winAFInet6  = 23
 
-	winPrefixOriginManual = 1
-	winSuffixOriginManual = 1
+	winPrefixOriginManual              = 1
+	winPrefixOriginDhcp                = 3
+	winPrefixOriginRouterAdvertisement = 4
+	winSuffixOriginManual              = 1
 
 	winDadStateInvalid    = 0
 	winDadStateTentative  = 1
@@ -76,6 +80,132 @@ type mibUnicastIPAddressRow struct {
 	DadState           int32        // offset 64..67
 	ScopeID            uint32       // offset 68..71
 	CreationTimeStamp  int64        // offset 72..79
+}
+
+type mibUnicastIPAddressTable struct {
+	NumEntries uint32
+	Table      [1]mibUnicastIPAddressRow
+}
+
+type winIPv6Candidate struct {
+	ip           netip.Addr
+	ones         int
+	skipAsSource bool
+	dadState     int32
+	prefixOrigin int32
+	prefLft      uint32
+	validLft     uint32
+	createdTS    int64
+}
+
+func selectBestWindowsIPv6Candidate(cands []winIPv6Candidate) (winIPv6Candidate, bool) {
+	var filtered []winIPv6Candidate
+	for _, c := range cands {
+		if !c.ip.Is6() || c.ip.IsLoopback() || c.ip.IsLinkLocalUnicast() || c.ip.IsMulticast() || c.ip.IsPrivate() {
+			continue
+		}
+		// CRITICAL: Never pick our own managed proxy IPv6 addresses (added with SkipAsSource=1,
+		// PrefixOrigin=Manual, PreferredLifetime=0) as the router's live subnet!
+		if c.skipAsSource {
+			continue
+		}
+		if c.prefixOrigin == winPrefixOriginManual && c.prefLft == 0 {
+			continue
+		}
+		filtered = append(filtered, c)
+	}
+	if len(filtered) == 0 {
+		return winIPv6Candidate{}, false
+	}
+
+	dadRank := func(d int32) int {
+		switch d {
+		case winDadStatePreferred:
+			return 0
+		case winDadStateDeprecated:
+			return 1
+		case winDadStateTentative:
+			return 2
+		default:
+			return 3
+		}
+	}
+	originRank := func(o int32) int {
+		// Dynamic ISP router-assigned addresses (SLAAC RA / DHCPv6) beat stale manual addresses
+		if o == winPrefixOriginRouterAdvertisement || o == winPrefixOriginDhcp {
+			return 0
+		}
+		return 1
+	}
+
+	sort.Slice(filtered, func(i, j int) bool {
+		a, b := filtered[i], filtered[j]
+		// 1. Prefer DadState=Preferred over Deprecated/Tentative
+		if da, db := dadRank(a.dadState), dadRank(b.dadState); da != db {
+			return da < db
+		}
+		// 2. Prefer non-zero PreferredLifetime over deprecated (0)
+		aPref := a.prefLft > 0
+		bPref := b.prefLft > 0
+		if aPref != bPref {
+			return aPref
+		}
+		// 3. Prefer wider usable prefix (<= /64) over /128
+		aWide := a.ones > 0 && a.ones <= 64
+		bWide := b.ones > 0 && b.ones <= 64
+		if aWide != bWide {
+			return aWide
+		}
+		// 4. Prefer dynamic router RA / DHCPv6 origin over static Manual
+		if oa, ob := originRank(a.prefixOrigin), originRank(b.prefixOrigin); oa != ob {
+			return oa < ob
+		}
+		// 5. CRITICAL for dynamic home ISP routers that reboot without sending a 0-lifetime RA
+		// for the old prefix: prefer the NEWEST CreationTimeStamp and largest remaining PreferredLifetime!
+		if a.createdTS != b.createdTS {
+			return a.createdTS > b.createdTS
+		}
+		if a.prefLft != b.prefLft {
+			return a.prefLft > b.prefLft
+		}
+		if a.ones != b.ones {
+			return a.ones < b.ones
+		}
+		return a.ip.Compare(b.ip) < 0
+	})
+	return filtered[0], true
+}
+
+func listWindowsUnicastIPv6ForLuid(luid uint64) ([]winIPv6Candidate, error) {
+	var tbl *mibUnicastIPAddressTable
+	r1, _, _ := procGetUnicastIpAddressTable.Call(uintptr(winAFInet6), uintptr(unsafe.Pointer(&tbl)))
+	if r1 != winErrSuccess || tbl == nil {
+		return nil, fmt.Errorf("GetUnicastIpAddressTable(AF_INET6) failed with code %d", r1)
+	}
+	defer procFreeMibTable.Call(uintptr(unsafe.Pointer(tbl)))
+
+	if tbl.NumEntries == 0 {
+		return nil, nil
+	}
+	rows := unsafe.Slice(&tbl.Table[0], int(tbl.NumEntries))
+	out := make([]winIPv6Candidate, 0, len(rows))
+	for _, row := range rows {
+		if row.InterfaceLuid != luid || row.Address.Family != winAFInet6 {
+			continue
+		}
+		ip := netip.AddrFrom16(row.Address.Addr).Unmap()
+		out = append(out, winIPv6Candidate{
+			ip:           ip,
+			ones:         int(row.OnLinkPrefixLength),
+			skipAsSource: row.SkipAsSource != 0,
+			dadState:     row.DadState,
+			prefixOrigin: row.PrefixOrigin,
+			prefLft:      row.PreferredLifetime,
+			validLft:     row.ValidLifetime,
+			createdTS:    row.CreationTimeStamp,
+		})
+	}
+	return out, nil
 }
 
 // WindowsNetDriver manages IPv6 proxy addresses on Windows using native iphlpapi.dll (CGO_ENABLED=0).
@@ -179,11 +309,7 @@ func (d *WindowsNetDriver) detectOnce() error {
 	}
 
 	var ipv4LAN string
-	type cand struct {
-		ip   netip.Addr
-		ones int
-	}
-	var cands []cand
+	var fallbackCands []winIPv6Candidate
 	for _, a := range addrs {
 		ipNet, ok := a.(*net.IPNet)
 		if !ok || ipNet.IP == nil {
@@ -199,20 +325,31 @@ func (d *WindowsNetDriver) detectOnce() error {
 		}
 		if ip.Is6() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() && !ip.IsMulticast() && !ip.IsPrivate() {
 			ones, _ := ipNet.Mask.Size()
-			cands = append(cands, cand{ip: ip, ones: ones})
+			fallbackCands = append(fallbackCands, winIPv6Candidate{
+				ip:       ip,
+				ones:     ones,
+				dadState: winDadStatePreferred,
+				prefLft:  1,
+			})
 		}
 	}
-	if len(cands) == 0 {
-		return fmt.Errorf("card mạng %s chưa có địa chỉ IPv6 toàn cầu", nif.Name)
+
+	// Primary path: query Win32 GetUnicastIpAddressTable so we see SkipAsSource, PreferredLifetime,
+	// PrefixOrigin, DadState, and CreationTimeStamp — preventing old managed proxy IPs or stale
+	// non-deprecated ISP prefixes from masking a brand-new dynamic router /64 prefix!
+	var (
+		best   winIPv6Candidate
+		hasIP6 bool
+	)
+	if winCands, tErr := listWindowsUnicastIPv6ForLuid(luid); tErr == nil {
+		best, hasIP6 = selectBestWindowsIPv6Candidate(winCands)
 	}
-	// Prefer wider prefix (/48, /56, /64) over /128
-	sort.Slice(cands, func(i, j int) bool {
-		if cands[i].ones != cands[j].ones {
-			return cands[i].ones < cands[j].ones
-		}
-		return cands[i].ip.Compare(cands[j].ip) < 0
-	})
-	best := cands[0]
+	if !hasIP6 {
+		best, hasIP6 = selectBestWindowsIPv6Candidate(fallbackCands)
+	}
+	if !hasIP6 {
+		return fmt.Errorf("card mạng %s chưa có địa chỉ IPv6 toàn cầu hợp lệ từ router", nif.Name)
+	}
 
 	var subnet netip.Prefix
 	if d.subnetOverride != "" {

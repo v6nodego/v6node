@@ -290,7 +290,20 @@ func (s *Service) StartTunnelIfEnrolled(ctx context.Context) error {
 			return s.Status(c)
 		},
 		RPCHandler: s.HubRPCHandler(),
-		Logger:     s.logger,
+		OnConnected: func(cctx context.Context) {
+			go func() {
+				syncCtx, syncCancel := context.WithTimeout(cctx, 45*time.Second)
+				defer syncCancel()
+				rebound, _ := s.CheckAndRebindSubnet(syncCtx)
+				if rebound == 0 {
+					info := s.driver.Info()
+					if info.IPv6Subnet.IsValid() {
+						s.pushSubnetMetaToHub(syncCtx, "", info, 0)
+					}
+				}
+			}()
+		},
+		Logger: s.logger,
 	})
 	s.tunnelCli = cli
 	s.tunnelCancel = cancel

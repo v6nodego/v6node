@@ -784,10 +784,15 @@ func (s *RelayService) SyncSlotUpdates(ctx context.Context, updates []model.Rela
 		if !ok {
 			continue
 		}
-		p.EgressIP = u.EgressIP
+		fam := p.EgressFamily
 		if u.EgressFamily != "" {
-			p.EgressFamily = u.EgressFamily
+			fam = u.EgressFamily
 		}
+		if p.EgressIP == u.EgressIP && p.EgressFamily == fam && p.IPv4Fallback == u.IPv4Fallback && u.Generation <= p.Generation {
+			continue
+		}
+		p.EgressIP = u.EgressIP
+		p.EgressFamily = fam
 		p.IPv4Fallback = u.IPv4Fallback
 		if u.Generation > p.Generation {
 			p.Generation = u.Generation

@@ -568,21 +568,50 @@ func (s *Service) tunnelPushHandler() http.Handler {
 	mux.HandleFunc("POST /_tunnel/meta", func(w http.ResponseWriter, r *http.Request) {
 		nodeID := r.Header.Get("X-V6Node-ID")
 		var msg struct {
-			OldSubnet      string `json:"old_subnet"`
-			IPv6Subnet     string `json:"ipv6_subnet"`
-			IPv6Base       string `json:"ipv6_base"`
-			PrefixLen      int    `json:"prefix_len"`
-			ReboundProxies int    `json:"rebound_proxies"`
+			OldSubnet       string `json:"old_subnet"`
+			IPv6Subnet      string `json:"ipv6_subnet"`
+			IPv6Base        string `json:"ipv6_base"`
+			PrefixLen       int    `json:"prefix_len"`
+			ReboundProxies  int    `json:"rebound_proxies"`
+			HasCaps         bool   `json:"has_caps"`
+			OSType          string `json:"os_type"`
+			Arch            string `json:"arch"`
+			IPv4Ready       bool   `json:"ipv4_ready"`
+			IPv6BaseReady   bool   `json:"ipv6_base_ready"`
+			IPv6MultiReady  bool   `json:"ipv6_multi_ready"`
+			IPv6MultiReason string `json:"ipv6_multi_reason"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&msg); err == nil && nodeID != "" && msg.IPv6Subnet != "" {
+		if err := json.NewDecoder(r.Body).Decode(&msg); err == nil && nodeID != "" && (msg.IPv6Subnet != "" || msg.HasCaps) {
 			if node, err := s.repo.GetNode(r.Context(), nodeID); err == nil && node != nil {
-				_ = s.repo.UpdateNodeSessionInfo(r.Context(), nodeID, "", "", msg.IPv6Subnet, msg.IPv6Base, "", node.SessionEpoch)
-				alertMsg := fmt.Sprintf("Node %s tự phục hồi sau khi ISP đổi IPv6 prefix: %s -> %s (đã tái cấp phát %d proxy, giữ nguyên port & user:pass)",
-					node.Name, msg.OldSubnet, msg.IPv6Subnet, msg.ReboundProxies)
-				_ = s.repo.RecordAlert(r.Context(), "warning", "prefix", nodeID, alertMsg)
-				s.notifyTelegram(r.Context(), "🔄 "+alertMsg)
+				prevSubnet := node.IPv6Subnet
+				if msg.IPv6Subnet != "" {
+					_ = s.repo.UpdateNodeSessionInfo(r.Context(), nodeID, "", "", msg.IPv6Subnet, msg.IPv6Base, "", node.SessionEpoch)
+				}
+				if node.NodeKind == model.NodeKindExit && msg.HasCaps {
+					_ = s.repo.UpdateNodeExitCapabilities(r.Context(), nodeID, msg.OSType, msg.Arch, msg.IPv6Subnet, msg.IPv6Base,
+						msg.IPv4Ready, msg.IPv6BaseReady, msg.IPv6MultiReady, msg.IPv6MultiReason)
+					if node.IPv6Subnet != msg.IPv6Subnet || node.IPv6MultiReady != msg.IPv6MultiReady || node.IPv6BaseReady != msg.IPv6BaseReady {
+						go func(eid string) {
+							rCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
+							defer cancel()
+							s.SyncRelaysForExit(rCtx, eid)
+						}(nodeID)
+					}
+				}
+				effectiveOld := msg.OldSubnet
+				if effectiveOld == "" && prevSubnet != "" && msg.IPv6Subnet != "" && prevSubnet != msg.IPv6Subnet {
+					effectiveOld = prevSubnet
+				}
+				if (effectiveOld != "" && msg.IPv6Subnet != "" && effectiveOld != msg.IPv6Subnet) || msg.ReboundProxies > 0 {
+					alertMsg := fmt.Sprintf("Node %s tự phục hồi sau khi ISP đổi IPv6 prefix: %s -> %s (đã tái cấp phát %d proxy, giữ nguyên port & user:pass)",
+						node.Name, effectiveOld, msg.IPv6Subnet, msg.ReboundProxies)
+					_ = s.repo.RecordAlert(r.Context(), "warning", "prefix", nodeID, alertMsg)
+					s.notifyTelegram(r.Context(), "🔄 "+alertMsg)
+				}
+				if node.NodeKind != model.NodeKindExit {
+					s.scheduleNodeSync(nodeID)
+				}
 			}
-			s.scheduleNodeSync(nodeID)
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -590,7 +619,7 @@ func (s *Service) tunnelPushHandler() http.Handler {
 	mux.HandleFunc("POST /_tunnel/exit-slots-sync", func(w http.ResponseWriter, r *http.Request) {
 		nodeID := r.Header.Get("X-V6Node-ID")
 		var updates []model.RelayExitSlotSync
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&updates); err == nil && nodeID != "" && len(updates) > 0 {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&updates); err == nil && nodeID != "" && len(updates) > 0 {
 			s.HandleExitSlotSyncPush(r.Context(), nodeID, updates)
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -829,6 +858,25 @@ func (s *Service) SyncNodeNow(ctx context.Context, nodeID string) error {
 	}
 	if decErr != nil {
 		return decErr
+	}
+
+	// Keep node IPv6 subnet / base / Exit capabilities fresh on every sync (including manual Sync button!)
+	if out.Node != nil {
+		if out.Node.IPv6Subnet != "" && (out.Node.IPv6Subnet != node.IPv6Subnet || out.Node.IPv6Base != node.IPv6Base) {
+			_ = s.repo.UpdateNodeSessionInfo(ctx, nodeID, "", "", out.Node.IPv6Subnet, out.Node.IPv6Base, out.Node.Version, node.SessionEpoch)
+		}
+		if node.NodeKind == model.NodeKindExit &&
+			(out.Node.IPv6Subnet != node.IPv6Subnet || out.Node.IPv6Base != node.IPv6Base ||
+				out.Node.IPv4Ready != node.IPv4Ready || out.Node.IPv6BaseReady != node.IPv6BaseReady ||
+				out.Node.IPv6MultiReady != node.IPv6MultiReady || out.Node.IPv6MultiReason != node.IPv6MultiReason) {
+			_ = s.repo.UpdateNodeExitCapabilities(ctx, nodeID, out.Node.OSType, out.Node.Arch, out.Node.IPv6Subnet, out.Node.IPv6Base,
+				out.Node.IPv4Ready, out.Node.IPv6BaseReady, out.Node.IPv6MultiReady, out.Node.IPv6MultiReason)
+			go func(eid string) {
+				rCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
+				defer cancel()
+				s.SyncRelaysForExit(rCtx, eid)
+			}(nodeID)
+		}
 	}
 
 	// Check if Snapshot Sync is needed (db_epoch mismatch, outbox gap, or rev regression after DB restore)
