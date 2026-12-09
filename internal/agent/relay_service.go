@@ -678,9 +678,17 @@ func (s *RelayService) BindRelayProxiesBulk(ctx context.Context, specs []model.R
 		pass := sp.Password
 		if user == "" {
 			user = fmt.Sprintf("r%d", port)
+		} else if verr := auth.ValidateProxyUsername(user); verr != nil {
+			return nil, verr
 		}
 		if pass == "" {
-			pass, _ = auth.RandomAlnum(14)
+			var rerr error
+			pass, rerr = auth.RandomStrongPassword(14)
+			if rerr != nil {
+				return nil, rerr
+			}
+		} else if verr := auth.ValidateProxyPassword(pass); verr != nil {
+			return nil, verr
 		}
 		fam := sp.EgressFamily
 		if fam == "" {
@@ -816,9 +824,16 @@ func (s *RelayService) EditProxy(ctx context.Context, port int, req model.EditPr
 		p.Protocol = *req.Protocol
 	}
 	if req.Username != nil {
-		p.Username = *req.Username
+		u := strings.TrimSpace(*req.Username)
+		if err := auth.ValidateProxyUsername(u); err != nil {
+			return nil, err
+		}
+		p.Username = u
 	}
 	if req.Password != nil {
+		if err := auth.ValidateProxyPassword(*req.Password); err != nil {
+			return nil, err
+		}
 		p.Password = *req.Password
 	}
 	if req.Enabled != nil {

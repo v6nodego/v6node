@@ -464,12 +464,20 @@ func (s *Service) CreateRelayProxies(ctx context.Context, relayNodeID, exitNodeI
 	if prefix == "" {
 		prefix = "rx"
 	}
+	if err := auth.ValidateProxyUsername(prefix); err != nil {
+		return nil, http.StatusBadRequest, err
+	}
 	sharedPass := req.SamePassword
 	if sharedPass == "" {
 		sharedPass = req.Password
 	}
+	if !req.RandomPassword && sharedPass != "" {
+		if err := auth.ValidateProxyPassword(sharedPass); err != nil {
+			return nil, http.StatusBadRequest, err
+		}
+	}
 	if sharedPass == "" && !req.RandomPassword {
-		sharedPass, _ = auth.RandomAlnum(14)
+		sharedPass, _ = auth.RandomStrongPassword(14)
 	}
 
 	// Fallback egress family/fallback when creating pure dynamic-pool ports (no pre-allocated primary slot)
@@ -501,7 +509,7 @@ func (s *Service) CreateRelayProxies(ctx context.Context, relayNodeID, exitNodeI
 		}
 		pass := sharedPass
 		if req.RandomPassword || pass == "" {
-			pass, _ = auth.RandomAlnum(14)
+			pass, _ = auth.RandomStrongPassword(14)
 		}
 
 		sp := model.RelayProxyBindSpec{

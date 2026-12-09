@@ -196,7 +196,7 @@ func TestHubNodeE2EFullLifecycle(t *testing.T) {
 		"count":           3,
 		"protocol":        "mixed",
 		"username_prefix": "u",
-		"same_password":   "TopSecretPass!",
+		"same_password":   "TopSecretPass1!",
 	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("bulk create via Hub failed: %d %s", resp.StatusCode, string(raw))
@@ -209,7 +209,7 @@ func TestHubNodeE2EFullLifecycle(t *testing.T) {
 	if len(mirrored) != 3 {
 		t.Fatalf("expected 3 mirrored proxies immediately after bulk create, got %d", len(mirrored))
 	}
-	if mirrored[0].Password != "TopSecretPass!" {
+	if mirrored[0].Password != "TopSecretPass1!" {
 		t.Fatalf("expected decrypted password for admin session, got %q", mirrored[0].Password)
 	}
 
@@ -219,6 +219,42 @@ func TestHubNodeE2EFullLifecycle(t *testing.T) {
 	if outboxCount != 0 {
 		t.Fatalf("expected node outbox pruned to 0 after ack(rev), got %d", outboxCount)
 	}
+
+	// 4a. Test live proxy credential editing & strong password policy enforcement
+	editCredURL := fmt.Sprintf("%s/api/v1/nodes/%s/proxies/%d", ts.URL, nodeID, mirrored[1].Port)
+	for _, weak := range []string{"short1A", "alllowercase123", "ALLUPPERCASE123", "NoDigitsHere", "Has Space1A"} {
+		rWeak, _ := doJSON(t, cli, http.MethodPatch, editCredURL, "", sessCookie, loginOut.CSRFToken, map[string]string{
+			"username": "u_new",
+			"password": weak,
+		})
+		if rWeak.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected weak password %q to be rejected with 400, got %d", weak, rWeak.StatusCode)
+		}
+	}
+	rCredOK, bCredOK := doJSON(t, cli, http.MethodPatch, editCredURL, "", sessCookie, loginOut.CSRFToken, map[string]string{
+		"username": "u_edited",
+		"password": "EditedPass99",
+	})
+	if rCredOK.StatusCode != http.StatusOK {
+		t.Fatalf("edit proxy credentials failed: %d %s", rCredOK.StatusCode, string(bCredOK))
+	}
+	_, rawAfterEdit := doJSON(t, cli, http.MethodGet, ts.URL+"/api/v1/nodes/"+nodeID+"/proxies", "", sessCookie, "", nil)
+	var afterEdit []model.HubMirrorProxy
+	_ = json.Unmarshal(rawAfterEdit, &afterEdit)
+	foundEdited := false
+	for _, pr := range afterEdit {
+		if pr.Port == mirrored[1].Port && pr.Username == "u_edited" && pr.Password == "EditedPass99" {
+			foundEdited = true
+		}
+	}
+	if !foundEdited {
+		t.Fatalf("mirrored proxy did not reflect updated credentials: %+v", afterEdit)
+	}
+	// Restore original credentials so downstream restore checks remain uniform
+	_, _ = doJSON(t, cli, http.MethodPatch, editCredURL, "", sessCookie, loginOut.CSRFToken, map[string]string{
+		"username": mirrored[1].Username,
+		"password": "TopSecretPass1!",
+	})
 
 	// 4b. Test egress mode switching (-64 -> -6 -> -4 -> -46) via Hub API
 	modePort := mirrored[1].Port
@@ -281,7 +317,7 @@ func TestHubNodeE2EFullLifecycle(t *testing.T) {
 		t.Fatalf("readonly key without secrets:read must get 403 on export, got %d", respExpRO.StatusCode)
 	}
 	respExpSec, rawExpSec := doJSON(t, cli, http.MethodGet, ts.URL+"/api/v1/fleet/export", secKey.Secret, nil, "", nil)
-	if respExpSec.StatusCode != http.StatusOK || !strings.Contains(string(rawExpSec), "TopSecretPass!") {
+	if respExpSec.StatusCode != http.StatusOK || !strings.Contains(string(rawExpSec), "TopSecretPass1!") {
 		t.Fatalf("secrets:read key export failed: %d %s", respExpSec.StatusCode, string(rawExpSec))
 	}
 
@@ -348,7 +384,7 @@ func TestHubNodeE2EFullLifecycle(t *testing.T) {
 	if rotResp.StatusCode != http.StatusOK {
 		t.Fatalf("quick rotate failed: %d %s", rotResp.StatusCode, string(rotRaw))
 	}
-	if strings.Contains(string(rotRaw), "TopSecretPass!") {
+	if strings.Contains(string(rotRaw), "TopSecretPass1!") {
 		t.Fatal("quick rotate response must NEVER include proxy credentials")
 	}
 	var rotOut struct {
@@ -444,7 +480,7 @@ func TestHubNodeE2EFullLifecycle(t *testing.T) {
 	}
 	newPfx := netip.MustParsePrefix("2001:db8:bbbb::/64")
 	for _, p := range restored.Proxies {
-		if p.Password != "TopSecretPass!" {
+		if p.Password != "TopSecretPass1!" {
 			t.Fatalf("restored proxy lost password on port %d: %q", p.Port, p.Password)
 		}
 		addr := netip.MustParseAddr(p.EgressIP)
@@ -491,7 +527,7 @@ func TestHubNodeE2EFullLifecycle(t *testing.T) {
 				allInNew := true
 				for _, p := range afterList {
 					addr, err := netip.ParseAddr(p.EgressIP)
-					if err != nil || !newISPPfx.Contains(addr) || p.Password != "TopSecretPass!" {
+					if err != nil || !newISPPfx.Contains(addr) || p.Password != "TopSecretPass1!" {
 						allInNew = false
 						break
 					}

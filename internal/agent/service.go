@@ -746,7 +746,17 @@ func (s *Service) CreateProxy(ctx context.Context, req model.CreateProxyRequest)
 		return nil, fmt.Errorf("invalid egress_family %q", family)
 	}
 
-	user, pass := req.Username, req.Password
+	user, pass := strings.TrimSpace(req.Username), req.Password
+	if user != "" {
+		if err := auth.ValidateProxyUsername(user); err != nil {
+			return nil, err
+		}
+	}
+	if pass != "" {
+		if err := auth.ValidateProxyPassword(pass); err != nil {
+			return nil, err
+		}
+	}
 	if req.ReuseCreds && user == "" {
 		if hist, err := s.repo.GetCredentialHistory(ctx, port); err == nil && hist != nil {
 			user = hist.Username
@@ -757,7 +767,7 @@ func (s *Service) CreateProxy(ctx context.Context, req model.CreateProxyRequest)
 		user = fmt.Sprintf("u%d", port)
 	}
 	if pass == "" {
-		randPass, rerr := auth.RandomAlnum(12)
+		randPass, rerr := auth.RandomStrongPassword(12)
 		if rerr != nil {
 			return nil, fmt.Errorf("không thể sinh password ngẫu nhiên: %w", rerr)
 		}
@@ -897,9 +907,17 @@ func (s *Service) BulkCreate(ctx context.Context, req model.BulkCreateRequest) (
 	if req.IPv4Fallback != nil {
 		ipv4Fallback = *req.IPv4Fallback
 	}
-	prefixUser := req.UsernamePrefix
+	prefixUser := strings.TrimSpace(req.UsernamePrefix)
 	if prefixUser == "" {
 		prefixUser = "proxy"
+	}
+	if err := auth.ValidateProxyUsername(prefixUser); err != nil {
+		return nil, err
+	}
+	if !req.RandomPassword && req.SamePassword != "" {
+		if err := auth.ValidateProxyPassword(req.SamePassword); err != nil {
+			return nil, err
+		}
 	}
 
 	created := make([]model.Proxy, 0, req.Count)
@@ -945,7 +963,7 @@ func (s *Service) BulkCreate(ctx context.Context, req model.BulkCreateRequest) (
 		if user == "" {
 			if req.RandomPassword {
 				user = fmt.Sprintf("%s%d", prefixUser, port)
-				randPass, rerr := auth.RandomAlnum(12)
+				randPass, rerr := auth.RandomStrongPassword(12)
 				if rerr != nil {
 					rollback()
 					return nil, fmt.Errorf("không thể sinh password ngẫu nhiên: %w", rerr)
@@ -955,7 +973,7 @@ func (s *Service) BulkCreate(ctx context.Context, req model.BulkCreateRequest) (
 				user = prefixUser
 				pass = req.SamePassword
 				if pass == "" {
-					randPass, rerr := auth.RandomAlnum(12)
+					randPass, rerr := auth.RandomStrongPassword(12)
 					if rerr != nil {
 						rollback()
 						return nil, fmt.Errorf("không thể sinh password ngẫu nhiên: %w", rerr)
@@ -1114,9 +1132,16 @@ func (s *Service) EditProxy(ctx context.Context, port int, req model.EditProxyRe
 		p.Protocol = proto
 	}
 	if req.Username != nil {
-		p.Username = *req.Username
+		u := strings.TrimSpace(*req.Username)
+		if err := auth.ValidateProxyUsername(u); err != nil {
+			return nil, err
+		}
+		p.Username = u
 	}
 	if req.Password != nil {
+		if err := auth.ValidateProxyPassword(*req.Password); err != nil {
+			return nil, err
+		}
 		p.Password = *req.Password
 	}
 	var releaseOldV6 *netip.Addr

@@ -65,6 +65,124 @@ func RandomAlnum(n int) (string, error) {
 	return string(b), nil
 }
 
+const (
+	// MinProxyPasswordLen is the minimum required length for proxy passwords.
+	MinProxyPasswordLen = 8
+	// MaxProxyPasswordLen is the maximum allowed length for proxy passwords.
+	MaxProxyPasswordLen = 128
+	// MaxProxyUsernameLen is the maximum allowed length for proxy usernames.
+	MaxProxyUsernameLen = 64
+)
+
+// ValidateProxyUsername verifies a proxy username is non-empty and safe for HTTP/SOCKS5 auth headers and URLs.
+func ValidateProxyUsername(username string) error {
+	if username == "" {
+		return errors.New("tên tài khoản proxy không được để trống")
+	}
+	if len(username) > MaxProxyUsernameLen {
+		return fmt.Errorf("tên tài khoản proxy tối đa %d ký tự", MaxProxyUsernameLen)
+	}
+	for i := 0; i < len(username); i++ {
+		c := username[i]
+		if c <= 0x20 || c == 0x7f {
+			return errors.New("tên tài khoản proxy không được chứa khoảng trắng hoặc ký tự điều khiển")
+		}
+		if c == ':' || c == '@' {
+			return errors.New("tên tài khoản proxy không được chứa ký tự ':' hoặc '@'")
+		}
+	}
+	return nil
+}
+
+// ValidateProxyPassword enforces strong proxy passwords:
+// at least MinProxyPasswordLen (8) chars, containing uppercase (A-Z), lowercase (a-z), digit (0-9), and no whitespace.
+func ValidateProxyPassword(password string) error {
+	if len(password) < MinProxyPasswordLen {
+		return fmt.Errorf("mật khẩu proxy phải có tối thiểu %d ký tự", MinProxyPasswordLen)
+	}
+	if len(password) > MaxProxyPasswordLen {
+		return fmt.Errorf("mật khẩu proxy tối đa %d ký tự", MaxProxyPasswordLen)
+	}
+	var hasUpper, hasLower, hasDigit bool
+	for i := 0; i < len(password); i++ {
+		c := password[i]
+		if c <= 0x20 || c == 0x7f {
+			return errors.New("mật khẩu proxy không được chứa khoảng trắng hoặc ký tự điều khiển")
+		}
+		switch {
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		}
+	}
+	if !hasUpper || !hasLower || !hasDigit {
+		return fmt.Errorf("mật khẩu proxy phải có tối thiểu %d ký tự, gồm ít nhất 1 chữ viết hoa (A-Z), 1 chữ viết thường (a-z) và 1 chữ số (0-9)", MinProxyPasswordLen)
+	}
+	return nil
+}
+
+// RandomStrongPassword generates a cryptographically random alphanumeric password of length n (>= 8)
+// guaranteed to contain at least one uppercase letter, one lowercase letter, and one digit.
+func RandomStrongPassword(n int) (string, error) {
+	if n < MinProxyPasswordLen {
+		n = MinProxyPasswordLen
+	}
+	const (
+		upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+		lower = "abcdefghijklmnopqrstuvwxyz"
+		digit = "0123456789"
+		all   = upper + lower + digit
+	)
+	pickChar := func(charset string) (byte, error) {
+		var buf [1]byte
+		limit := 256 - (256 % len(charset))
+		for {
+			if _, err := rand.Read(buf[:]); err != nil {
+				return 0, err
+			}
+			if int(buf[0]) < limit {
+				return charset[int(buf[0])%len(charset)], nil
+			}
+		}
+	}
+
+	out := make([]byte, n)
+	var err error
+	if out[0], err = pickChar(upper); err != nil {
+		return "", err
+	}
+	if out[1], err = pickChar(lower); err != nil {
+		return "", err
+	}
+	if out[2], err = pickChar(digit); err != nil {
+		return "", err
+	}
+	for i := 3; i < n; i++ {
+		if out[i], err = pickChar(all); err != nil {
+			return "", err
+		}
+	}
+	// Fisher-Yates shuffle using crypto/rand
+	var rb [1]byte
+	for i := n - 1; i > 0; i-- {
+		limit := 256 - (256 % (i + 1))
+		for {
+			if _, err := rand.Read(rb[:]); err != nil {
+				return "", err
+			}
+			if int(rb[0]) < limit {
+				j := int(rb[0]) % (i + 1)
+				out[i], out[j] = out[j], out[i]
+				break
+			}
+		}
+	}
+	return string(out), nil
+}
+
 // CipherBox provides AES-256-GCM encryption for Hub Mirror passwords & Cloudflare tokens.
 type CipherBox struct {
 	aead cipher.AEAD

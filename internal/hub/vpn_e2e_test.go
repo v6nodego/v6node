@@ -520,7 +520,7 @@ func TestHubVPNNodeE2ELifecycle(t *testing.T) {
 		Port:        61500,
 		Protocol:    model.ProtoMixed,
 		Username:    "client1",
-		Password:    "pass1234",
+		Password:    "Pass1234",
 		LeaseID:     lease.ID,
 		LocationKey: locs[0].Key,
 	})
@@ -553,7 +553,7 @@ func TestHubVPNNodeE2ELifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial vpn proxy port 61500: %v", err)
 	}
-	authB64 := base64.StdEncoding.EncodeToString([]byte("client1:pass1234"))
+	authB64 := base64.StdEncoding.EncodeToString([]byte("client1:Pass1234"))
 	_, _ = fmt.Fprintf(proxyConn, "GET http://target.example.com/check HTTP/1.1\r\nHost: target.example.com\r\nProxy-Authorization: Basic %s\r\nConnection: close\r\n\r\n", authB64)
 	_ = proxyConn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	proxyResp, _ := io.ReadAll(proxyConn)
@@ -1130,7 +1130,7 @@ func TestHubMultiProviderAndVPNRestoreE2E(t *testing.T) {
 			Port:        tc.port,
 			Protocol:    model.ProtoMixed,
 			Username:    "u" + strconv.Itoa(tc.port),
-			Password:    "pass" + strconv.Itoa(tc.port),
+			Password:    "PassA" + strconv.Itoa(tc.port),
 			LeaseID:     lease.ID,
 			LocationKey: locs[0].Key,
 		})
@@ -1367,7 +1367,7 @@ func TestHubVPNPortGeoSwitchAndRotateStrategiesE2E(t *testing.T) {
 		Port:              61800,
 		Protocol:          model.ProtoMixed,
 		Username:          "geouser",
-		Password:          "geopass",
+		Password:          "GeoPass1",
 		LeaseID:           lease.ID,
 		LocationKey:       "surfshark:us-nyc",
 		AutoRotateMin:     &rot15,
@@ -1477,7 +1477,7 @@ func TestHubVPNPortGeoSwitchAndRotateStrategiesE2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial sleeping port 61800: %v", err)
 	}
-	authB64 := base64.StdEncoding.EncodeToString([]byte("geouser:geopass"))
+	authB64 := base64.StdEncoding.EncodeToString([]byte("geouser:GeoPass1"))
 	_, _ = fmt.Fprintf(proxyConn, "GET http://wake.example.com/ok HTTP/1.1\r\nHost: wake.example.com\r\nProxy-Authorization: Basic %s\r\nConnection: close\r\n\r\n", authB64)
 	_ = proxyConn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	wakeResp, _ := io.ReadAll(proxyConn)
@@ -1682,7 +1682,7 @@ func TestHubWARPAndMicroWARPE2E(t *testing.T) {
 		Port:     61900,
 		Protocol: model.ProtoMixed,
 		Username: "warpuser",
-		Password: "warppass",
+		Password: "WarpPass1",
 		LeaseID:  warpLease.ID,
 		ServerIP: "162.159.192.1:2408", // also exercises validateServerIPForLease for warp!
 	})
@@ -1723,7 +1723,7 @@ func TestHubWARPAndMicroWARPE2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial native warp proxy port 61900: %v", err)
 	}
-	wAuth := base64.StdEncoding.EncodeToString([]byte("warpuser:warppass"))
+	wAuth := base64.StdEncoding.EncodeToString([]byte("warpuser:WarpPass1"))
 	_, _ = fmt.Fprintf(wConn, "GET http://warp-native.example.com/ok HTTP/1.1\r\nHost: warp-native.example.com\r\nProxy-Authorization: Basic %s\r\nConnection: close\r\n\r\n", wAuth)
 	_ = wConn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	wResp, _ := io.ReadAll(wConn)
@@ -1784,7 +1784,7 @@ func TestHubWARPAndMicroWARPE2E(t *testing.T) {
 		Port:     61901,
 		Protocol: model.ProtoMixed,
 		Username: "mwuser",
-		Password: "mwpass",
+		Password: "MwPass123",
 		LeaseID:  mwLease.ID,
 	})
 	if respMWCr.StatusCode != http.StatusCreated {
@@ -1822,7 +1822,7 @@ func TestHubWARPAndMicroWARPE2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial microwarp proxy port 61901: %v", err)
 	}
-	mwAuth := base64.StdEncoding.EncodeToString([]byte("mwuser:mwpass"))
+	mwAuth := base64.StdEncoding.EncodeToString([]byte("mwuser:MwPass123"))
 	_, _ = fmt.Fprintf(mwConn, "GET http://microwarp-check.example.com/ok HTTP/1.1\r\nHost: microwarp-check.example.com\r\nProxy-Authorization: Basic %s\r\nConnection: close\r\n\r\n", mwAuth)
 	_ = mwConn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	mwResp, _ := io.ReadAll(mwConn)
@@ -2011,7 +2011,7 @@ func TestHubAutoWARPNoLeaseE2E(t *testing.T) {
 		Count:    2,
 		Protocol: model.ProtoMixed,
 		Username: "aw",
-		Password: "awpass",
+		Password: "AwPass123",
 	})
 	if respCr.StatusCode != http.StatusCreated {
 		t.Fatalf("create auto-warp proxies failed: %d %s", respCr.StatusCode, string(rawCr))
@@ -2065,7 +2065,7 @@ func TestHubAutoWARPNoLeaseE2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial auto-warp port 61921: %v", err)
 	}
-	authHdr := base64.StdEncoding.EncodeToString([]byte("aw61921:awpass"))
+	authHdr := base64.StdEncoding.EncodeToString([]byte("aw61921:AwPass123"))
 	_, _ = fmt.Fprintf(c, "GET http://autowarp-check.example.com/ok HTTP/1.1\r\nHost: autowarp-check.example.com\r\nProxy-Authorization: Basic %s\r\nConnection: close\r\n\r\n", authHdr)
 	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
 	respBytes, _ := io.ReadAll(c)
@@ -2213,7 +2213,7 @@ func TestHubLocalMicroWARPNoLeaseE2E(t *testing.T) {
 		Count:              1,
 		Protocol:           model.ProtoMixed,
 		Username:           "lmw",
-		Password:           "lmwpass",
+		Password:           "LmwPass1",
 	})
 	if respCr.StatusCode != http.StatusCreated {
 		t.Fatalf("create local microwarp proxy failed: %d %s", respCr.StatusCode, string(rawCr))
@@ -2253,7 +2253,7 @@ func TestHubLocalMicroWARPNoLeaseE2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial local microwarp port 61930: %v", err)
 	}
-	authHdr := base64.StdEncoding.EncodeToString([]byte("lmw:lmwpass"))
+	authHdr := base64.StdEncoding.EncodeToString([]byte("lmw:LmwPass1"))
 	_, _ = fmt.Fprintf(c, "GET http://local-mw.example.com/ok HTTP/1.1\r\nHost: local-mw.example.com\r\nProxy-Authorization: Basic %s\r\nConnection: close\r\n\r\n", authHdr)
 	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
 	respBytes, _ := io.ReadAll(c)
@@ -2542,12 +2542,12 @@ AllowedIPs = 0.0.0.0/0
 		return string(b)
 	}
 
-	// 6. Create Port 61950 on NordVPN US (fixed credentials keepme:keeppass)
+	// 6. Create Port 61950 on NordVPN US (fixed credentials keepme:KeepPass1)
 	respCr, rawCr := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+nodeID+"/vpn/proxies", "", sessCookie, csrf, model.CreateVPNProxyRequest{
 		Port:        61950,
 		Protocol:    model.ProtoMixed,
 		Username:    "keepme",
-		Password:    "keeppass",
+		Password:    "KeepPass1",
 		LeaseID:     nordLease.ID,
 		LocationKey: "nordvpn:US-NEW-YORK",
 	})
@@ -2557,7 +2557,7 @@ AllowedIPs = 0.0.0.0/0
 	waitProxy(nodeID, 61950, func(p model.HubMirrorProxy) bool {
 		return p.VPNState == model.VPNStateOnline && p.ExitIP == "203.0.113.101"
 	})
-	if body := probeProxyHTTP(61950, "keepme", "keeppass", "http://check.example.com/1"); !strings.Contains(body, "203.0.113.101") {
+	if body := probeProxyHTTP(61950, "keepme", "KeepPass1", "http://check.example.com/1"); !strings.Contains(body, "203.0.113.101") {
 		t.Fatalf("expected initial NordVPN US IP 203.0.113.101, got: %s", body)
 	}
 
@@ -2572,11 +2572,11 @@ AllowedIPs = 0.0.0.0/0
 	waitProxy(nodeID, 61950, func(p model.HubMirrorProxy) bool {
 		return p.VPNState == model.VPNStateOnline && p.ExitIP == "203.0.113.102" && p.VPNLocation == "nordvpn:SG-SINGAPORE"
 	})
-	if body := probeProxyHTTP(61950, "keepme", "keeppass", "http://check.example.com/2"); !strings.Contains(body, "203.0.113.102") {
+	if body := probeProxyHTTP(61950, "keepme", "KeepPass1", "http://check.example.com/2"); !strings.Contains(body, "203.0.113.102") {
 		t.Fatalf("expected NordVPN SG IP 203.0.113.102 after live location switch, got: %s", body)
 	}
 
-	// 8. Live Provider Switch via POST .../source (NordVPN -> File WG lease) keeping keepme:keeppass!
+	// 8. Live Provider Switch via POST .../source (NordVPN -> File WG lease) keeping keepme:KeepPass1!
 	respSwFile, rawSwFile := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+nodeID+"/proxies/61950/source", "", sessCookie, csrf, model.SwitchVPNSourceRequest{
 		LeaseID: fileLease.ID,
 	})
@@ -2586,7 +2586,7 @@ AllowedIPs = 0.0.0.0/0
 	waitProxy(nodeID, 61950, func(p model.HubMirrorProxy) bool {
 		return p.VPNState == model.VPNStateOnline && p.ExitIP == "203.0.113.103" && p.VPNProvider == model.VPNProviderFile
 	})
-	if body := probeProxyHTTP(61950, "keepme", "keeppass", "http://check.example.com/3"); !strings.Contains(body, "203.0.113.103") {
+	if body := probeProxyHTTP(61950, "keepme", "KeepPass1", "http://check.example.com/3"); !strings.Contains(body, "203.0.113.103") {
 		t.Fatalf("expected File WG IP 203.0.113.103 after live provider switch, got: %s", body)
 	}
 
@@ -2634,7 +2634,7 @@ AllowedIPs = 0.0.0.0/0
 		Port:     61951,
 		Protocol: model.ProtoHTTP,
 		Username: "targethttp",
-		Password: "targetsecret",
+		Password: "TargetSecret1",
 		LeaseID:  fileLease.ID,
 	})
 	if respCr2.StatusCode != http.StatusCreated {
@@ -2675,8 +2675,8 @@ AllowedIPs = 0.0.0.0/0
 	if respFwd.StatusCode != http.StatusOK {
 		t.Fatalf("set fleet forward 61950->61951 failed: %d %s", respFwd.StatusCode, string(rawFwd))
 	}
-	// Verify targetsecret NEVER leaks in API response!
-	if strings.Contains(string(rawFwd), "targetsecret") || strings.Contains(string(rawFwd), "targethttp") {
+	// Verify TargetSecret1 NEVER leaks in API response!
+	if strings.Contains(string(rawFwd), "TargetSecret1") || strings.Contains(string(rawFwd), "targethttp") {
 		t.Fatalf("target forward credentials leaked in HTTP response: %s", string(rawFwd))
 	}
 
@@ -2696,8 +2696,8 @@ AllowedIPs = 0.0.0.0/0
 	if active, _, _ := fakeRunner.Stats(); active != 1 {
 		t.Fatalf("expected exactly 1 active sing-box process (61951 only; 61950 freed!), got %d", active)
 	}
-	// Traffic through 61950 with ORIGINAL keepme:keeppass now exits via 61951 (HTTP CONNECT -> 203.0.113.103)!
-	if body := probeProxyHTTP(61950, "keepme", "keeppass", "http://forwarded.example.com/ok"); !strings.Contains(body, "203.0.113.103") || !strings.Contains(body, `"host":"forwarded.example.com"`) {
+	// Traffic through 61950 with ORIGINAL keepme:KeepPass1 now exits via 61951 (HTTP CONNECT -> 203.0.113.103)!
+	if body := probeProxyHTTP(61950, "keepme", "KeepPass1", "http://forwarded.example.com/ok"); !strings.Contains(body, "203.0.113.103") || !strings.Contains(body, `"host":"forwarded.example.com"`) {
 		t.Fatalf("expected forwarded traffic via HTTP CONNECT upstream 203.0.113.103, got: %s", body)
 	}
 
@@ -2777,7 +2777,7 @@ AllowedIPs = 0.0.0.0/0
 	if reverted.VPNProvider != model.VPNProviderNordVPN || reverted.VPNLocation != "nordvpn:SG-SINGAPORE" {
 		t.Fatalf("expected revert to NordVPN SG, got %+v", reverted)
 	}
-	if body := probeProxyHTTP(61950, "keepme", "keeppass", "http://reverted.example.com/ok"); !strings.Contains(body, "203.0.113.102") {
+	if body := probeProxyHTTP(61950, "keepme", "KeepPass1", "http://reverted.example.com/ok"); !strings.Contains(body, "203.0.113.102") {
 		t.Fatalf("expected restored NordVPN SG IP 203.0.113.102 after manual revert, got: %s", body)
 	}
 
@@ -2792,7 +2792,7 @@ AllowedIPs = 0.0.0.0/0
 		Scheme:        "http",
 		Addr:          "127.0.0.1:61951",
 		Username:      "targethttp",
-		Password:      "targetsecret",
+		Password:      "TargetSecret1",
 		AllowLoopback: true,
 		ExpiresAt:     &shortExp,
 	}); err != nil {
@@ -2821,7 +2821,7 @@ AllowedIPs = 0.0.0.0/0
 	if !revertedOffline {
 		t.Fatalf("expected VPN Node to auto-revert expired forward back to NordVPN SG while Hub is offline")
 	}
-	if body := probeProxyHTTP(61950, "keepme", "keeppass", "http://offline-reverted.example.com/ok"); !strings.Contains(body, "203.0.113.102") {
+	if body := probeProxyHTTP(61950, "keepme", "KeepPass1", "http://offline-reverted.example.com/ok"); !strings.Contains(body, "203.0.113.102") {
 		t.Fatalf("expected traffic via restored NordVPN SG 203.0.113.102 after offline TTL revert, got: %s", body)
 	}
 }

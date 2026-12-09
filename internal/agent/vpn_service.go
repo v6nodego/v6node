@@ -1180,15 +1180,27 @@ func (s *VPNService) CreateVPNProxies(ctx context.Context, req model.CreateVPNPr
 		}
 		usedServers[srvIP] = true
 
-		user := req.Username
+		user := strings.TrimSpace(req.Username)
 		pass := req.Password
+		if user != "" {
+			if verr := auth.ValidateProxyUsername(user); verr != nil {
+				cleanupCreated()
+				return nil, verr
+			}
+		}
+		if pass != "" {
+			if verr := auth.ValidateProxyPassword(pass); verr != nil {
+				cleanupCreated()
+				return nil, verr
+			}
+		}
 		if user == "" {
 			user = fmt.Sprintf("vpn%d", port)
 		} else if count > 1 {
 			user = fmt.Sprintf("%s%d", user, port)
 		}
 		if pass == "" {
-			randPass, rerr := auth.RandomAlnum(12)
+			randPass, rerr := auth.RandomStrongPassword(12)
 			if rerr != nil {
 				cleanupCreated()
 				return nil, fmt.Errorf("không thể sinh password ngẫu nhiên: %w", rerr)
@@ -1281,9 +1293,16 @@ func (s *VPNService) EditProxy(ctx context.Context, port int, req model.EditProx
 		p.Protocol = proto
 	}
 	if req.Username != nil {
-		p.Username = *req.Username
+		u := strings.TrimSpace(*req.Username)
+		if err := auth.ValidateProxyUsername(u); err != nil {
+			return nil, err
+		}
+		p.Username = u
 	}
 	if req.Password != nil {
+		if err := auth.ValidateProxyPassword(*req.Password); err != nil {
+			return nil, err
+		}
 		p.Password = *req.Password
 	}
 	if req.Enabled != nil {

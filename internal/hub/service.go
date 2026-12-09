@@ -1031,6 +1031,17 @@ func (s *Service) FleetAllocate(ctx context.Context, req model.FleetAllocateRequ
 	if req.Count <= 0 {
 		return nil, errors.New("count must be > 0")
 	}
+	if u := strings.TrimSpace(req.UsernamePrefix); u != "" {
+		if err := auth.ValidateProxyUsername(u); err != nil {
+			return nil, err
+		}
+		req.UsernamePrefix = u
+	}
+	if !req.RandomPassword && req.SamePassword != "" {
+		if err := auth.ValidateProxyPassword(req.SamePassword); err != nil {
+			return nil, err
+		}
+	}
 	nodes, err := s.repo.ListNodes(ctx)
 	if err != nil {
 		return nil, err

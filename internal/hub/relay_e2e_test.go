@@ -205,7 +205,7 @@ func TestHubRelayAndNATExitE2E(t *testing.T) {
 		Count:          3,
 		Protocol:       model.ProtoMixed,
 		UsernamePrefix: "winu",
-		SamePassword:   "winpass123",
+		SamePassword:   "WinPass123",
 		EgressMode:     "64",
 	})
 	if respCr.StatusCode != http.StatusCreated {
@@ -254,7 +254,7 @@ func TestHubRelayAndNATExitE2E(t *testing.T) {
 	}
 
 	p0 := exitProxies[0]
-	okResp := dialRelayHTTP(p0.Port, p0.Username, "winpass123", targetSrv.URL+"/hello-from-windows")
+	okResp := dialRelayHTTP(p0.Port, p0.Username, "WinPass123", targetSrv.URL+"/hello-from-windows")
 	if !strings.Contains(okResp, "200 OK") || !strings.Contains(okResp, `"path":"/hello-from-windows"`) {
 		t.Fatalf("expected 200 OK via Relay->QUIC->Exit, got: %s", okResp)
 	}
@@ -266,11 +266,11 @@ func TestHubRelayAndNATExitE2E(t *testing.T) {
 	}
 
 	// CRITICAL SECURITY: Home LAN target (192.168.1.1 router admin) & SMTP port 25 MUST be blocked (403 Forbidden)!
-	lanResp := dialRelayHTTP(p0.Port, p0.Username, "winpass123", "http://192.168.1.1/admin")
+	lanResp := dialRelayHTTP(p0.Port, p0.Username, "WinPass123", "http://192.168.1.1/admin")
 	if !strings.Contains(lanResp, "403 Forbidden") {
 		t.Fatalf("expected 403 blocking home LAN SSRF 192.168.1.1, got: %s", lanResp)
 	}
-	smtpResp := dialRelayHTTP(p0.Port, p0.Username, "winpass123", "http://1.1.1.1:25/")
+	smtpResp := dialRelayHTTP(p0.Port, p0.Username, "WinPass123", "http://1.1.1.1:25/")
 	if !strings.Contains(smtpResp, "403 Forbidden") {
 		t.Fatalf("expected 403 blocking SMTP port 25, got: %s", smtpResp)
 	}
@@ -353,7 +353,7 @@ func TestHubRelayAndNATExitE2E(t *testing.T) {
 	_ = hubSvc.Close()
 	time.Sleep(150 * time.Millisecond)
 
-	offlineResp := dialRelayHTTP(p0.Port, p0.Username, "winpass123", targetSrv.URL+"/hub-is-offline")
+	offlineResp := dialRelayHTTP(p0.Port, p0.Username, "WinPass123", targetSrv.URL+"/hub-is-offline")
 	if !strings.Contains(offlineResp, "200 OK") || !strings.Contains(offlineResp, `"path":"/hub-is-offline"`) {
 		t.Fatalf("data plane broke when Central Hub went offline: %s", offlineResp)
 	}
@@ -545,7 +545,7 @@ func TestHubRelayMultiStrategyFailoverAndMaxConnsE2E(t *testing.T) {
 		Count:             1,
 		Protocol:          model.ProtoMixed,
 		UsernamePrefix:    "failu",
-		SamePassword:      "pass123",
+		SamePassword:      "Pass1234",
 		EgressMode:        "64",
 		RelayStrategy:     model.RelayStrategyFailover,
 		RelayPoolScope:    model.RelayPoolExplicit,
@@ -565,7 +565,7 @@ func TestHubRelayMultiStrategyFailoverAndMaxConnsE2E(t *testing.T) {
 		Count:          1,
 		Protocol:       model.ProtoMixed,
 		UsernamePrefix: "pinu",
-		SamePassword:   "pass123",
+		SamePassword:   "Pass1234",
 		EgressMode:     "4",
 		RelayStrategy:  model.RelayStrategyPinned,
 	})
@@ -579,7 +579,7 @@ func TestHubRelayMultiStrategyFailoverAndMaxConnsE2E(t *testing.T) {
 	// 5. Hold 1 slow connection on exit1 via portFailover -> reaches exit1's max_conns=1!
 	slowDone := make(chan string, 1)
 	go func() {
-		slowDone <- dialRelayHTTP(portFailover, mutA.Proxies[0].Username, "pass123", targetSrv.URL+"/slow-exit1")
+		slowDone <- dialRelayHTTP(portFailover, mutA.Proxies[0].Username, "Pass1234", targetSrv.URL+"/slow-exit1")
 	}()
 	select {
 	case <-slowEntered:
@@ -589,13 +589,13 @@ func TestHubRelayMultiStrategyFailoverAndMaxConnsE2E(t *testing.T) {
 
 	// While exit1 is at 1/1:
 	// - portPinned (pinned to exit1) MUST receive HTTP 503 Service Unavailable!
-	pinnedBusyResp := dialRelayHTTP(portPinned, mutB.Proxies[0].Username, "pass123", targetSrv.URL+"/pinned-overloaded")
+	pinnedBusyResp := dialRelayHTTP(portPinned, mutB.Proxies[0].Username, "Pass1234", targetSrv.URL+"/pinned-overloaded")
 	if !strings.Contains(pinnedBusyResp, "503 Service Unavailable") {
 		t.Fatalf("expected 503 Service Unavailable on pinned port when exit1 max_conns=1, got: %s", pinnedBusyResp)
 	}
 
 	// - portFailover (pool [exit1, exit2]) MUST overflow seamlessly to exit2 via Dynamic Auto-Slot and succeed 200 OK!
-	overflowResp := dialRelayHTTP(portFailover, mutA.Proxies[0].Username, "pass123", targetSrv.URL+"/overflow-to-exit2")
+	overflowResp := dialRelayHTTP(portFailover, mutA.Proxies[0].Username, "Pass1234", targetSrv.URL+"/overflow-to-exit2")
 	if !strings.Contains(overflowResp, "200 OK") || !strings.Contains(overflowResp, `"path":"/overflow-to-exit2"`) {
 		t.Fatalf("expected 200 OK via overflow to exit2, got: %s", overflowResp)
 	}
@@ -644,7 +644,7 @@ func TestHubRelayMultiStrategyFailoverAndMaxConnsE2E(t *testing.T) {
 		Count:          1,
 		Protocol:       model.ProtoMixed,
 		UsernamePrefix: "tagu",
-		SamePassword:   "pass123",
+		SamePassword:   "Pass1234",
 		EgressMode:     "4",
 		RelayStrategy:  model.RelayStrategyRoundRobin,
 		RelayPoolScope: model.RelayPoolTag,
@@ -656,7 +656,7 @@ func TestHubRelayMultiStrategyFailoverAndMaxConnsE2E(t *testing.T) {
 	var mutTag model.MutationResponse
 	_ = json.Unmarshal(rawTag, &mutTag)
 	portTag := mutTag.Proxies[0].Port
-	if r := dialRelayHTTP(portTag, mutTag.Proxies[0].Username, "pass123", targetSrv.URL+"/tag-rr"); !strings.Contains(r, "200 OK") {
+	if r := dialRelayHTTP(portTag, mutTag.Proxies[0].Username, "Pass1234", targetSrv.URL+"/tag-rr"); !strings.Contains(r, "200 OK") {
 		t.Fatalf("expected 200 OK on dynamic tag-pool port, got: %s", r)
 	}
 
@@ -696,7 +696,7 @@ func TestHubRelayMultiStrategyFailoverAndMaxConnsE2E(t *testing.T) {
 	})
 
 	// Traffic through portPinned MUST fail over seamlessly to exit2 even with Hub offline!
-	failoverOfflineHubResp := dialRelayHTTP(portPinned, mutB.Proxies[0].Username, "pass123", targetSrv.URL+"/exit1-dead-hub-dead")
+	failoverOfflineHubResp := dialRelayHTTP(portPinned, mutB.Proxies[0].Username, "Pass1234", targetSrv.URL+"/exit1-dead-hub-dead")
 	if !strings.Contains(failoverOfflineHubResp, "200 OK") || !strings.Contains(failoverOfflineHubResp, `"path":"/exit1-dead-hub-dead"`) {
 		t.Fatalf("expected seamless local failover to exit2 with exit1+Hub offline, got: %s", failoverOfflineHubResp)
 	}
@@ -827,7 +827,7 @@ func TestHubRelayPendingCleanupOnOfflineExitE2E(t *testing.T) {
 		Count:          1,
 		Protocol:       model.ProtoMixed,
 		UsernamePrefix: "cln",
-		SamePassword:   "pass123",
+		SamePassword:   "Pass1234",
 		EgressMode:     "64",
 	})
 	if respCr.StatusCode != http.StatusCreated {

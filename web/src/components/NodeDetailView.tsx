@@ -54,6 +54,13 @@ import {
 } from '../types';
 import { Toast } from './Toast';
 import { VPNSourceForwardModal, formatForwardRemaining } from './VPNSourceForwardModal';
+import { ProxyCredentialsModal } from './ProxyCredentialsModal';
+import {
+  MIN_PROXY_PASSWORD_LEN,
+  checkProxyPassword,
+  generateStrongPassword,
+  validateProxyUsername,
+} from '../proxyCredentials';
 
 interface Props {
   nodeId: string;
@@ -180,8 +187,9 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   const [editName, setEditName] = useState('');
   const [editTags, setEditTags] = useState('');
 
-  // Quick rotate link / restore / check / logs popups
+  // Quick rotate link / restore / check / logs / credentials popups
   const [switchForwardPort, setSwitchForwardPort] = useState<HubMirrorProxy | null>(null);
+  const [credEditPort, setCredEditPort] = useState<HubMirrorProxy | null>(null);
   const [rotateLinkInfo, setRotateLinkInfo] = useState<{ port: number; url: string; post_url: string } | null>(null);
   const [restoreInfo, setRestoreInfo] = useState<{ restore_token: string; command: string } | null>(null);
   const [checkResult, setCheckResult] = useState<ProxyCheckResult | null>(null);
@@ -296,6 +304,20 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
     const isLocalMW = vpnLeaseId === 'local-microwarp';
     const isLocalMode = isAutoWarp || isLocalMW;
     if (!vpnLeaseId || (!isLocalMode && !vpnLocKey)) return;
+    if (vpnUser.trim()) {
+      const uErr = validateProxyUsername(vpnUser);
+      if (uErr) {
+        notify('err', uErr);
+        return;
+      }
+    }
+    if (vpnPass) {
+      const pChk = checkProxyPassword(vpnPass);
+      if (!pChk.ok) {
+        notify('err', pChk.error || 'Mật khẩu proxy chưa đạt yêu cầu');
+        return;
+      }
+    }
     setBusy(true);
     try {
       await apiFetch(`/api/v1/nodes/${nodeId}/vpn/proxies`, {
@@ -361,6 +383,20 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
 
   const handleBulkCreate = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (bulkUser.trim()) {
+      const uErr = validateProxyUsername(bulkUser);
+      if (uErr) {
+        notify('err', uErr);
+        return;
+      }
+    }
+    if (!bulkRandPass && bulkPass) {
+      const pChk = checkProxyPassword(bulkPass);
+      if (!pChk.ok) {
+        notify('err', pChk.error || 'Mật khẩu proxy chưa đạt yêu cầu');
+        return;
+      }
+    }
     setBusy(true);
     try {
       await apiFetch(`/api/v1/nodes/${nodeId}/proxies/bulk`, {
@@ -484,6 +520,20 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
     if (isMultiExit && relayPoolScope === 'tag' && parsedTags.length === 0) {
       notify('err', 'Vui lòng nhập ít nhất 1 tag khi chọn phạm vi lọc theo Tag');
       return;
+    }
+    if (relayUser.trim()) {
+      const uErr = validateProxyUsername(relayUser);
+      if (uErr) {
+        notify('err', uErr);
+        return;
+      }
+    }
+    if (!relayRandPass && relayPass) {
+      const pChk = checkProxyPassword(relayPass);
+      if (!pChk.ok) {
+        notify('err', pChk.error || 'Mật khẩu proxy chưa đạt yêu cầu');
+        return;
+      }
     }
     setBusy(true);
     try {
@@ -2115,7 +2165,16 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                       </span>
                     </td>
                     <td className="px-3 py-2.5 font-mono text-slate-300">
-                      {p.username}:{showPass ? p.password || '' : '••••••••'}
+                      <button
+                        type="button"
+                        disabled={!rowOwnerOnline}
+                        onClick={() => setCredEditPort(p)}
+                        title={rowOwnerOnline ? 'Bấm để đổi tài khoản & mật khẩu proxy' : 'Node đang offline'}
+                        className="group inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 -mx-1.5 hover:bg-slate-800/80 hover:text-white disabled:opacity-60 disabled:hover:bg-transparent transition cursor-pointer disabled:cursor-not-allowed text-left"
+                      >
+                        <span>{p.username}:{showPass ? p.password || '' : '••••••••'}</span>
+                        <Pencil className="h-3 w-3 text-slate-500 opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition shrink-0" />
+                      </button>
                     </td>
                     <td className="px-3 py-2.5 font-mono text-emerald-300">
                       {isVPN || p.backend === 'vpn' ? (
@@ -2744,14 +2803,29 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                 </div>
 
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">Mật khẩu chung (để trống nếu tự sinh)</label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-xs text-slate-400">Mật khẩu chung (để trống nếu tự sinh)</label>
+                    {!relayRandPass && (
+                      <button
+                        type="button"
+                        onClick={() => setRelayPass(generateStrongPassword(12))}
+                        className="text-[11px] text-sky-300 hover:text-sky-200 cursor-pointer"
+                      >
+                        Tạo mạnh
+                      </button>
+                    )}
+                  </div>
                   <input
                     type="text"
                     disabled={relayRandPass}
                     value={relayPass}
+                    placeholder={`≥ ${MIN_PROXY_PASSWORD_LEN} ký tự: chữ hoa, chữ thường & số`}
                     onChange={(e) => setRelayPass(e.target.value)}
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white disabled:opacity-40"
                   />
+                  {!relayRandPass && relayPass && !checkProxyPassword(relayPass).ok && (
+                    <div className="mt-1 text-[11px] text-rose-400">{checkProxyPassword(relayPass).error}</div>
+                  )}
                   <label className="mt-2 inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
                     <input
                       type="checkbox"
@@ -2851,14 +2925,29 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                 </select>
               </div>
               <div>
-                <label className="block text-xs text-slate-400 mb-1">Mật khẩu chung (để trống nếu tự sinh)</label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs text-slate-400">Mật khẩu chung (để trống nếu tự sinh)</label>
+                  {!bulkRandPass && (
+                    <button
+                      type="button"
+                      onClick={() => setBulkPass(generateStrongPassword(12))}
+                      className="text-[11px] text-sky-300 hover:text-sky-200 cursor-pointer"
+                    >
+                      Tạo mạnh
+                    </button>
+                  )}
+                </div>
                 <input
                   type="text"
                   disabled={bulkRandPass}
                   value={bulkPass}
+                  placeholder={`≥ ${MIN_PROXY_PASSWORD_LEN} ký tự: chữ hoa, chữ thường & số`}
                   onChange={(e) => setBulkPass(e.target.value)}
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white disabled:opacity-40"
                 />
+                {!bulkRandPass && bulkPass && !checkProxyPassword(bulkPass).ok && (
+                  <div className="mt-1 text-[11px] text-rose-400">{checkProxyPassword(bulkPass).error}</div>
+                )}
                 <label className="mt-2 inline-flex items-center gap-2 text-xs text-slate-300">
                   <input type="checkbox" checked={bulkRandPass} onChange={(e) => setBulkRandPass(e.target.checked)} />
                   Random mật khẩu riêng cho mỗi port
@@ -3106,13 +3195,26 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                     />
                   </div>
                   <div>
-                    <label className="block text-xs text-slate-400 mb-1">Mật khẩu (trống = tự sinh)</label>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="block text-xs text-slate-400">Mật khẩu (trống = tự sinh)</label>
+                      <button
+                        type="button"
+                        onClick={() => setVpnPass(generateStrongPassword(12))}
+                        className="text-[11px] text-sky-300 hover:text-sky-200 cursor-pointer"
+                      >
+                        Tạo mạnh
+                      </button>
+                    </div>
                     <input
                       type="text"
                       value={vpnPass}
+                      placeholder={`≥ ${MIN_PROXY_PASSWORD_LEN} ký tự: Hoa, thường, số`}
                       onChange={(e) => setVpnPass(e.target.value)}
                       className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                     />
+                    {vpnPass && !checkProxyPassword(vpnPass).ok && (
+                      <div className="mt-1 text-[11px] text-rose-400">{checkProxyPassword(vpnPass).error}</div>
+                    )}
                   </div>
                 </div>
 
@@ -3862,6 +3964,20 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
           onClose={() => setSwitchForwardPort(null)}
           onDone={(text) => {
             setSwitchForwardPort(null);
+            notify('ok', text);
+            void loadAll();
+          }}
+        />
+      )}
+
+      {/* Click-to-Edit Proxy Username & Password Modal */}
+      {credEditPort && (
+        <ProxyCredentialsModal
+          proxy={credEditPort}
+          ownerNodeId={credEditPort.node_id || nodeId}
+          onClose={() => setCredEditPort(null)}
+          onSaved={(text) => {
+            setCredEditPort(null);
             notify('ok', text);
             void loadAll();
           }}

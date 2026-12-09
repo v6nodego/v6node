@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"v6node/internal/auth"
 	"v6node/internal/db"
 	"v6node/internal/model"
 	"v6node/internal/tunnel"
@@ -714,6 +715,19 @@ func (s *Service) Handler() http.Handler {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if u := strings.TrimSpace(req.Username); u != "" {
+			if err := auth.ValidateProxyUsername(u); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			req.Username = u
+		}
+		if req.Password != "" {
+			if err := auth.ValidateProxyPassword(req.Password); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
 		var mut model.MutationResponse
 		code, err := s.CallNodeJSON(r.Context(), node.ID, http.MethodPost, "/agent/v1/proxies", req, &mut)
 		if err != nil {
@@ -736,6 +750,19 @@ func (s *Service) Handler() http.Handler {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		if u := strings.TrimSpace(req.UsernamePrefix); u != "" {
+			if err := auth.ValidateProxyUsername(u); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			req.UsernamePrefix = u
+		}
+		if !req.RandomPassword && req.SamePassword != "" {
+			if err := auth.ValidateProxyPassword(req.SamePassword); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
 		}
 		var mut model.MutationResponse
 		code, err := s.CallNodeJSON(r.Context(), node.ID, http.MethodPost, "/agent/v1/proxies/bulk", req, &mut)
@@ -962,6 +989,19 @@ func (s *Service) Handler() http.Handler {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if u := strings.TrimSpace(req.Username); u != "" {
+			if err := auth.ValidateProxyUsername(u); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			req.Username = u
+		}
+		if req.Password != "" {
+			if err := auth.ValidateProxyPassword(req.Password); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
 		var mut model.MutationResponse
 		code, err := s.CallNodeJSON(r.Context(), node.ID, http.MethodPost, "/agent/v1/vpn/proxies", req, &mut)
 		if err != nil {
@@ -1143,6 +1183,20 @@ func (s *Service) Handler() http.Handler {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		if req.Username != nil {
+			u := strings.TrimSpace(*req.Username)
+			if err := auth.ValidateProxyUsername(u); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			req.Username = &u
+		}
+		if req.Password != nil {
+			if err := auth.ValidateProxyPassword(*req.Password); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
 		}
 		// Auto-attach any newly referenced Exit Nodes when editing a Relay port's pool or primary Exit
 		if node.NodeKind == model.NodeKindRelay {
