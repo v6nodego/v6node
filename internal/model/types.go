@@ -299,6 +299,7 @@ type NodeStatus struct {
 	// NAT Exit Node metadata
 	OSType          string `json:"os_type,omitempty"`
 	Arch            string `json:"arch,omitempty"`
+	Hostname        string `json:"hostname,omitempty"`
 	IPv4Ready       bool   `json:"ipv4_ready,omitempty"`
 	IPv6BaseReady   bool   `json:"ipv6_base_ready,omitempty"`
 	IPv6MultiReady  bool   `json:"ipv6_multi_ready,omitempty"`
@@ -520,6 +521,7 @@ type TunnelAuthRequest struct {
 	RelayPublicAddr string `json:"relay_public_addr,omitempty"`
 	OSType          string `json:"os_type,omitempty"`
 	Arch            string `json:"arch,omitempty"`
+	Hostname        string `json:"hostname,omitempty"`
 	IPv4Ready       bool   `json:"ipv4_ready,omitempty"`
 	IPv6BaseReady   bool   `json:"ipv6_base_ready,omitempty"`
 	IPv6MultiReady  bool   `json:"ipv6_multi_ready,omitempty"`
@@ -559,6 +561,7 @@ type EnrollRequest struct {
 	RelayPublicAddr string `json:"relay_public_addr,omitempty"`
 	OSType          string `json:"os_type,omitempty"`
 	Arch            string `json:"arch,omitempty"`
+	Hostname        string `json:"hostname,omitempty"`
 	IPv4Ready       bool   `json:"ipv4_ready,omitempty"`
 	IPv6BaseReady   bool   `json:"ipv6_base_ready,omitempty"`
 	IPv6MultiReady  bool   `json:"ipv6_multi_ready,omitempty"`
@@ -1072,4 +1075,35 @@ type RelayExitSlotSync struct {
 	EgressFamily string `json:"egress_family"`
 	IPv4Fallback bool   `json:"ipv4_fallback"`
 	Generation   int64  `json:"generation"`
+}
+
+// ExitInstaller represents a reusable (multi-machine) MeshCentral-style Windows 1-click .exe installer profile.
+type ExitInstaller struct {
+	ID             string     `json:"id"`
+	Name           string     `json:"name"`
+	NamePrefix     string     `json:"name_prefix,omitempty"`
+	RelayNodeID    string     `json:"relay_node_id,omitempty"`
+	RelayNodeName  string     `json:"relay_node_name,omitempty"`
+	RelayTransport string     `json:"relay_transport"` // auto | quic | tcp
+	InstallMode    string     `json:"install_mode"`    // auto | service | portable
+	Tags           []string   `json:"tags"`
+	MaxUses        int        `json:"max_uses"` // 0 = unlimited
+	UsedCount      int        `json:"used_count"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+	Revoked        bool       `json:"revoked"`
+	LastUsedAt     *time.Time `json:"last_used_at,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+}
+
+// CreateExitInstallerRequest creates a reusable Windows 1-click NAT Exit installer profile.
+type CreateExitInstallerRequest struct {
+	Name           string   `json:"name"`
+	NamePrefix     string   `json:"name_prefix,omitempty"`
+	RelayNodeID    string   `json:"relay_node_id,omitempty"`
+	RelayTransport string   `json:"relay_transport,omitempty"` // auto | quic | tcp
+	InstallMode    string   `json:"install_mode,omitempty"`    // auto | service | portable
+	Tags           []string `json:"tags,omitempty"`
+	MaxUses        int      `json:"max_uses,omitempty"`       // 0 = unlimited
+	ExpiresHours   int      `json:"expires_hours,omitempty"`  // 0 = never expires
 }

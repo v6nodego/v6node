@@ -82,13 +82,14 @@ const (
 	cmdQuit      = 1004
 	cmdUninstall = 1005
 
-	mbOK          = 0x00000000
-	mbYesNo       = 0x00000004
-	mbIconError   = 0x00000010
-	mbIconWarning = 0x00000030
-	mbDefButton2  = 0x00000100
-	mbTopMost     = 0x00040000
-	idYes         = 6
+	mbOK              = 0x00000000
+	mbYesNo           = 0x00000004
+	mbIconError       = 0x00000010
+	mbIconWarning     = 0x00000030
+	mbIconInformation = 0x00000040
+	mbDefButton2      = 0x00000100
+	mbTopMost         = 0x00040000
+	idYes             = 6
 )
 
 type wndClassExW struct {
@@ -448,6 +449,16 @@ func (r *trayRunner) handleCommand(cmd uint32) {
 		}
 		_, _, _ = procPostQuitMessage.Call(0)
 	}
+}
+
+// ShowInfoBox displays a top-most native Windows information dialog.
+func ShowInfoBox(title, body string) {
+	showMessageBox(title, body, mbOK|mbIconInformation|mbTopMost)
+}
+
+// ShowErrorBox displays a top-most native Windows error dialog.
+func ShowErrorBox(title, body string) {
+	showMessageBox(title, body, mbOK|mbIconError|mbTopMost)
 }
 
 func showMessageBox(title, body string, flags uint32) int32 {

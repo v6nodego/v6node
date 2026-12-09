@@ -65,13 +65,17 @@ curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/instal
 curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo EXIT_ONLY=1 HUB_URL=https://hub.domain.com EXIT_ENROLL_TOKEN=<EXIT_TOKEN> bash
 ```
 
-### Bước 2B — Cài NAT Exit Node trên máy Windows (PowerShell 1-liner, không cần mở port router)
-Mở Web UI → nhấn **Thêm Node mới** → chọn **NAT Exit (Windows / Linux)** (chọn sẵn Relay Node hỗ trợ) → mở **PowerShell (Run as Administrator)** trên máy Windows (để chạy Windows Service nền + hỗ trợ tạo nhiều IPv6 + System Tray) và dán:
+### Bước 2B — Cài NAT Exit Node trên máy Windows (Bộ cài 1-Click `.exe` hoặc PowerShell, không cần mở port router)
+- **Cách 1 — Bộ cài 1-Click `.exe` dùng nhiều máy (Khuyên dùng, giống MeshCentral)**:
+  Mở Web UI → nhấn **Bộ cài Windows (.exe)** → tạo hồ sơ bộ cài (chọn sẵn Relay Node, Tags, chế độ `Auto` / `Service` / `Portable`, giới hạn lượt dùng hoặc không giới hạn) → nhấn **Tải `.exe`**.
+  Chép và click đúp file `.exe` đó trên bất kỳ máy Windows nào — tự ẩn cửa sổ terminal hoàn toàn (`conhost --headless`), tự gỡ token trước khi chép `v6node.exe` sạch vào hệ thống, tự đặt tên theo `ComputerName` (tự tránh trùng `-2`, `-3`), tự gắn Relay và chạy ẩn trong System Tray. Thu hồi bộ cài trên Hub chỉ chặn máy mới, không ngắt các máy đã cài.
+- **Cách 2 — PowerShell 1-liner (cho từng máy đơn lẻ)**:
+  Mở Web UI → nhấn **Thêm VPS Node** → chọn **NAT Exit (Windows / Linux)** → mở **PowerShell (Run as Administrator)** và dán:
 ```powershell
 $env:HUB_URL='https://hub.domain.com'; $env:ENROLL_TOKEN='<EXIT_TOKEN>'; irm https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-exit.ps1 | iex
 ```
-*(Nếu chạy không có quyền Admin hoặc thêm `$env:PORTABLE='1'`, script tự chạy chế độ Portable Tray ở IPv4-only mà không cần cài Windows Service.)*
-*(Để nâng cấp `v6node` sau này trên bất kỳ VPS nào mà giữ nguyên 100% port, quota & cấu hình mạng: chỉ cần chạy `sudo v6node update`.)*
+*(Nếu chạy không có quyền Admin hoặc thêm `$env:PORTABLE='1'`, script tự chạy chế độ Portable Tray không cần cài Windows Service.)*
+*(Để nâng cấp `v6node` sau này trên bất kỳ VPS Linux nào mà giữ nguyên 100% port, quota & cấu hình mạng: chỉ cần chạy `sudo v6node update`.)*
 
 ### Cách khác — Chạy Hub + `cloudflared` bằng Docker / Kiri (trên máy tính cá nhân hoặc VPS)
 ```bash

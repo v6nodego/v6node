@@ -260,3 +260,19 @@ export interface ExitCapabilities {
   ipv6_base?: string;
   ipv6_subnet?: string;
 }
+
+export interface ExitInstaller {
+  id: string;
+  name: string;
+  name_prefix?: string;
+  relay_node_id?: string;
+  relay_node_name?: string;
+  tags: string[];
+  relay_transport: 'auto' | 'quic' | 'tcp' | string;
+  install_mode: 'auto' | 'service' | 'portable' | string;
+  max_uses: number;
+  used_count: number;
+  expires_at?: string;
+  revoked: boolean;
+  created_at: string;
+}

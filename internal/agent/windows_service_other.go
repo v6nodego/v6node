@@ -14,6 +14,10 @@ func InstallWindowsExitService(exePath, dataDir, socketPath, transport string) e
 	return errors.New("windows service chỉ hỗ trợ trên Windows (Linux dùng systemd v6node-exit.service)")
 }
 
+func InstallWindowsExitServiceWithOptions(exePath, dataDir, socketPath, transport string, allowInsecureHub bool) error {
+	return errors.New("windows service chỉ hỗ trợ trên Windows (Linux dùng systemd v6node-exit.service)")
+}
+
 func UninstallWindowsExitService() error {
 	return errors.New("windows service chỉ hỗ trợ trên Windows")
 }

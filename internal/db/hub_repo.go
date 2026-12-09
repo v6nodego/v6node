@@ -224,6 +224,25 @@ CREATE TABLE IF NOT EXISTS exit_pending_cleanups (
 	created_at TEXT NOT NULL,
 	PRIMARY KEY (exit_node_id, slot_id)
 );
+
+CREATE TABLE IF NOT EXISTS exit_installers (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	name_prefix TEXT NOT NULL DEFAULT '',
+	token_hash TEXT UNIQUE NOT NULL,
+	token_enc TEXT NOT NULL,
+	relay_node_id TEXT NOT NULL DEFAULT '',
+	relay_transport TEXT NOT NULL DEFAULT 'auto',
+	install_mode TEXT NOT NULL DEFAULT 'auto',
+	tags_json TEXT NOT NULL DEFAULT '[]',
+	max_uses INTEGER NOT NULL DEFAULT 0,
+	used_count INTEGER NOT NULL DEFAULT 0,
+	expires_at TEXT,
+	revoked INTEGER NOT NULL DEFAULT 0,
+	last_used_at TEXT,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
 `
 
 // HubRepo persists Central Hub state with AES-256-GCM encryption for proxy passwords and CF tokens.
@@ -1039,6 +1058,7 @@ func (r *HubRepo) DeleteNode(ctx context.Context, nodeID string) error {
 		_, _ = recomputeAccountPartitionsTx(ctx, tx, accID)
 	}
 	_, _ = tx.ExecContext(ctx, `DELETE FROM relay_attachments WHERE relay_node_id = ? OR exit_node_id = ?`, nodeID, nodeID)
+	_, _ = tx.ExecContext(ctx, `UPDATE exit_installers SET relay_node_id = '' WHERE relay_node_id = ?`, nodeID)
 	_, _ = tx.ExecContext(ctx, `DELETE FROM exit_pending_cleanups WHERE exit_node_id = ?`, nodeID)
 	_, _ = tx.ExecContext(ctx, `DELETE FROM quick_rotate_tokens WHERE node_id = ?`, nodeID)
 	_, _ = tx.ExecContext(ctx, `DELETE FROM hub_node_proxies WHERE node_id = ?`, nodeID)

@@ -94,6 +94,12 @@ func RunExitAsWindowsService(cfg ExitConfig, socketPath string) error {
 
 // InstallWindowsExitService registers v6node-exit as an auto-start Windows Service (LocalSystem -> multi-IPv6 ready).
 func InstallWindowsExitService(exePath, dataDir, socketPath, transport string) error {
+	return InstallWindowsExitServiceWithOptions(exePath, dataDir, socketPath, transport, false)
+}
+
+// InstallWindowsExitServiceWithOptions registers v6node-exit as an auto-start Windows Service
+// with optional allowInsecureHub flag for local HTTP/WS development Hubs.
+func InstallWindowsExitServiceWithOptions(exePath, dataDir, socketPath, transport string, allowInsecureHub bool) error {
 	if exePath == "" {
 		var err error
 		exePath, err = os.Executable()
@@ -115,14 +121,17 @@ func InstallWindowsExitService(exePath, dataDir, socketPath, transport string) e
 	if transport != "" {
 		args = append(args, "-relay-transport", transport)
 	}
+	if allowInsecureHub {
+		args = append(args, "-allow-insecure-hub")
+	}
 
 	if existing, err := m.OpenService(windowsExitServiceName); err == nil {
-		// Idempotent upgrade: stop if running, delete old registration, recreate cleanly with updated binary path & args
+		// Idempotent upgrade: stop if running, wait until stopped, delete old registration, recreate cleanly.
 		_, _ = existing.Control(svc.Stop)
-		time.Sleep(800 * time.Millisecond)
+		waitServiceStopped(existing, 6*time.Second)
 		_ = existing.Delete()
 		_ = existing.Close()
-		time.Sleep(600 * time.Millisecond)
+		time.Sleep(500 * time.Millisecond)
 	}
 
 	s, err := m.CreateService(windowsExitServiceName, exePath, mgr.Config{
@@ -142,6 +151,32 @@ func InstallWindowsExitService(exePath, dataDir, socketPath, transport string) e
 		{Type: mgr.ServiceRestart, Delay: 30 * time.Second},
 	}, 86400)
 	return nil
+}
+
+func waitServiceStopped(s *mgr.Service, timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		st, err := s.Query()
+		if err != nil || st.State == svc.Stopped {
+			return
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+func stopWindowsExitServiceAndWait(timeout time.Duration) {
+	m, err := mgr.Connect()
+	if err != nil {
+		return
+	}
+	defer m.Disconnect()
+	s, err := m.OpenService(windowsExitServiceName)
+	if err != nil {
+		return
+	}
+	defer s.Close()
+	_, _ = s.Control(svc.Stop)
+	waitServiceStopped(s, timeout)
 }
 
 // UninstallWindowsExitService stops and removes the v6node-exit Windows Service.
@@ -202,38 +237,98 @@ func windowsExitServiceExists() bool {
 	return true
 }
 
-func removeTrayStartupRegistry() {
-	k, err := registry.OpenKey(registry.CURRENT_USER, trayRunRegistryPath, registry.SET_VALUE)
-	if err != nil {
-		return
-	}
-	defer k.Close()
-	_ = k.DeleteValue(trayRunRegistryValue)
-}
-
-// EnsureTrayStartupHeadless upgrades an existing HKCU\...\Run\v6nodeExitTray entry
-// from direct `"v6node.exe" ...` to `"C:\Windows\System32\conhost.exe" --headless "v6node.exe" ...`
-// so Windows never opens or flashes a console/Windows Terminal window on login.
-func EnsureTrayStartupHeadless() {
+func resolveConhostPath() string {
 	sysRoot := strings.TrimSpace(os.Getenv("SystemRoot"))
 	if sysRoot == "" {
 		sysRoot = `C:\Windows`
 	}
-	conhostPath := filepath.Join(sysRoot, "System32", "conhost.exe")
-	if _, err := os.Stat(conhostPath); err != nil {
-		return
+	p := filepath.Join(sysRoot, "System32", "conhost.exe")
+	if _, err := os.Stat(p); err == nil {
+		return p
 	}
-	k, err := registry.OpenKey(registry.CURRENT_USER, trayRunRegistryPath, registry.QUERY_VALUE|registry.SET_VALUE)
+	return ""
+}
+
+func quoteWinArg(s string) string {
+	if s == "" {
+		return `""`
+	}
+	if !strings.ContainsAny(s, " \t\"") {
+		return s
+	}
+	return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
+}
+
+func formatHeadlessCommandLine(exePath string, args []string) string {
+	parts := make([]string, 0, len(args)+3)
+	if ch := resolveConhostPath(); ch != "" {
+		parts = append(parts, `"`+ch+`"`, "--headless")
+	}
+	parts = append(parts, `"`+exePath+`"`)
+	for _, a := range args {
+		parts = append(parts, quoteWinArg(a))
+	}
+	return strings.Join(parts, " ")
+}
+
+// setTrayStartupRegistry registers v6nodeExitTray in HKLM (allUsers=true, Service mode)
+// or HKCU (allUsers=false, Portable mode) using conhost.exe --headless so boot never flashes a console.
+func setTrayStartupRegistry(allUsers bool, exePath string, args []string) error {
+	root := registry.CURRENT_USER
+	if allUsers {
+		root = registry.LOCAL_MACHINE
+	}
+	k, _, err := registry.CreateKey(root, trayRunRegistryPath, registry.SET_VALUE)
 	if err != nil {
-		return
+		return err
 	}
 	defer k.Close()
-	cur, _, err := k.GetStringValue(trayRunRegistryValue)
-	if err != nil {
-		return
+	val := formatHeadlessCommandLine(exePath, args)
+	if err := k.SetStringValue(trayRunRegistryValue, val); err != nil {
+		return err
 	}
-	trimmed := strings.TrimSpace(cur)
-	if trimmed == "" || strings.Contains(strings.ToLower(trimmed), "conhost.exe") {
+	if allUsers {
+		// Clean any stale HKCU entry so the logged-in user does not launch two tray companions
+		if uk, uerr := registry.OpenKey(registry.CURRENT_USER, trayRunRegistryPath, registry.SET_VALUE); uerr == nil {
+			_ = uk.DeleteValue(trayRunRegistryValue)
+			_ = uk.Close()
+		}
+	}
+	return nil
+}
+
+// launchHeadlessProcess starts exePath with args completely hidden (zero console / Windows Terminal window).
+func launchHeadlessProcess(exePath string, args ...string) error {
+	var cmd *exec.Cmd
+	if ch := resolveConhostPath(); ch != "" {
+		cmdArgs := make([]string, 0, len(args)+2)
+		cmdArgs = append(cmdArgs, "--headless", exePath)
+		cmdArgs = append(cmdArgs, args...)
+		cmd = exec.Command(ch, cmdArgs...)
+	} else {
+		cmd = exec.Command(exePath, args...)
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: winCreateNoWindow}
+	return cmd.Start()
+}
+
+func removeTrayStartupRegistry() {
+	for _, root := range []registry.Key{registry.CURRENT_USER, registry.LOCAL_MACHINE} {
+		k, err := registry.OpenKey(root, trayRunRegistryPath, registry.SET_VALUE)
+		if err != nil {
+			continue
+		}
+		_ = k.DeleteValue(trayRunRegistryValue)
+		_ = k.Close()
+	}
+}
+
+// EnsureTrayStartupHeadless upgrades an existing HKCU or HKLM Run\v6nodeExitTray entry
+// from direct `"v6node.exe" ...` to `"C:\Windows\System32\conhost.exe" --headless "v6node.exe" ...`
+// so Windows never opens or flashes a console/Windows Terminal window on login.
+func EnsureTrayStartupHeadless() {
+	conhostPath := resolveConhostPath()
+	if conhostPath == "" {
 		return
 	}
 	exePath, err := os.Executable()
@@ -242,12 +337,25 @@ func EnsureTrayStartupHeadless() {
 	}
 	exePath, _ = filepath.Abs(exePath)
 	quotedExe := `"` + exePath + `"`
-	if !strings.HasPrefix(strings.ToLower(trimmed), strings.ToLower(quotedExe)) &&
-		!strings.HasPrefix(strings.ToLower(trimmed), strings.ToLower(exePath)) {
-		return
+
+	for _, root := range []registry.Key{registry.CURRENT_USER, registry.LOCAL_MACHINE} {
+		k, err := registry.OpenKey(root, trayRunRegistryPath, registry.QUERY_VALUE|registry.SET_VALUE)
+		if err != nil {
+			continue
+		}
+		cur, _, gerr := k.GetStringValue(trayRunRegistryValue)
+		if gerr == nil {
+			trimmed := strings.TrimSpace(cur)
+			if trimmed != "" && !strings.Contains(strings.ToLower(trimmed), "conhost.exe") {
+				if strings.HasPrefix(strings.ToLower(trimmed), strings.ToLower(quotedExe)) ||
+					strings.HasPrefix(strings.ToLower(trimmed), strings.ToLower(exePath)) {
+					newVal := fmt.Sprintf(`"%s" --headless %s`, conhostPath, trimmed)
+					_ = k.SetStringValue(trayRunRegistryValue, newVal)
+				}
+			}
+		}
+		_ = k.Close()
 	}
-	newVal := fmt.Sprintf(`"%s" --headless %s`, conhostPath, trimmed)
-	_ = k.SetStringValue(trayRunRegistryValue, newVal)
 }
 
 func isProtectedInstallPath(p string) bool {

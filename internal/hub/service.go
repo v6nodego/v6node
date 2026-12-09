@@ -61,6 +61,8 @@ type Config struct {
 	ZoogCatalog      *zoogvpn.Catalog
 	SurfsharkCatalog *surfshark.Catalog
 	WARPAPIBase      string
+	WindowsExitBin   string // optional local path to clean v6node-windows-amd64.exe (air-gapped / tests)
+	ReleaseBaseURL   string // optional override for GitHub release download base URL (tests)
 	Logger           *slog.Logger
 }
 
@@ -101,6 +103,9 @@ type Service struct {
 	echoLimiter   *auth.BoundedLimiter
 	rotateLimiter *auth.BoundedLimiter
 	checkLimiter  *auth.BoundedLimiter
+	enrollLimiter *auth.BoundedLimiter
+
+	winBinMu sync.Mutex
 
 	httpClient *http.Client
 }
@@ -199,6 +204,7 @@ func NewService(cfg Config) (*Service, error) {
 		echoLimiter:   auth.NewBoundedLimiter(20000, 120, time.Minute, time.Minute),
 		rotateLimiter: auth.NewBoundedLimiter(20000, 30, time.Minute, 2*time.Minute),
 		checkLimiter:  auth.NewBoundedLimiter(5000, 30, time.Minute, time.Minute),
+		enrollLimiter: auth.NewBoundedLimiter(10000, 15, time.Minute, 5*time.Minute),
 		httpClient:    &http.Client{Timeout: 10 * time.Second},
 	}
 
@@ -750,8 +756,42 @@ func (s *Service) EnrollNode(ctx context.Context, req model.EnrollRequest, obser
 	if req.Token == "" || req.PublicKeyB64 == "" {
 		return nil, errors.New("token and public_key_b64 are required")
 	}
+
+	var (
+		nodeKind         string
+		nodeName         string
+		tags             []string
+		relayNodeID      string
+		portStart        int
+		maxProxies       int
+		reusableInstName string
+		reusablePrefix   string
+	)
+
 	tokRec, err := s.repo.ConsumeEnrollToken(ctx, req.Token, req.NodeKind)
-	if err != nil {
+	if err == nil {
+		nodeKind = tokRec.NodeKind
+		if nodeKind == "" {
+			nodeKind = model.NodeKindIPv6
+		}
+		nodeName = tokRec.NodeName
+		tags = tokRec.Tags
+		relayNodeID = tokRec.RelayNodeID
+		portStart = tokRec.PortStart
+		maxProxies = tokRec.MaxProxies
+	} else if req.NodeKind == model.NodeKindExit && strings.Contains(err.Error(), "invalid enroll token") {
+		instRec, ierr := s.repo.ConsumeExitInstallerToken(ctx, req.Token)
+		if ierr != nil {
+			return nil, ierr
+		}
+		nodeKind = model.NodeKindExit
+		tags = instRec.Tags
+		relayNodeID = instRec.RelayNodeID
+		portStart = 0
+		maxProxies = instRec.MaxProxies
+		reusableInstName = instRec.InstallerName
+		reusablePrefix = instRec.NamePrefix
+	} else {
 		return nil, err
 	}
 
@@ -763,46 +803,65 @@ func (s *Service) EnrollNode(ctx context.Context, req model.EnrollRequest, obser
 		}
 	}
 
-	nodeKind := tokRec.NodeKind
-	if nodeKind == "" {
-		nodeKind = model.NodeKindIPv6
-	}
 	if req.NodeKind != "" && req.NodeKind != nodeKind {
 		return nil, fmt.Errorf("enroll token này dành cho node loại %q, nhưng agent gửi loại %q", nodeKind, req.NodeKind)
 	}
 
-	node, err := s.repo.CreateNode(ctx, model.HubNode{
-		NodeKind:        nodeKind,
-		HostID:          req.MachineID,
-		Name:            tokRec.NodeName,
-		Tags:            tokRec.Tags,
-		PublicKeyB64:    req.PublicKeyB64,
-		MachineID:       req.MachineID,
-		BootID:          req.BootID,
-		Driver:          req.Driver,
-		SingBoxVersion:  req.SingBoxVersion,
-		Iface:           req.Iface,
-		IPv4LAN:         req.IPv4LAN,
-		IPv4Public:      ipv4Pub,
-		IPv6Base:        req.IPv6Base,
-		IPv6Subnet:      req.IPv6Subnet,
-		PrefixLen:       req.PrefixLen,
-		PortStart:       tokRec.PortStart,
-		MaxProxies:      tokRec.MaxProxies,
-		Version:         req.Version,
-		RelayPublicAddr: normalizeRelayPublicAddr(req.RelayPublicAddr, observedIP, ipv4Pub, ""),
-		OSType:          req.OSType,
-		Arch:            req.Arch,
-		IPv4Ready:       req.IPv4Ready,
-		IPv6BaseReady:   req.IPv6BaseReady,
-		IPv6MultiReady:  req.IPv6MultiReady,
-		IPv6MultiReason: req.IPv6MultiReason,
-	})
-	if err != nil {
-		return nil, err
+	var node *model.HubNode
+	for attempt := 0; attempt < 4; attempt++ {
+		candName := nodeName
+		if reusableInstName != "" {
+			var nerr error
+			candName, nerr = s.repo.PickUniqueNodeName(ctx, reusablePrefix, req.Hostname)
+			if nerr != nil {
+				return nil, nerr
+			}
+		}
+		var cerr error
+		node, cerr = s.repo.CreateNode(ctx, model.HubNode{
+			NodeKind:        nodeKind,
+			HostID:          req.MachineID,
+			Name:            candName,
+			Tags:            tags,
+			PublicKeyB64:    req.PublicKeyB64,
+			MachineID:       req.MachineID,
+			BootID:          req.BootID,
+			Driver:          req.Driver,
+			SingBoxVersion:  req.SingBoxVersion,
+			Iface:           req.Iface,
+			IPv4LAN:         req.IPv4LAN,
+			IPv4Public:      ipv4Pub,
+			IPv6Base:        req.IPv6Base,
+			IPv6Subnet:      req.IPv6Subnet,
+			PrefixLen:       req.PrefixLen,
+			PortStart:       portStart,
+			MaxProxies:      maxProxies,
+			Version:         req.Version,
+			RelayPublicAddr: normalizeRelayPublicAddr(req.RelayPublicAddr, observedIP, ipv4Pub, ""),
+			OSType:          req.OSType,
+			Arch:            req.Arch,
+			IPv4Ready:       req.IPv4Ready,
+			IPv6BaseReady:   req.IPv6BaseReady,
+			IPv6MultiReady:  req.IPv6MultiReady,
+			IPv6MultiReason: req.IPv6MultiReason,
+		})
+		if cerr == nil {
+			break
+		}
+		// Retry name generation if two machines with identical hostnames raced concurrently
+		if reusableInstName != "" && strings.Contains(strings.ToLower(cerr.Error()), "unique") && attempt < 3 {
+			continue
+		}
+		return nil, cerr
 	}
-	if nodeKind == model.NodeKindExit && tokRec.RelayNodeID != "" {
-		_, _ = s.AttachExitToRelay(ctx, tokRec.RelayNodeID, node.ID)
+	if nodeKind == model.NodeKindExit && relayNodeID != "" {
+		_, _ = s.AttachExitToRelay(ctx, relayNodeID, node.ID)
+	}
+	if reusableInstName != "" {
+		alertMsg := fmt.Sprintf("Máy mới %q (host=%s, IP=%s) vừa tự ghi danh qua bộ cài 1-Click %q",
+			node.Name, fallbackStr(req.Hostname, "unknown"), fallbackStr(ipv4Pub, observedIP), reusableInstName)
+		_ = s.repo.RecordAlert(ctx, "info", "enroll", node.ID, alertMsg)
+		s.notifyTelegram(ctx, "🖥️ "+alertMsg)
 	}
 	return &model.EnrollResponse{
 		NodeID:     node.ID,
@@ -810,6 +869,13 @@ func (s *Service) EnrollNode(ctx context.Context, req model.EnrollRequest, obser
 		PortStart:  node.PortStart,
 		MaxProxies: node.MaxProxies,
 	}, nil
+}
+
+func fallbackStr(v, def string) string {
+	if strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	return def
 }
 
 // RestoreNode rebinds a rebuilt VPS to an existing node_id using a single-use Restore Token (F6).

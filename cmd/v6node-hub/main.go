@@ -30,10 +30,11 @@ func main() {
 		masterKeyPath string
 		adminUser     string
 		adminPass     string
-		publicAPIURL  string
-		publicUIURL   string
-		secureCookies bool
-		showVersion   bool
+		publicAPIURL   string
+		publicUIURL    string
+		windowsExitBin string
+		secureCookies  bool
+		showVersion    bool
 	)
 	flag.StringVar(&listenAddr, "listen", "127.0.0.1:8038", "Địa chỉ lắng nghe HTTP (mặc định 127.0.0.1:8038 sau cloudflared)")
 	flag.StringVar(&dataDir, "data-dir", defaultData, "Thư mục lưu hub.db và backups")
@@ -42,6 +43,7 @@ func main() {
 	flag.StringVar(&adminPass, "admin-pass", os.Getenv("V6NODE_ADMIN_PASS"), "Mật khẩu admin khởi tạo lần đầu (mặc định random)")
 	flag.StringVar(&publicAPIURL, "public-api-url", os.Getenv("V6NODE_PUBLIC_API_URL"), "URL công khai cho Agent/API (vd: https://api.domain.com)")
 	flag.StringVar(&publicUIURL, "public-ui-url", os.Getenv("V6NODE_PUBLIC_UI_URL"), "URL công khai cho Web UI (vd: https://hub.domain.com)")
+	flag.StringVar(&windowsExitBin, "windows-exit-bin", os.Getenv("V6NODE_WINDOWS_EXIT_BIN"), "Đường dẫn file v6node-windows-amd64.exe cục bộ làm mẫu cho bộ cài 1-click (mặc định tự tải từ GitHub Releases)")
 	flag.BoolVar(&secureCookies, "secure-cookies", runtime.GOOS == "linux", "Bật cờ Secure trên session cookie")
 	flag.BoolVar(&showVersion, "version", false, "Hiển thị phiên bản")
 	flag.Parse()
@@ -58,9 +60,10 @@ func main() {
 		MasterKeyPath: masterKeyPath,
 		AdminUser:     adminUser,
 		AdminPass:     adminPass,
-		PublicAPIURL:  publicAPIURL,
-		PublicUIURL:   publicUIURL,
-		SecureCookies: secureCookies,
+		PublicAPIURL:   publicAPIURL,
+		PublicUIURL:    publicUIURL,
+		WindowsExitBin: windowsExitBin,
+		SecureCookies:  secureCookies,
 		Logger:        logger,
 	})
 	if err != nil {

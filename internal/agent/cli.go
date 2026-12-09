@@ -45,7 +45,14 @@ func DefaultSocketPath(dataDir string) string {
 
 // RunCLI executes the `v6node` command line entrypoint.
 func RunCLI(args []string) int {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+	if len(args) == 0 {
+		if handled, code := tryRunEmbeddedExitInstaller(); handled {
+			return code
+		}
+		printRootHelp()
+		return 0
+	}
+	if args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
 		printRootHelp()
 		return 0
 	}
@@ -69,6 +76,8 @@ func RunCLI(args []string) int {
 		err = cmdService(subArgs)
 	case "uninstall-exit":
 		err = cmdUninstallExit(subArgs)
+	case "install-embedded":
+		err = cmdInstallEmbedded(subArgs)
 	case "status":
 		err = cmdStatus(subArgs)
 	case "quota":

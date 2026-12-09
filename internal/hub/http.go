@@ -93,12 +93,17 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/agent/ws", s.broker.HandleAgentWS)
 
 	mux.HandleFunc("POST /api/v1/agent/enroll", func(w http.ResponseWriter, r *http.Request) {
+		clientIP := tunnel.ExtractClientIP(r)
+		if !s.enrollLimiter.Allow(clientIP) {
+			writeErr(w, http.StatusTooManyRequests, "quá nhiều yêu cầu ghi danh từ IP này, vui lòng thử lại sau")
+			return
+		}
 		var req model.EnrollRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		res, err := s.EnrollNode(r.Context(), req, tunnel.ExtractClientIP(r))
+		res, err := s.EnrollNode(r.Context(), req, clientIP)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -347,6 +352,54 @@ func (s *Service) Handler() http.Handler {
 			resp["windows_one_liner"] = winOneLiner
 		}
 		writeJSON(w, http.StatusCreated, resp)
+	}))
+
+	// --- Reusable MeshCentral-Style 1-Click Windows Exit Installers ---
+
+	mux.HandleFunc("GET /api/v1/exit-installers", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		list, err := s.repo.ListExitInstallers(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if list == nil {
+			list = []model.ExitInstaller{}
+		}
+		writeJSON(w, http.StatusOK, list)
+	}))
+
+	mux.HandleFunc("POST /api/v1/exit-installers", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		var req model.CreateExitInstallerRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		inst, err := s.repo.CreateExitInstaller(r.Context(), req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, inst)
+	}))
+
+	mux.HandleFunc("POST /api/v1/exit-installers/{id}/revoke", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		if err := s.repo.RevokeExitInstaller(r.Context(), r.PathValue("id")); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"revoked": true})
+	}))
+
+	mux.HandleFunc("DELETE /api/v1/exit-installers/{id}", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		if err := s.repo.DeleteExitInstaller(r.Context(), r.PathValue("id")); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+	}))
+
+	mux.HandleFunc("GET /api/v1/exit-installers/{id}/download", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		s.ServeStampedExitInstaller(w, r, r.PathValue("id"))
 	}))
 
 	mux.HandleFunc("GET /api/v1/nodes/{id}", s.requireAuth(model.ScopeReadonly, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {

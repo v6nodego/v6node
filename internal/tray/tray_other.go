@@ -14,3 +14,9 @@ func Run(ctx context.Context, cb Callbacks) error {
 
 // DetachConsoleIfOwned is a no-op on non-Windows platforms.
 func DetachConsoleIfOwned() {}
+
+// ShowInfoBox is a no-op on non-Windows platforms.
+func ShowInfoBox(title, body string) {}
+
+// ShowErrorBox is a no-op on non-Windows platforms.
+func ShowErrorBox(title, body string) {}

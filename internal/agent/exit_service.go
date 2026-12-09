@@ -1233,6 +1233,7 @@ func (s *ExitService) Status(ctx context.Context) model.NodeStatus {
 		NodeID:          nodeID,
 		NodeKind:        model.NodeKindExit,
 		HostID:          s.machineID,
+		Hostname:        currentHostname(),
 		Name:            name,
 		Driver:          s.driver.Mode(),
 		Iface:           info.Iface,
@@ -1300,16 +1301,28 @@ func (s *ExitService) TrayStatus(ctx context.Context) ExitTrayStatus {
 	}
 }
 
-// Enroll exchanges a one-time Exit enroll token with the Central Hub and starts the Hub WSS tunnel.
+func currentHostname() string {
+	h, err := os.Hostname()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(h)
+}
+
+// Enroll exchanges a one-time or reusable Exit enroll token with the Central Hub and starts the Hub WSS tunnel.
 func (s *ExitService) Enroll(ctx context.Context, hubURL, token string) (*model.EnrollResponse, error) {
 	hubURL = strings.TrimRight(strings.TrimSpace(hubURL), "/")
 	if hubURL == "" || token == "" {
 		return nil, errors.New("hub_url và token là bắt buộc")
 	}
+	if err := tunnel.ValidateHubURL(hubURL, s.cfg.AllowInsecureHub); err != nil {
+		return nil, err
+	}
 	st := s.Status(ctx)
 	reqBody := model.EnrollRequest{
 		Token:           token,
 		NodeKind:        model.NodeKindExit,
+		Hostname:        currentHostname(),
 		PublicKeyB64:    base64.StdEncoding.EncodeToString(s.pubKey),
 		MachineID:       s.machineID,
 		BootID:          s.bootID,
