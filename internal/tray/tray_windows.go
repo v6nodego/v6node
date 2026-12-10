@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os/exec"
 	"runtime"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -78,7 +77,6 @@ const (
 
 	cmdProbeIPv6   = 1001
 	cmdOpenDir     = 1002
-	cmdOpenHub     = 1003
 	cmdQuit        = 1004
 	cmdUninstall   = 1005
 	cmdCheckUpdate = 1006
@@ -360,6 +358,9 @@ func (r *trayRunner) showPopupMenu() {
 	if snap.TrafficLine != "" {
 		appendItem(mfString|mfGrayed, 0, snap.TrafficLine)
 	}
+	if snap.HubLine != "" {
+		appendItem(mfString|mfGrayed, 0, snap.HubLine)
+	}
 	appendItem(mfSeparator, 0, "")
 	appendItem(mfString, cmdProbeIPv6, "Kiểm tra IPv6 ngay")
 	if r.cb.OnCheckUpdate != nil {
@@ -367,9 +368,6 @@ func (r *trayRunner) showPopupMenu() {
 	}
 	if snap.DataDir != "" {
 		appendItem(mfString, cmdOpenDir, "Mở thư mục cấu hình && Logs")
-	}
-	if snap.HubURL != "" {
-		appendItem(mfString, cmdOpenHub, "Mở Web UI Central Hub")
 	}
 	appendItem(mfSeparator, 0, "")
 	if r.cb.OnUninstall != nil {
@@ -424,10 +422,6 @@ func (r *trayRunner) handleCommand(cmd uint32) {
 	case cmdOpenDir:
 		if snap.DataDir != "" {
 			_ = exec.Command("explorer.exe", snap.DataDir).Start()
-		}
-	case cmdOpenHub:
-		if strings.HasPrefix(snap.HubURL, "http://") || strings.HasPrefix(snap.HubURL, "https://") {
-			_ = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", snap.HubURL).Start()
 		}
 	case cmdUninstall:
 		if r.cb.OnUninstall != nil {

@@ -18,7 +18,7 @@ type Snapshot struct {
 	StatusLine  string
 	NetworkLine string
 	TrafficLine string
-	HubURL      string
+	HubLine     string
 	DataDir     string
 	QuitLabel   string
 }

@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -516,16 +517,43 @@ func formatExitTraySnapshot(ts ExitTrayStatus, quitLabel string) tray.Snapshot {
 	trafficLine := fmt.Sprintf("Đang kết nối: %d conn · ↓%s ↑%s",
 		ts.ActiveConns, formatHumanBytes(ts.BytesOut), formatHumanBytes(ts.BytesIn))
 
+	hubHost := extractHubDomain(ts.HubURL)
+	ver := model.NormalizeVersion(ts.Version)
+	var hubLine string
+	switch {
+	case hubHost != "" && ver != "":
+		hubLine = fmt.Sprintf("Hub: %s · v%s", hubHost, ver)
+	case hubHost != "":
+		hubLine = fmt.Sprintf("Hub: %s", hubHost)
+	case ver != "":
+		hubLine = fmt.Sprintf("Phiên bản: v%s", ver)
+	}
+
 	return tray.Snapshot{
 		Color:       color,
 		Tooltip:     fmt.Sprintf("%s — %s (%d proxy)", title, statusStr, ts.SlotCount),
 		StatusLine:  fmt.Sprintf("%s — %s", title, statusStr),
 		NetworkLine: netLine,
 		TrafficLine: trafficLine,
-		HubURL:      ts.HubURL,
+		HubLine:     hubLine,
 		DataDir:     ts.DataDir,
 		QuitLabel:   quitLabel,
 	}
+}
+
+func extractHubDomain(rawURL string) string {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return ""
+	}
+	if u, err := url.Parse(rawURL); err == nil && u.Host != "" {
+		return u.Host
+	}
+	s := strings.TrimPrefix(strings.TrimPrefix(rawURL, "https://"), "http://")
+	if idx := strings.IndexByte(s, '/'); idx >= 0 {
+		s = s[:idx]
+	}
+	return s
 }
 
 func formatHumanBytes(b int64) string {
