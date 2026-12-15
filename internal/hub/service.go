@@ -821,6 +821,14 @@ func (s *Service) ProcessVerifiedIPv4(ctx context.Context, nodeID, reportedIP, o
 				_ = s.repo.RecordAlert(ctx, "warning", "ddns", node.ID, fmt.Sprintf("Cập nhật DNS %s thất bại: %v", node.FQDN, err))
 			} else {
 				_ = s.repo.UpdateNodeDNS(ctx, nodeID, node.DomainID, node.Subdomain, node.FQDN, recID)
+				// Keep CFRecordID synchronized across sibling public roles (IPv6 / VPN / Relay) sharing this FQDN on the same host
+				if allNodes, lerr := s.repo.ListNodes(ctx); lerr == nil {
+					for _, other := range allNodes {
+						if other.ID != nodeID && other.DomainID == node.DomainID && other.FQDN == node.FQDN && other.CFRecordID != recID {
+							_ = s.repo.UpdateNodeDNS(ctx, other.ID, other.DomainID, other.Subdomain, other.FQDN, recID)
+						}
+					}
+				}
 				s.logger.Info("verified auto-DDNS updated", "node_id", nodeID, "fqdn", node.FQDN, "ipv4", cand)
 			}
 		}
@@ -1170,6 +1178,27 @@ func (s *Service) EnrollNode(ctx context.Context, req model.EnrollRequest, obser
 	if nodeKind == model.NodeKindExit && relayNodeID != "" {
 		_, _ = s.AttachExitToRelay(ctx, relayNodeID, node.ID)
 	}
+	// Auto-inherit shared VPS domain when enrolling another public role (IPv6 / VPN / Relay) on a VPS that already has DNS configured!
+	if nodeKind != model.NodeKindExit {
+		if siblings, serr := s.findSameHostPublicNodes(ctx, *node); serr == nil {
+			for _, sib := range siblings {
+				if sib.ID != node.ID && sib.DomainID != "" && sib.FQDN != "" {
+					if uerr := s.repo.UpdateNodeDNS(ctx, node.ID, sib.DomainID, sib.Subdomain, sib.FQDN, sib.CFRecordID); uerr == nil {
+						node.DomainID = sib.DomainID
+						node.Subdomain = sib.Subdomain
+						node.FQDN = sib.FQDN
+						node.CFRecordID = sib.CFRecordID
+						if nodeKind == model.NodeKindRelay {
+							if norm := normalizeRelayPublicAddr(node.RelayPublicAddr, observedIP, ipv4Pub, sib.FQDN); norm != "" {
+								_ = s.repo.UpdateNodeRelayMeta(ctx, node.ID, norm)
+							}
+						}
+					}
+					break
+				}
+			}
+		}
+	}
 	if reusableInstName != "" {
 		alertMsg := fmt.Sprintf("Máy mới %q (host=%s, IP=%s) vừa tự ghi danh qua bộ cài 1-Click %q",
 			node.Name, fallbackStr(req.Hostname, "unknown"), fallbackStr(ipv4Pub, observedIP), reusableInstName)
@@ -1252,23 +1281,121 @@ func (s *Service) RestoreNode(ctx context.Context, req model.RestoreNodeRequest,
 	}, nil
 }
 
-// AssignNodeSubdomain assigns a Hub-controlled subdomain within an allowed Cloudflare zone and upserts DNS A record.
+// samePublicVPSHost returns true when two non-Exit nodes run on the exact same VPS host.
+// Requires BOTH non-empty host identity (host_id/machine_id) AND matching public IPv4 so cloned OS templates
+// with identical /etc/machine-id on different VPS instances are NEVER merged.
+func samePublicVPSHost(a, b model.HubNode) bool {
+	if a.NodeKind == model.NodeKindExit || b.NodeKind == model.NodeKindExit {
+		return false
+	}
+	hidA := strings.TrimSpace(a.HostID)
+	if hidA == "" {
+		hidA = strings.TrimSpace(a.MachineID)
+	}
+	hidB := strings.TrimSpace(b.HostID)
+	if hidB == "" {
+		hidB = strings.TrimSpace(b.MachineID)
+	}
+	ipA := strings.TrimSpace(a.IPv4Public)
+	ipB := strings.TrimSpace(b.IPv4Public)
+	if hidA == "" || hidB == "" || ipA == "" || ipB == "" {
+		return false
+	}
+	return hidA == hidB && ipA == ipB
+}
+
+func (s *Service) findSameHostPublicNodes(ctx context.Context, target model.HubNode) ([]model.HubNode, error) {
+	all, err := s.repo.ListNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]model.HubNode, 0, 3)
+	foundSelf := false
+	for _, n := range all {
+		if n.ID == target.ID {
+			out = append(out, n)
+			foundSelf = true
+			continue
+		}
+		if samePublicVPSHost(target, n) {
+			out = append(out, n)
+		}
+	}
+	if !foundSelf {
+		out = append([]model.HubNode{target}, out...)
+	}
+	return out, nil
+}
+
+func (s *Service) syncExitRelaysForRelaySiblings(ctx context.Context, siblings []model.HubNode) {
+	for _, sib := range siblings {
+		if sib.NodeKind != model.NodeKindRelay {
+			continue
+		}
+		atts, err := s.repo.ListRelayAttachments(ctx, sib.ID, "")
+		if err != nil || len(atts) == 0 {
+			continue
+		}
+		go func(list []model.RelayAttachment) {
+			for _, att := range list {
+				if s.ctx.Err() != nil {
+					return
+				}
+				eCtx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
+				_ = s.SyncExitRelays(eCtx, att.ExitNodeID)
+				cancel()
+			}
+		}(atts)
+	}
+}
+
+// AssignNodeSubdomain assigns a Hub-controlled subdomain within an allowed Cloudflare zone,
+// upserts a single DNS A record, and shares it automatically across all public roles (IPv6 / VPN / Relay)
+// running on the exact same VPS (matching host_id + ipv4_public).
 func (s *Service) AssignNodeSubdomain(ctx context.Context, nodeID, domainID, subdomain string) (*model.HubNode, error) {
 	node, err := s.repo.GetNode(ctx, nodeID)
 	if err != nil || node == nil {
 		return nil, errors.New("node not found")
 	}
+	if node.NodeKind == model.NodeKindExit {
+		return nil, errors.New("NAT Exit Node chạy sau router NAT, không dùng tên miền Cloudflare inbound")
+	}
+
+	allNodes, err := s.repo.ListNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	siblings := make([]model.HubNode, 0, 3)
+	siblingSet := make(map[string]bool, 3)
+	for _, n := range allNodes {
+		if n.ID == node.ID || samePublicVPSHost(*node, n) {
+			siblings = append(siblings, n)
+			siblingSet[n.ID] = true
+		}
+	}
+	if !siblingSet[node.ID] {
+		siblings = append(siblings, *node)
+		siblingSet[node.ID] = true
+	}
+
 	subdomain = strings.ToLower(strings.TrimSpace(subdomain))
 	if domainID == "" || subdomain == "" {
-		// Unassign DNS
-		if node.DomainID != "" && node.CFRecordID != "" {
-			if dom, tok, err := s.repo.GetDomain(ctx, node.DomainID); err == nil && dom != nil && tok != "" {
-				_ = s.dnsCli.DeleteRecord(ctx, tok, dom.ZoneID, node.CFRecordID)
+		// Unassign DNS across all sibling public roles on this VPS, deleting each unique Cloudflare record once.
+		deletedRecs := make(map[string]bool)
+		for _, sib := range siblings {
+			if sib.DomainID != "" && sib.CFRecordID != "" && !deletedRecs[sib.CFRecordID] {
+				deletedRecs[sib.CFRecordID] = true
+				if dom, tok, derr := s.repo.GetDomain(ctx, sib.DomainID); derr == nil && dom != nil && tok != "" {
+					_ = s.dnsCli.DeleteRecord(ctx, tok, dom.ZoneID, sib.CFRecordID)
+				}
 			}
 		}
-		if err := s.repo.UpdateNodeDNS(ctx, nodeID, "", "", "", ""); err != nil {
-			return nil, err
+		for _, sib := range siblings {
+			if err := s.repo.UpdateNodeDNS(ctx, sib.ID, "", "", "", ""); err != nil {
+				return nil, err
+			}
 		}
+		s.syncExitRelaysForRelaySiblings(ctx, siblings)
 		return s.repo.GetNode(ctx, nodeID)
 	}
 
@@ -1285,19 +1412,45 @@ func (s *Service) AssignNodeSubdomain(ctx context.Context, nodeID, domainID, sub
 	}
 	fqdn := subdomain + "." + dom.ZoneName
 
-	recID := node.CFRecordID
-	if node.DomainID != domainID || node.FQDN != fqdn {
-		recID = ""
+	// Reject FQDN collision with a DIFFERENT VPS
+	for _, other := range allNodes {
+		if siblingSet[other.ID] {
+			continue
+		}
+		if strings.EqualFold(other.FQDN, fqdn) {
+			return nil, fmt.Errorf("tên miền %q đang được gán cho VPS khác (%s)", fqdn, other.Name)
+		}
 	}
-	if node.IPv4Public != "" && cfToken != "" {
-		recID, err = s.dnsCli.UpsertARecord(ctx, cfToken, dom.ZoneID, fqdn, node.IPv4Public, recID)
+
+	// Reuse existing CFRecordID if any sibling on this VPS already owns this exact FQDN
+	recID := ""
+	for _, sib := range siblings {
+		if sib.DomainID == domainID && strings.EqualFold(sib.FQDN, fqdn) && sib.CFRecordID != "" {
+			recID = sib.CFRecordID
+			break
+		}
+	}
+	targetIPv4 := strings.TrimSpace(node.IPv4Public)
+	if targetIPv4 == "" {
+		for _, sib := range siblings {
+			if ip := strings.TrimSpace(sib.IPv4Public); ip != "" {
+				targetIPv4 = ip
+				break
+			}
+		}
+	}
+	if targetIPv4 != "" && cfToken != "" {
+		recID, err = s.dnsCli.UpsertARecord(ctx, cfToken, dom.ZoneID, fqdn, targetIPv4, recID)
 		if err != nil {
 			return nil, fmt.Errorf("cloudflare dns upsert failed: %w", err)
 		}
 	}
-	if err := s.repo.UpdateNodeDNS(ctx, nodeID, domainID, subdomain, fqdn, recID); err != nil {
-		return nil, err
+	for _, sib := range siblings {
+		if err := s.repo.UpdateNodeDNS(ctx, sib.ID, domainID, subdomain, fqdn, recID); err != nil {
+			return nil, err
+		}
 	}
+	s.syncExitRelaysForRelaySiblings(ctx, siblings)
 	return s.repo.GetNode(ctx, nodeID)
 }
 

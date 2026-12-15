@@ -205,14 +205,16 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
 
   const loadAll = async () => {
     try {
-      const [n, pr, doms] = await Promise.all([
+      const [n, pr, doms, ns] = await Promise.all([
         apiFetch<HubNode>(`/api/v1/nodes/${nodeId}`),
         apiFetch<HubMirrorProxy[]>(`/api/v1/nodes/${nodeId}/proxies`),
         apiFetch<HubDomain[]>('/api/v1/domains').catch(() => [] as HubDomain[]),
+        apiFetch<HubNode[]>('/api/v1/nodes').catch(() => [] as HubNode[]),
       ]);
       setNode(n);
       setProxies(pr);
       setDomains(doms);
+      setAllNodes(ns);
       setDnsDomainId(n.domain_id || '');
       setDnsSub(n.subdomain || '');
       setPortStart(n.port_start);
@@ -233,11 +235,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
       }
       if (n.node_kind === 'relay' || n.node_kind === 'exit') {
         const qParam = n.node_kind === 'relay' ? `relay_id=${encodeURIComponent(nodeId)}` : `exit_id=${encodeURIComponent(nodeId)}`;
-        const [ns, atts] = await Promise.all([
-          apiFetch<HubNode[]>('/api/v1/nodes').catch(() => [] as HubNode[]),
-          apiFetch<RelayAttachment[]>(`/api/v1/relays/attachments?${qParam}`).catch(() => [] as RelayAttachment[]),
-        ]);
-        setAllNodes(ns);
+        const atts = await apiFetch<RelayAttachment[]>(`/api/v1/relays/attachments?${qParam}`).catch(() => [] as RelayAttachment[]);
         setRelayAttachments(atts);
       }
       if (n.online && (n.node_kind === 'vpn' || !n.node_kind || n.node_kind === 'ipv6')) {
@@ -1101,7 +1099,22 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         method: 'PUT',
         body: { domain_id: dnsDomainId, subdomain: dnsSub },
       });
-      notify('ok', 'Đã cập nhật Subdomain & Cloudflare A Record (TTL 60s, Gray Cloud)');
+      const sharedCount = node && node.node_kind !== 'exit'
+        ? allNodes.filter((other) => {
+            if (other.id === node.id || other.node_kind === 'exit') return false;
+            const hidA = (node.host_id || node.machine_id || '').trim();
+            const hidB = (other.host_id || other.machine_id || '').trim();
+            const ipA = (node.ipv4_public || '').trim();
+            const ipB = (other.ipv4_public || '').trim();
+            return hidA !== '' && hidA === hidB && ipA !== '' && ipA === ipB;
+          }).length
+        : 0;
+      notify(
+        'ok',
+        sharedCount > 0
+          ? `Đã cập nhật Subdomain dùng chung cho cả VPS (${sharedCount + 1} node cùng máy)`
+          : 'Đã cập nhật Subdomain & Cloudflare A Record (TTL 60s, Gray Cloud)'
+      );
       await loadAll();
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Cập nhật DNS thất bại');
@@ -1304,6 +1317,17 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   const selectedExitForModal = isExit ? node : allNodes.find((n) => n.id === relayPartnerId);
 
   const allExitNodes = allNodes.filter((n) => n.node_kind === 'exit');
+
+  const sameHostSiblings = isExit
+    ? []
+    : allNodes.filter((other) => {
+        if (other.id === node.id || other.node_kind === 'exit') return false;
+        const hidA = (node.host_id || node.machine_id || '').trim();
+        const hidB = (other.host_id || other.machine_id || '').trim();
+        const ipA = (node.ipv4_public || '').trim();
+        const ipB = (other.ipv4_public || '').trim();
+        return hidA !== '' && hidA === hidB && ipA !== '' && ipA === ipB;
+      });
 
   const relayStrategyLabel = (st?: string) => {
     switch (st) {
@@ -1644,6 +1668,11 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
           {node.fqdn && (
             <div className="text-xs text-emerald-400 font-mono">
               FQDN hiện tại: {node.fqdn} → {node.ipv4_public || '(chờ IPv4)'}
+            </div>
+          )}
+          {sameHostSiblings.length > 0 && (
+            <div className="text-[11px] text-sky-300/90">
+              Dùng chung VPS với <span className="font-medium text-white">{sameHostSiblings.map((s) => s.name).join(', ')}</span> — lưu tại đây sẽ tự đồng bộ tên miền cho cả cụm.
             </div>
           )}
         </form>
