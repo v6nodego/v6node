@@ -11,12 +11,18 @@ export type ProxyHostMode = 'ipv4' | 'fqdn';
 const FORMAT_KEY = 'v6node_copy_format';
 const HOST_KEY = 'v6node_copy_host_mode';
 
-export const COPY_FORMAT_OPTIONS: { value: ProxyCopyFormat; label: string }[] = [
-  { value: 'host:port:user:pass', label: 'ip:port:user:pass' },
-  { value: 'user:pass@host:port', label: 'user:pass@ip:port' },
-  { value: 'url', label: 'proto://user:pass@ip:port' },
-  { value: 'host:port', label: 'ip:port' },
+export const COPY_FORMAT_OPTIONS: { value: ProxyCopyFormat; label: string; domainLabel: string }[] = [
+  { value: 'host:port:user:pass', label: 'ip:port:user:pass', domainLabel: 'domain:port:user:pass' },
+  { value: 'user:pass@host:port', label: 'user:pass@ip:port', domainLabel: 'user:pass@domain:port' },
+  { value: 'url', label: 'proto://user:pass@ip:port', domainLabel: 'proto://user:pass@domain:port' },
+  { value: 'host:port', label: 'ip:port', domainLabel: 'domain:port' },
 ];
+
+export function copyFormatDisplayLabel(format: ProxyCopyFormat, hostMode: ProxyHostMode): string {
+  const opt = COPY_FORMAT_OPTIONS.find((o) => o.value === format);
+  if (!opt) return format;
+  return hostMode === 'fqdn' ? opt.domainLabel : opt.label;
+}
 
 export function loadCopyFormat(): ProxyCopyFormat {
   try {

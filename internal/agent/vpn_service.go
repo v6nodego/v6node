@@ -1582,6 +1582,18 @@ func (s *VPNService) CheckProxy(ctx context.Context, port int, echoURL string) (
 		Port:             port,
 		ExpectedEgressIP: p.EgressIP,
 	}
+	if up == nil && state == model.VPNStateSleeping && p.Enabled {
+		if wokenUp, werr := s.WakePortAndWait(ctx, port); werr == nil && wokenUp != nil {
+			up = wokenUp
+			if fresh, ferr := s.repo.GetProxy(ctx, port); ferr == nil && fresh != nil && fresh.EgressIP != "" {
+				res.ExpectedEgressIP = fresh.EgressIP
+			}
+		} else if werr != nil {
+			res.EgressOK = false
+			res.EgressError = fmt.Sprintf("không thể đánh thức tunnel đang ngủ: %v", werr)
+			return res, nil
+		}
+	}
 	if up == nil {
 		res.EgressOK = false
 		res.EgressError = fmt.Sprintf("tunnel chưa sẵn sàng (state=%s %s)", fallback(state, "stopped"), lastErr)

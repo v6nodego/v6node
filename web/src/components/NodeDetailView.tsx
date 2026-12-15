@@ -33,6 +33,7 @@ import {
   COPY_FORMAT_OPTIONS,
   ProxyCopyFormat,
   ProxyHostMode,
+  copyFormatDisplayLabel,
   copyTextSafe,
   formatProxyLine,
   loadCopyFormat,
@@ -1092,12 +1093,11 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
     }
   };
 
-  const handleSaveDNS = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const saveDNSValues = async (domainId: string, sub: string) => {
     try {
       await apiFetch(`/api/v1/nodes/${nodeId}/dns`, {
         method: 'PUT',
-        body: { domain_id: dnsDomainId, subdomain: dnsSub },
+        body: { domain_id: domainId, subdomain: sub },
       });
       const sharedCount = node && node.node_kind !== 'exit'
         ? allNodes.filter((other) => {
@@ -1119,6 +1119,11 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Cập nhật DNS thất bại');
     }
+  };
+
+  const handleSaveDNS = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await saveDNSValues(dnsDomainId, dnsSub);
   };
 
   const handleSaveQuota = async (e: React.FormEvent) => {
@@ -1275,7 +1280,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
     const text = list.map((p) => formatProxyLine(p, copyFormat, copyHostMode, fallbackHost || '')).join('\n');
     const ok = await copyTextSafe(text);
     if (ok) {
-      notify('ok', `Đã copy ${list.length} proxy (${copyFormat})`);
+      notify('ok', `Đã copy ${list.length} proxy (${copyFormatDisplayLabel(copyFormat, copyHostMode)})`);
     } else {
       notify('err', 'Không thể ghi vào clipboard');
     }
@@ -1328,6 +1333,11 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         const ipB = (other.ipv4_public || '').trim();
         return hidA !== '' && hidA === hidB && ipA !== '' && ipA === ipB;
       });
+  const siblingWithFQDN = sameHostSiblings.find((s) => Boolean(s.fqdn && s.domain_id && s.subdomain));
+  const siblingsOutOfSync = node.fqdn
+    ? sameHostSiblings.filter((s) => s.fqdn !== node.fqdn)
+    : [];
+  const hasDomainForCopy = Boolean(node.fqdn) || (isExit && proxies.some((p) => Boolean(p.node_fqdn)));
 
   const relayStrategyLabel = (st?: string) => {
     switch (st) {
@@ -1665,14 +1675,51 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
               Lưu Subdomain
             </button>
           </div>
-          {node.fqdn && (
-            <div className="text-xs text-emerald-400 font-mono">
-              FQDN hiện tại: {node.fqdn} → {node.ipv4_public || '(chờ IPv4)'}
+          {node.fqdn ? (
+            <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-3 py-2 text-xs space-y-1">
+              <div className="text-emerald-300 font-mono font-medium">
+                {sameHostSiblings.length > 0 ? 'Domain dùng chung VPS:' : 'Domain hiện tại:'} {node.fqdn} → {node.ipv4_public || '(chờ IPv4)'}
+              </div>
+              {sameHostSiblings.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-300">
+                  <span>
+                    Áp dụng chung cho cụm VPS: <strong className="text-white">{[node.name, ...sameHostSiblings.map((s) => s.name)].join(', ')}</strong>
+                  </span>
+                  {siblingsOutOfSync.length > 0 && node.domain_id && node.subdomain && (
+                    <button
+                      type="button"
+                      onClick={() => void saveDNSValues(node.domain_id!, node.subdomain!)}
+                      className="rounded bg-emerald-600/80 hover:bg-emerald-500 px-2 py-0.5 text-[11px] font-medium text-white cursor-pointer"
+                    >
+                      Đồng bộ sang {siblingsOutOfSync.map((s) => s.name).join(', ')}
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
-          )}
-          {sameHostSiblings.length > 0 && (
-            <div className="text-[11px] text-sky-300/90">
-              Dùng chung VPS với <span className="font-medium text-white">{sameHostSiblings.map((s) => s.name).join(', ')}</span> — lưu tại đây sẽ tự đồng bộ tên miền cho cả cụm.
+          ) : siblingWithFQDN ? (
+            <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2">
+              <div className="text-sky-200">
+                Node cùng VPS (<strong className="text-white">{siblingWithFQDN.name}</strong>) đang dùng domain:{' '}
+                <span className="font-mono text-emerald-300 font-medium">{siblingWithFQDN.fqdn}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void saveDNSValues(siblingWithFQDN.domain_id!, siblingWithFQDN.subdomain!)}
+                className="rounded bg-sky-600 hover:bg-sky-500 px-2.5 py-1 text-[11px] font-medium text-white cursor-pointer"
+              >
+                Đồng bộ dùng chung ngay
+              </button>
+            </div>
+          ) : (
+            <div className="text-[11px] text-slate-400">
+              {sameHostSiblings.length > 0 ? (
+                <>
+                  Chưa gán tên miền — dùng chung cho cả VPS (<strong className="text-slate-200">{[node.name, ...sameHostSiblings.map((s) => s.name)].join(', ')}</strong>) khi bạn lưu tại đây.
+                </>
+              ) : (
+                'Chưa gán tên miền — sau khi lưu, bạn có thể bật chế độ Copy Proxy bằng Domain thay cho IP.'
+              )}
             </div>
           )}
         </form>
@@ -2135,21 +2182,41 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
           >
             {COPY_FORMAT_OPTIONS.map((opt) => (
               <option key={opt.value} value={opt.value}>
-                Copy: {opt.label}
+                Copy: {copyHostMode === 'fqdn' && hasDomainForCopy ? opt.domainLabel : opt.label}
               </option>
             ))}
           </select>
-          {(node.fqdn || isExit) && (
-            <select
-              value={copyHostMode}
-              onChange={(e) => handleChangeCopyHostMode(e.target.value as ProxyHostMode)}
-              title="Host dùng khi Copy"
-              className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-xs text-emerald-300"
+          <div
+            className="inline-flex rounded-lg border border-slate-700 bg-slate-900 p-0.5 text-xs"
+            title={hasDomainForCopy ? `Chọn dùng IP hay Domain (${node.fqdn || 'của Relay'}) khi Copy proxy` : 'Gán Subdomain ở trên để bật chế độ thay IP bằng Domain'}
+          >
+            <button
+              type="button"
+              onClick={() => handleChangeCopyHostMode('ipv4')}
+              className={`rounded-md px-2.5 py-1.5 font-medium transition cursor-pointer ${
+                copyHostMode === 'ipv4' || !hasDomainForCopy
+                  ? 'bg-slate-700 text-white'
+                  : 'text-slate-400 hover:text-white'
+              }`}
             >
-              <option value="ipv4">Host: IPv4</option>
-              <option value="fqdn">Host: FQDN</option>
-            </select>
-          )}
+              IP
+            </button>
+            <button
+              type="button"
+              disabled={!hasDomainForCopy}
+              onClick={() => handleChangeCopyHostMode('fqdn')}
+              title={hasDomainForCopy ? `Thay IP bằng Domain (${node.fqdn || 'FQDN Relay'}) khi copy` : 'Chưa gán Subdomain cho VPS này'}
+              className={`rounded-md px-2.5 py-1.5 font-medium transition ${
+                !hasDomainForCopy
+                  ? 'text-slate-600 cursor-not-allowed'
+                  : copyHostMode === 'fqdn'
+                  ? 'bg-emerald-600 text-white cursor-pointer'
+                  : 'text-emerald-300 hover:text-white cursor-pointer'
+              }`}
+            >
+              Domain{node.fqdn ? ` (${node.fqdn})` : ''}
+            </button>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">

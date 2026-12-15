@@ -5,6 +5,7 @@ import {
   COPY_FORMAT_OPTIONS,
   ProxyCopyFormat,
   ProxyHostMode,
+  copyFormatDisplayLabel,
   copyTextSafe,
   formatProxyLine,
   loadCopyFormat,
@@ -79,7 +80,7 @@ export const FleetProxiesView: React.FC = () => {
     if (list.length === 0) return;
     const text = list.map((p) => formatProxyLine(p, copyFormat, copyHostMode)).join('\n');
     if (await copyTextSafe(text)) {
-      notify('ok', `Đã copy ${list.length} proxy (${copyFormat})`);
+      notify('ok', `Đã copy ${list.length} proxy (${copyFormatDisplayLabel(copyFormat, copyHostMode)})`);
     }
   };
 
@@ -221,22 +222,39 @@ export const FleetProxiesView: React.FC = () => {
         >
           {COPY_FORMAT_OPTIONS.map((opt) => (
             <option key={opt.value} value={opt.value}>
-              Copy: {opt.label}
+              Copy: {copyHostMode === 'fqdn' ? opt.domainLabel : opt.label}
             </option>
           ))}
         </select>
-        <select
-          value={copyHostMode}
-          onChange={(e) => {
-            const v = e.target.value as ProxyHostMode;
-            setCopyHostMode(v);
-            saveCopyHostMode(v);
-          }}
-          className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-xs text-emerald-300"
+        <div
+          className="inline-flex rounded-lg border border-slate-700 bg-slate-900 p-0.5 text-xs"
+          title="Chọn dùng IP hay thay IP bằng Domain khi Copy proxy (tự fallback về IP nếu node chưa gán domain)"
         >
-          <option value="ipv4">Host: IPv4</option>
-          <option value="fqdn">Host: FQDN</option>
-        </select>
+          <button
+            type="button"
+            onClick={() => {
+              setCopyHostMode('ipv4');
+              saveCopyHostMode('ipv4');
+            }}
+            className={`rounded-md px-2.5 py-1.5 font-medium transition cursor-pointer ${
+              copyHostMode === 'ipv4' ? 'bg-slate-700 text-white' : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            IP
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setCopyHostMode('fqdn');
+              saveCopyHostMode('fqdn');
+            }}
+            className={`rounded-md px-2.5 py-1.5 font-medium transition cursor-pointer ${
+              copyHostMode === 'fqdn' ? 'bg-emerald-600 text-white' : 'text-emerald-300 hover:text-white'
+            }`}
+          >
+            Domain
+          </button>
+        </div>
         {selectedKeys.length > 0 ? (
           <button
             onClick={() => {
