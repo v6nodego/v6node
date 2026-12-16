@@ -277,6 +277,24 @@ func (c *CipherBox) Decrypt(encoded string) (string, error) {
 	return string(plain), nil
 }
 
+// EncryptBytes encrypts raw bytes into (nonce || ciphertext) with optional additional authenticated data (AAD).
+func (c *CipherBox) EncryptBytes(plain, aad []byte) ([]byte, error) {
+	nonce := make([]byte, c.aead.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	return c.aead.Seal(nonce, nonce, plain, aad), nil
+}
+
+// DecryptBytes decrypts raw (nonce || ciphertext) with optional additional authenticated data (AAD).
+func (c *CipherBox) DecryptBytes(raw, aad []byte) ([]byte, error) {
+	ns := c.aead.NonceSize()
+	if len(raw) < ns {
+		return nil, errors.New("ciphertext too short")
+	}
+	return c.aead.Open(nil, raw[:ns], raw[ns:], aad)
+}
+
 // LoadOrCreateEd25519Key loads a Node's Ed25519 identity key (0600) or generates one.
 func LoadOrCreateEd25519Key(path string) (ed25519.PublicKey, ed25519.PrivateKey, error) {
 	if path == "" {

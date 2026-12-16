@@ -28,6 +28,7 @@ import (
 
 	"v6node/internal/auth"
 	"v6node/internal/db"
+	"v6node/internal/logbuf"
 	"v6node/internal/model"
 	"v6node/internal/netmgr"
 	"v6node/internal/proxyengine"
@@ -151,6 +152,7 @@ type vpnPortRuntime struct {
 type VPNService struct {
 	cfg            VPNConfig
 	logger         *slog.Logger
+	logBuf         *logbuf.RingBuffer
 	repo           *db.NodeRepo
 	ssrf           *proxyengine.SSRFGuard
 	engine         *proxyengine.Engine
@@ -252,6 +254,8 @@ func NewVPNService(ctx context.Context, cfg VPNConfig) (*VPNService, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+	wrappedLogger, logBuf := logbuf.WrapLogger(cfg.Logger, logbuf.DefaultCapacity)
+	cfg.Logger = wrappedLogger
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create vpn data dir: %w", err)
 	}
@@ -366,6 +370,7 @@ func NewVPNService(ctx context.Context, cfg VPNConfig) (*VPNService, error) {
 	s := &VPNService{
 		cfg:            cfg,
 		logger:         cfg.Logger,
+		logBuf:         logBuf,
 		repo:           repo,
 		ssrf:           ssrf,
 		engine:         eng,
@@ -429,6 +434,7 @@ func (s *VPNService) ensureSingBoxReady(ctx context.Context) error {
 
 // Start restores persisted VPN proxies via StartQueue, starts scheduler, and connects to Hub if enrolled.
 func (s *VPNService) Start(ctx context.Context) error {
+	s.enforceProxyQuotas(ctx)
 	proxies, err := s.repo.ListProxies(ctx)
 	if err != nil {
 		return fmt.Errorf("load vpn proxies: %w", err)
@@ -531,6 +537,11 @@ func (s *VPNService) Close() error {
 		_ = pr.Stop()
 	}
 
+	if s.engine != nil && s.repo != nil {
+		flushCtx, flushCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		flushDirtyBandwidth(flushCtx, s.engine, s.repo, s.logger)
+		flushCancel()
+	}
 	_ = s.engine.Close()
 	s.wg.Wait()
 	return s.repo.Close()
@@ -538,6 +549,7 @@ func (s *VPNService) Close() error {
 
 func (s *VPNService) Repo() *db.NodeRepo          { return s.repo }
 func (s *VPNService) Engine() *proxyengine.Engine { return s.engine }
+func (s *VPNService) LogBuffer() *logbuf.RingBuffer { return s.logBuf }
 func (s *VPNService) PublicKeyB64() string {
 	s.keyMu.RLock()
 	pub := s.pubKey
@@ -907,6 +919,10 @@ func (s *VPNService) CreateVPNProxies(ctx context.Context, req model.CreateVPNPr
 	if isAutoWARP && isLocalMicroWARP {
 		return nil, errors.New("không thể bật đồng thời auto_warp và local_microwarp")
 	}
+	var quotaTemplate model.Proxy
+	if err := applyProxyQuotaCreate(&quotaTemplate, req.ExpiresAt, req.BandwidthLimitBytes, req.SpeedLimitKbps, req.IPWhitelist, req.AuthMode); err != nil {
+		return nil, err
+	}
 	isLocalManaged := isAutoWARP || isLocalMicroWARP
 
 	var (
@@ -1209,27 +1225,32 @@ func (s *VPNService) CreateVPNProxies(ctx context.Context, req model.CreateVPNPr
 		}
 
 		p := model.Proxy{
-			Port:              port,
-			Backend:           model.BackendVPN,
-			Protocol:          proto,
-			Username:          user,
-			Password:          pass,
-			EgressIP:          "", // Populated when tunnel finishes verifying exit IP
-			EgressFamily:      model.FamilyIPv4,
-			IPv4Fallback:      false,
-			Enabled:           true,
-			AutoRotateMin:     autoRot,
-			IdleDisconnectMin: idleDisc,
-			Generation:        1,
-			Note:              req.Note,
-			VPNLeaseID:        portLeaseID,
-			VPNProvider:       portProvider,
-			VPNLocation:       portLocKey,
-			VPNServerIP:       srvIP,
-			VPNRotateScope:    rotScope,
-			VPNRotatePool:     rotPool,
-			CreatedAt:         now,
-			UpdatedAt:         now,
+			Port:                port,
+			Backend:             model.BackendVPN,
+			Protocol:            proto,
+			Username:            user,
+			Password:            pass,
+			EgressIP:            "", // Populated when tunnel finishes verifying exit IP
+			EgressFamily:        model.FamilyIPv4,
+			IPv4Fallback:        false,
+			Enabled:             true,
+			AutoRotateMin:       autoRot,
+			IdleDisconnectMin:   idleDisc,
+			Generation:          1,
+			Note:                req.Note,
+			VPNLeaseID:          portLeaseID,
+			VPNProvider:         portProvider,
+			VPNLocation:         portLocKey,
+			VPNServerIP:         srvIP,
+			VPNRotateScope:      rotScope,
+			VPNRotatePool:       rotPool,
+			ExpiresAt:           quotaTemplate.ExpiresAt,
+			BandwidthLimitBytes: quotaTemplate.BandwidthLimitBytes,
+			SpeedLimitKbps:      quotaTemplate.SpeedLimitKbps,
+			IPWhitelist:         append([]string(nil), quotaTemplate.IPWhitelist...),
+			AuthMode:            quotaTemplate.AuthMode,
+			CreatedAt:           now,
+			UpdatedAt:           now,
 		}
 		// Bind listener with nil upstream (kill-switch active until verified)
 		if err := s.engine.UpsertProxyWithUpstream(p, nil); err != nil {
@@ -1305,9 +1326,6 @@ func (s *VPNService) EditProxy(ctx context.Context, port int, req model.EditProx
 		}
 		p.Password = *req.Password
 	}
-	if req.Enabled != nil {
-		p.Enabled = *req.Enabled
-	}
 	if req.AutoRotateMin != nil {
 		if *req.AutoRotateMin < -1 {
 			return nil, errors.New("auto_rotate_min không hợp lệ (dùng -1 cho mặc định node, 0 để tắt, >0 là số phút)")
@@ -1365,6 +1383,10 @@ func (s *VPNService) EditProxy(ctx context.Context, port int, req model.EditProx
 			locationChanged = true
 		}
 	}
+	bwReset, _, err := applyProxyQuotaEdit(p, req, s.engine.PortTotalUsedBytes(port))
+	if err != nil {
+		return nil, err
+	}
 
 	rev, err := s.repo.UpsertProxy(ctx, *p)
 	if err != nil {
@@ -1372,7 +1394,7 @@ func (s *VPNService) EditProxy(ctx context.Context, port int, req model.EditProx
 	}
 
 	if !p.Enabled {
-		s.stopPortRuntime(p.Port, true, model.VPNStateStopped, "")
+		s.stopPortRuntime(p.Port, true, model.VPNStateStopped, p.DisableReason)
 		s.engine.RemoveProxy(p.Port, false)
 	} else if !wasEnabled {
 		if p.ForwardTarget != nil {
@@ -1394,6 +1416,9 @@ func (s *VPNService) EditProxy(ctx context.Context, port int, req model.EditProx
 			}
 			s.launchPortSupervisor(*p)
 		}
+		if bwReset {
+			s.engine.ResetPortBandwidth(p.Port, 0)
+		}
 	} else {
 		// Keep existing live upstream intact while updating auth/protocol in O(1)
 		s.rtMu.Lock()
@@ -1406,6 +1431,9 @@ func (s *VPNService) EditProxy(ctx context.Context, port int, req model.EditProx
 		s.rtMu.Unlock()
 		if err := s.engine.UpsertProxyWithUpstream(*p, up); err != nil {
 			return nil, err
+		}
+		if bwReset {
+			s.engine.ResetPortBandwidth(p.Port, 0)
 		}
 		if locationChanged && p.ForwardTarget == nil {
 			if hasLiveSlot {
@@ -1429,6 +1457,152 @@ func (s *VPNService) EditProxy(ctx context.Context, port int, req model.EditProx
 		DBEpoch: s.repo.DBEpoch(),
 		Proxy:   p,
 	}, nil
+}
+
+// BulkUpdateProxyQuota updates expiry, bandwidth quota, speed limit, and/or IP whitelist across multiple VPN ports.
+func (s *VPNService) BulkUpdateProxyQuota(ctx context.Context, req model.BulkProxyQuotaRequest) (*model.MutationResponse, error) {
+	if len(req.Ports) == 0 {
+		return nil, errors.New("ports must not be empty")
+	}
+	editReq := bulkQuotaToEditReq(req)
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	type item struct {
+		proxy      model.Proxy
+		wasEnabled bool
+		bwReset    bool
+	}
+	var items []item
+	for _, port := range req.Ports {
+		p, err := s.repo.GetProxy(ctx, port)
+		if err != nil {
+			return nil, err
+		}
+		if p == nil {
+			continue
+		}
+		wasEnabled := p.Enabled
+		bwReset, _, err := applyProxyQuotaEdit(p, editReq, s.engine.PortTotalUsedBytes(port))
+		if err != nil {
+			return nil, fmt.Errorf("port %d: %w", port, err)
+		}
+		items = append(items, item{proxy: *p, wasEnabled: wasEnabled, bwReset: bwReset})
+	}
+	if len(items) == 0 {
+		curRev, _ := s.repo.CurrentRev(ctx)
+		return &model.MutationResponse{Rev: curRev, DBEpoch: s.repo.DBEpoch()}, nil
+	}
+
+	updated := make([]model.Proxy, len(items))
+	for i, it := range items {
+		updated[i] = it.proxy
+	}
+	rev, err := s.repo.UpsertProxiesBatch(ctx, updated)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, it := range items {
+		p := it.proxy
+		if !p.Enabled {
+			s.stopPortRuntime(p.Port, true, model.VPNStateStopped, p.DisableReason)
+			s.engine.RemoveProxy(p.Port, false)
+			continue
+		}
+		if !it.wasEnabled {
+			if p.ForwardTarget != nil {
+				if ov, oerr := s.repo.GetPortForwardOverride(ctx, p.Port); oerr == nil && ov != nil {
+					_ = s.launchForwardSupervisor(p, *ov, nil, 0)
+				} else {
+					_ = s.engine.UpsertProxyWithUpstream(p, nil)
+					s.launchPortSupervisor(p)
+				}
+			} else {
+				_ = s.engine.UpsertProxyWithUpstream(p, nil)
+				s.launchPortSupervisor(p)
+			}
+		} else {
+			s.rtMu.Lock()
+			var up *proxyengine.UpstreamTarget
+			if rt := s.runtimes[p.Port]; rt != nil && rt.slot != nil {
+				up = rt.slot.upstream
+			}
+			s.rtMu.Unlock()
+			_ = s.engine.UpsertProxyWithUpstream(p, up)
+		}
+		if it.bwReset {
+			s.engine.ResetPortBandwidth(p.Port, 0)
+		}
+	}
+
+	s.notifyHubOutbox()
+	go s.pushVPNStats(context.Background(), true)
+	ptrs := make([]*model.Proxy, len(updated))
+	for i := range updated {
+		cp := updated[i]
+		ptrs[i] = &cp
+	}
+	return &model.MutationResponse{
+		Rev:     rev,
+		DBEpoch: s.repo.DBEpoch(),
+		Proxies: ptrs,
+	}, nil
+}
+
+// enforceProxyQuotas persists dirty per-port bandwidth counters and auto-disables expired or over-quota VPN ports,
+// freeing sing-box/WARP processes and VPN seats immediately.
+func (s *VPNService) enforceProxyQuotas(ctx context.Context) {
+	flushDirtyBandwidth(ctx, s.engine, s.repo, s.logger)
+
+	proxies, err := s.repo.ListProxies(ctx)
+	if err != nil {
+		return
+	}
+	now := time.Now().UTC()
+	var candidatePorts []int
+	for _, p := range proxies {
+		if !p.Enabled {
+			continue
+		}
+		if reason, _ := evaluateProxyQuotaViolation(p, now, s.engine.PortTotalUsedBytes(p.Port)); reason != "" {
+			candidatePorts = append(candidatePorts, p.Port)
+		}
+	}
+	if len(candidatePorts) == 0 {
+		return
+	}
+
+	s.applyMu.Lock()
+	var disabled []model.Proxy
+	for _, port := range candidatePorts {
+		p, err := s.repo.GetProxy(ctx, port)
+		if err != nil || p == nil || !p.Enabled {
+			continue
+		}
+		reason, usedBytes := evaluateProxyQuotaViolation(*p, now, s.engine.PortTotalUsedBytes(port))
+		if reason == "" {
+			continue
+		}
+		p.Enabled = false
+		p.DisableReason = reason
+		p.BandwidthUsedBytes = usedBytes
+		s.stopPortRuntime(p.Port, true, model.VPNStateStopped, reason)
+		s.engine.RemoveProxy(p.Port, true)
+		disabled = append(disabled, *p)
+		s.logger.Warn("vpn proxy auto-disabled by policy", "port", p.Port, "reason", reason, "used_bytes", usedBytes, "limit_bytes", p.BandwidthLimitBytes)
+	}
+	if len(disabled) > 0 {
+		if _, err := s.repo.UpsertProxiesBatch(ctx, disabled); err != nil {
+			s.logger.Error("persist auto-disabled vpn proxies failed", "err", err)
+		}
+	}
+	s.applyMu.Unlock()
+
+	if len(disabled) > 0 {
+		s.notifyHubOutbox()
+		go s.pushVPNStats(context.Background(), true)
+	}
 }
 
 // DeleteProxies stops sing-box/WARP runtimes concurrently (bounded 8 workers), removes listeners,
@@ -3186,6 +3360,7 @@ func (s *VPNService) runVPNScheduler(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-autoRotTicker.C:
+			s.enforceProxyQuotas(ctx)
 			s.runVPNAutoRotatePass(ctx)
 		case <-idleTicker.C:
 			s.runForwardExpiryPass(ctx)
@@ -3827,6 +4002,24 @@ func (s *VPNService) buildMux() *http.ServeMux {
 
 	mux.HandleFunc("GET /agent/v1/status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.Status(r.Context()))
+	})
+
+	mux.HandleFunc("GET /agent/v1/live-logs", func(w http.ResponseWriter, r *http.Request) {
+		writeLiveLogsResponse(w, r, s.logBuf)
+	})
+
+	mux.HandleFunc("POST /agent/v1/proxies/quota", func(w http.ResponseWriter, r *http.Request) {
+		var req model.BulkProxyQuotaRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		res, err := s.BulkUpdateProxyQuota(r.Context(), req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 	})
 
 	mux.HandleFunc("GET /agent/v1/quota", func(w http.ResponseWriter, r *http.Request) {

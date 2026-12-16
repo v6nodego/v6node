@@ -522,7 +522,7 @@ func FuzzSOCKS5AndHTTPParsers(f *testing.F) {
 			IPv4Fallback: true,
 			Enabled:      true,
 			Generation:   1,
-		})
+		}, 0)
 		eng.handshakeTimeout = 50 * time.Millisecond
 		go func() {
 			_, _ = c1.Write(data)

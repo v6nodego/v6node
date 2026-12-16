@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowLeftRight, Download, Layers, Search, Send, Eye, EyeOff, Copy, Check, Undo2 } from 'lucide-react';
+import { ArrowLeftRight, Download, Layers, Search, Send, Eye, EyeOff, Copy, Check, Undo2, ShieldCheck } from 'lucide-react';
 import { apiFetch, formatBytes } from '../api';
 import {
   COPY_FORMAT_OPTIONS,
@@ -17,6 +17,7 @@ import { AsyncJobResponse, HubMirrorProxy } from '../types';
 import { Toast } from './Toast';
 import { JobProgressBanner } from './JobProgressBanner';
 import { VPNSourceForwardModal, formatForwardRemaining } from './VPNSourceForwardModal';
+import { ProxyPolicyBadges, ProxyQuotaModal } from './ProxyQuotaModal';
 
 export const FleetProxiesView: React.FC = () => {
   const [proxies, setProxies] = useState<HubMirrorProxy[]>([]);
@@ -37,6 +38,7 @@ export const FleetProxiesView: React.FC = () => {
   // Fleet Allocate modal
   const [showAlloc, setShowAlloc] = useState(false);
   const [switchForwardPort, setSwitchForwardPort] = useState<HubMirrorProxy | null>(null);
+  const [quotaEditPort, setQuotaEditPort] = useState<HubMirrorProxy | null>(null);
   const [allocCount, setAllocCount] = useState(5);
   const [allocTags, setAllocTags] = useState('');
   const [allocProto, setAllocProto] = useState('mixed');
@@ -369,9 +371,28 @@ export const FleetProxiesView: React.FC = () => {
                         )}
                       </td>
                       <td className="px-4 py-2.5 text-slate-400">
-                        {p.active_conns} conn · ↓{formatBytes(p.bytes_out)} ↑{formatBytes(p.bytes_in)}
+                        <div>
+                          {p.active_conns} conn · ↓{formatBytes(p.bytes_out)} ↑{formatBytes(p.bytes_in)}
+                        </div>
+                        <ProxyPolicyBadges proxy={p} />
                       </td>
                       <td className="px-4 py-2.5 text-right whitespace-nowrap space-x-1.5">
+                        <button
+                          onClick={() => setQuotaEditPort(p)}
+                          disabled={!p.node_online}
+                          title="Cấu hình Hạn sử dụng, Dung lượng (GB), Tốc độ (Mbps) & IP Whitelist"
+                          className={`rounded border p-1.5 disabled:opacity-40 cursor-pointer ${
+                            p.expires_at ||
+                            (p.bandwidth_limit_bytes || 0) > 0 ||
+                            (p.speed_limit_kbps || 0) > 0 ||
+                            (p.ip_whitelist?.length || 0) > 0 ||
+                            (p.auth_mode && p.auth_mode !== 'userpass')
+                              ? 'border-emerald-500/60 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300'
+                              : 'border-slate-700 bg-slate-900 hover:bg-slate-800 text-emerald-300'
+                          }`}
+                        >
+                          <ShieldCheck className="h-3.5 w-3.5" />
+                        </button>
                         {p.backend === 'vpn' && (
                           <>
                             <button
@@ -552,6 +573,21 @@ export const FleetProxiesView: React.FC = () => {
           onClose={() => setSwitchForwardPort(null)}
           onDone={(text) => {
             setSwitchForwardPort(null);
+            notify('ok', text);
+            void load();
+          }}
+        />
+      )}
+
+      {/* Per-Proxy Quota / Speed Limit / IP Whitelist Modal */}
+      {quotaEditPort && (
+        <ProxyQuotaModal
+          nodeId={quotaEditPort.node_id}
+          nodeName={quotaEditPort.node_name || quotaEditPort.node_id}
+          proxy={quotaEditPort}
+          onClose={() => setQuotaEditPort(null)}
+          onSaved={(text) => {
+            setQuotaEditPort(null);
             notify('ok', text);
             void load();
           }}

@@ -193,6 +193,13 @@ func OpenNodeRepo(path string) (*NodeRepo, error) {
 		{"relay_failback_mode", "TEXT NOT NULL DEFAULT ''"},
 		{"relay_rotate_mode", "TEXT NOT NULL DEFAULT ''"},
 		{"forward_json", "TEXT NOT NULL DEFAULT ''"},
+		{"expires_at", "TEXT"},
+		{"bandwidth_limit_bytes", "INTEGER NOT NULL DEFAULT 0"},
+		{"bandwidth_used_bytes", "INTEGER NOT NULL DEFAULT 0"},
+		{"speed_limit_kbps", "INTEGER NOT NULL DEFAULT 0"},
+		{"ip_whitelist_json", "TEXT NOT NULL DEFAULT ''"},
+		{"auth_mode", "TEXT NOT NULL DEFAULT 'userpass'"},
+		{"disable_reason", "TEXT NOT NULL DEFAULT ''"},
 	}); err != nil {
 		_ = sqldb.Close()
 		return nil, fmt.Errorf("migrate node proxies columns: %w", err)
@@ -397,6 +404,17 @@ func upsertProxyTx(ctx context.Context, tx *sql.Tx, p model.Proxy) error {
 			forwardJSON = string(b)
 		}
 	}
+	var expiresAt any
+	if p.ExpiresAt != nil && !p.ExpiresAt.IsZero() {
+		expiresAt = p.ExpiresAt.UTC().Format(time.RFC3339Nano)
+	}
+	wlJSON := ""
+	if len(p.IPWhitelist) > 0 {
+		if b, merr := json.Marshal(p.IPWhitelist); merr == nil {
+			wlJSON = string(b)
+		}
+	}
+	authMode := model.NormalizeAuthMode(p.AuthMode)
 	_, err := tx.ExecContext(ctx, `
 		INSERT INTO proxies(
 			port, backend, protocol, username, password, egress_ip, egress_family,
@@ -406,8 +424,10 @@ func upsertProxyTx(ctx context.Context, tx *sql.Tx, p model.Proxy) error {
 			relay_exit_node_id, relay_exit_slot_id,
 			relay_strategy, relay_pool_scope, relay_exit_pool_json, relay_tag_filter_json,
 			relay_failback_mode, relay_rotate_mode,
+			expires_at, bandwidth_limit_bytes, bandwidth_used_bytes, speed_limit_kbps,
+			ip_whitelist_json, auth_mode, disable_reason,
 			last_rotated_at, created_at, updated_at
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(port) DO UPDATE SET
 			backend=excluded.backend,
 			protocol=excluded.protocol,
@@ -437,6 +457,13 @@ func upsertProxyTx(ctx context.Context, tx *sql.Tx, p model.Proxy) error {
 			relay_tag_filter_json=excluded.relay_tag_filter_json,
 			relay_failback_mode=excluded.relay_failback_mode,
 			relay_rotate_mode=excluded.relay_rotate_mode,
+			expires_at=excluded.expires_at,
+			bandwidth_limit_bytes=excluded.bandwidth_limit_bytes,
+			bandwidth_used_bytes=excluded.bandwidth_used_bytes,
+			speed_limit_kbps=excluded.speed_limit_kbps,
+			ip_whitelist_json=excluded.ip_whitelist_json,
+			auth_mode=excluded.auth_mode,
+			disable_reason=excluded.disable_reason,
 			last_rotated_at=excluded.last_rotated_at,
 			updated_at=excluded.updated_at
 	`,
@@ -448,6 +475,8 @@ func upsertProxyTx(ctx context.Context, tx *sql.Tx, p model.Proxy) error {
 		p.RelayExitNodeID, p.RelayExitSlotID,
 		p.RelayStrategy, p.RelayPoolScope, relayPoolJSON, relayTagJSON,
 		p.RelayFailbackMode, p.RelayRotateMode,
+		expiresAt, p.BandwidthLimitBytes, p.BandwidthUsedBytes, p.SpeedLimitKbps,
+		wlJSON, authMode, p.DisableReason,
 		lastRot,
 		p.CreatedAt.UTC().Format(time.RFC3339Nano),
 		p.UpdatedAt.UTC().Format(time.RFC3339Nano),
@@ -543,6 +572,33 @@ func (r *NodeRepo) DeleteProxiesBatch(ctx context.Context, ports []int) (int64, 
 	return rev, deleted, nil
 }
 
+// UpdateProxyBandwidthBatch persists cumulative bandwidth_used_bytes per port in one TX
+// without emitting outbox events (live usage flows via periodic ProxyStats; quota exhaustion emits an explicit upsert).
+func (r *NodeRepo) UpdateProxyBandwidthBatch(ctx context.Context, usage map[int]int64) error {
+	if len(usage) == 0 {
+		return nil
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, `UPDATE proxies SET bandwidth_used_bytes = ? WHERE port = ?`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for port, used := range usage {
+		if port <= 0 || used < 0 {
+			continue
+		}
+		if _, err := stmt.ExecContext(ctx, used, port); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // GetProxy returns a single proxy by port.
 func (r *NodeRepo) GetProxy(ctx context.Context, port int) (*model.Proxy, error) {
 	row := r.db.QueryRowContext(ctx, `
@@ -553,6 +609,8 @@ func (r *NodeRepo) GetProxy(ctx context.Context, port int) (*model.Proxy, error)
 		       relay_exit_node_id, relay_exit_slot_id,
 		       relay_strategy, relay_pool_scope, relay_exit_pool_json, relay_tag_filter_json,
 		       relay_failback_mode, relay_rotate_mode,
+		       expires_at, bandwidth_limit_bytes, bandwidth_used_bytes, speed_limit_kbps,
+		       ip_whitelist_json, auth_mode, disable_reason,
 		       last_rotated_at, created_at, updated_at
 		FROM proxies WHERE port = ?
 	`, port)
@@ -576,6 +634,8 @@ func (r *NodeRepo) ListProxies(ctx context.Context) ([]model.Proxy, error) {
 		       relay_exit_node_id, relay_exit_slot_id,
 		       relay_strategy, relay_pool_scope, relay_exit_pool_json, relay_tag_filter_json,
 		       relay_failback_mode, relay_rotate_mode,
+		       expires_at, bandwidth_limit_bytes, bandwidth_used_bytes, speed_limit_kbps,
+		       ip_whitelist_json, auth_mode, disable_reason,
 		       last_rotated_at, created_at, updated_at
 		FROM proxies ORDER BY port ASC
 	`)
@@ -616,6 +676,8 @@ func (r *NodeRepo) SnapshotAllProxies(ctx context.Context) (string, int64, []mod
 		       relay_exit_node_id, relay_exit_slot_id,
 		       relay_strategy, relay_pool_scope, relay_exit_pool_json, relay_tag_filter_json,
 		       relay_failback_mode, relay_rotate_mode,
+		       expires_at, bandwidth_limit_bytes, bandwidth_used_bytes, speed_limit_kbps,
+		       ip_whitelist_json, auth_mode, disable_reason,
 		       last_rotated_at, created_at, updated_at
 		FROM proxies ORDER BY port ASC
 	`)
@@ -1003,8 +1065,8 @@ type rowScanner interface {
 func scanProxy(s rowScanner) (model.Proxy, error) {
 	var p model.Proxy
 	var v4fb, shared, enabled int
-	var lastRot sql.NullString
-	var poolJSON, forwardJSON, relayPoolJSON, relayTagJSON string
+	var lastRot, expiresAt sql.NullString
+	var poolJSON, forwardJSON, relayPoolJSON, relayTagJSON, wlJSON string
 	var created, updated string
 	err := s.Scan(
 		&p.Port, &p.Backend, &p.Protocol, &p.Username, &p.Password, &p.EgressIP, &p.EgressFamily,
@@ -1014,6 +1076,8 @@ func scanProxy(s rowScanner) (model.Proxy, error) {
 		&p.RelayExitNodeID, &p.RelayExitSlotID,
 		&p.RelayStrategy, &p.RelayPoolScope, &relayPoolJSON, &relayTagJSON,
 		&p.RelayFailbackMode, &p.RelayRotateMode,
+		&expiresAt, &p.BandwidthLimitBytes, &p.BandwidthUsedBytes, &p.SpeedLimitKbps,
+		&wlJSON, &p.AuthMode, &p.DisableReason,
 		&lastRot, &created, &updated,
 	)
 	if err != nil {
@@ -1022,6 +1086,7 @@ func scanProxy(s rowScanner) (model.Proxy, error) {
 	if p.Backend == "" {
 		p.Backend = model.BackendNative
 	}
+	p.AuthMode = model.NormalizeAuthMode(p.AuthMode)
 	if poolJSON != "" {
 		_ = json.Unmarshal([]byte(poolJSON), &p.VPNRotatePool)
 	}
@@ -1037,9 +1102,17 @@ func scanProxy(s rowScanner) (model.Proxy, error) {
 	if relayTagJSON != "" {
 		_ = json.Unmarshal([]byte(relayTagJSON), &p.RelayTagFilter)
 	}
+	if wlJSON != "" {
+		_ = json.Unmarshal([]byte(wlJSON), &p.IPWhitelist)
+	}
 	p.IPv4Fallback = v4fb != 0
 	p.SharedBase = shared != 0
 	p.Enabled = enabled != 0
+	if expiresAt.Valid && expiresAt.String != "" {
+		if t, err := time.Parse(time.RFC3339Nano, expiresAt.String); err == nil {
+			p.ExpiresAt = &t
+		}
+	}
 	if lastRot.Valid && lastRot.String != "" {
 		if t, err := time.Parse(time.RFC3339Nano, lastRot.String); err == nil {
 			p.LastRotatedAt = &t

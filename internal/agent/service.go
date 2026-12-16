@@ -27,6 +27,7 @@ import (
 
 	"v6node/internal/auth"
 	"v6node/internal/db"
+	"v6node/internal/logbuf"
 	"v6node/internal/model"
 	"v6node/internal/netmgr"
 	"v6node/internal/proxyengine"
@@ -64,6 +65,7 @@ type Config struct {
 type Service struct {
 	cfg        Config
 	logger     *slog.Logger
+	logBuf     *logbuf.RingBuffer
 	repo       *db.NodeRepo
 	driver     netmgr.NetDriver
 	reconciler *netmgr.Reconciler
@@ -121,6 +123,8 @@ func NewService(ctx context.Context, cfg Config) (*Service, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+	wrappedLogger, logBuf := logbuf.WrapLogger(cfg.Logger, logbuf.DefaultCapacity)
+	cfg.Logger = wrappedLogger
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
@@ -199,6 +203,7 @@ func NewService(ctx context.Context, cfg Config) (*Service, error) {
 	return &Service{
 		cfg:        cfg,
 		logger:     cfg.Logger,
+		logBuf:     logBuf,
 		repo:       repo,
 		driver:     driver,
 		reconciler: rec,
@@ -231,6 +236,7 @@ func (s *Service) Start(ctx context.Context) error {
 		s.logger.Warn("initial reconcile completed with warnings", "err", err)
 	}
 	s.refreshSSRFLocalIPs()
+	s.enforceProxyQuotas(ctx)
 
 	proxies, err := s.repo.ListProxies(ctx)
 	if err != nil {
@@ -321,6 +327,11 @@ func (s *Service) Close() error {
 		s.tunnelCancel()
 	}
 	s.tunnelMu.Unlock()
+	if s.engine != nil && s.repo != nil {
+		flushCtx, flushCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		flushDirtyBandwidth(flushCtx, s.engine, s.repo, s.logger)
+		flushCancel()
+	}
 	_ = s.engine.Close()
 	_ = s.driver.Close()
 	return s.repo.Close()
@@ -482,10 +493,11 @@ func (s *Service) pushSubnetMetaToHub(ctx context.Context, oldSubnet string, inf
 	})
 }
 
-func (s *Service) Repo() *db.NodeRepo        { return s.repo }
+func (s *Service) Repo() *db.NodeRepo          { return s.repo }
 func (s *Service) Engine() *proxyengine.Engine { return s.engine }
 func (s *Service) Driver() netmgr.NetDriver    { return s.driver }
 func (s *Service) SSRF() *proxyengine.SSRFGuard { return s.ssrf }
+func (s *Service) LogBuffer() *logbuf.RingBuffer { return s.logBuf }
 func (s *Service) PublicKeyB64() string {
 	s.keyMu.RLock()
 	pub := s.pubKey
@@ -809,6 +821,10 @@ func (s *Service) CreateProxy(ctx context.Context, req model.CreateProxyRequest)
 	if req.IPv4Fallback != nil {
 		ipv4Fallback = *req.IPv4Fallback
 	}
+	var quotaTemplate model.Proxy
+	if err := applyProxyQuotaCreate(&quotaTemplate, req.ExpiresAt, req.BandwidthLimitBytes, req.SpeedLimitKbps, req.IPWhitelist, req.AuthMode); err != nil {
+		return nil, err
+	}
 
 	egressIP := ""
 	if family == model.FamilyIPv6 {
@@ -847,20 +863,25 @@ func (s *Service) CreateProxy(ctx context.Context, req model.CreateProxyRequest)
 	}
 
 	p := model.Proxy{
-		Port:          port,
-		Protocol:      proto,
-		Username:      user,
-		Password:      pass,
-		EgressIP:      egressIP,
-		EgressFamily:  family,
-		IPv4Fallback:  ipv4Fallback,
-		SharedBase:    req.SharedBase,
-		Enabled:       true,
-		AutoRotateMin: req.AutoRotateMin,
-		Generation:    1,
-		Note:          req.Note,
-		CreatedAt:     time.Now().UTC(),
-		UpdatedAt:     time.Now().UTC(),
+		Port:                port,
+		Protocol:            proto,
+		Username:            user,
+		Password:            pass,
+		EgressIP:            egressIP,
+		EgressFamily:        family,
+		IPv4Fallback:        ipv4Fallback,
+		SharedBase:          req.SharedBase,
+		Enabled:             true,
+		AutoRotateMin:       req.AutoRotateMin,
+		Generation:          1,
+		Note:                req.Note,
+		ExpiresAt:           quotaTemplate.ExpiresAt,
+		BandwidthLimitBytes: quotaTemplate.BandwidthLimitBytes,
+		SpeedLimitKbps:      quotaTemplate.SpeedLimitKbps,
+		IPWhitelist:         quotaTemplate.IPWhitelist,
+		AuthMode:            quotaTemplate.AuthMode,
+		CreatedAt:           time.Now().UTC(),
+		UpdatedAt:           time.Now().UTC(),
 	}
 
 	if err := s.engine.UpsertProxy(p); err != nil {
@@ -950,6 +971,10 @@ func (s *Service) BulkCreate(ctx context.Context, req model.BulkCreateRequest) (
 			return nil, err
 		}
 	}
+	var quotaTemplate model.Proxy
+	if err := applyProxyQuotaCreate(&quotaTemplate, req.ExpiresAt, req.BandwidthLimitBytes, req.SpeedLimitKbps, req.IPWhitelist, req.AuthMode); err != nil {
+		return nil, err
+	}
 
 	created := make([]model.Proxy, 0, req.Count)
 	acquireEntries := make([]netmgr.ManagedAddrAcquire, 0, req.Count)
@@ -1038,18 +1063,23 @@ func (s *Service) BulkCreate(ctx context.Context, req model.BulkCreateRequest) (
 		}
 
 		created = append(created, model.Proxy{
-			Port:          port,
-			Protocol:      proto,
-			Username:      user,
-			Password:      pass,
-			EgressIP:      egressIP,
-			EgressFamily:  family,
-			IPv4Fallback:  portFallback,
-			Enabled:       true,
-			AutoRotateMin: req.AutoRotateMin,
-			Generation:    1,
-			CreatedAt:     now,
-			UpdatedAt:     now,
+			Port:                port,
+			Protocol:            proto,
+			Username:            user,
+			Password:            pass,
+			EgressIP:            egressIP,
+			EgressFamily:        family,
+			IPv4Fallback:        portFallback,
+			Enabled:             true,
+			AutoRotateMin:       req.AutoRotateMin,
+			Generation:          1,
+			ExpiresAt:           quotaTemplate.ExpiresAt,
+			BandwidthLimitBytes: quotaTemplate.BandwidthLimitBytes,
+			SpeedLimitKbps:      quotaTemplate.SpeedLimitKbps,
+			IPWhitelist:         append([]string(nil), quotaTemplate.IPWhitelist...),
+			AuthMode:            quotaTemplate.AuthMode,
+			CreatedAt:           now,
+			UpdatedAt:           now,
 		})
 	}
 
@@ -1188,19 +1218,23 @@ func (s *Service) EditProxy(ctx context.Context, port int, req model.EditProxyRe
 	} else if req.IPv4Fallback != nil {
 		p.IPv4Fallback = *req.IPv4Fallback
 	}
-	if req.Enabled != nil {
-		p.Enabled = *req.Enabled
-	}
 	if req.AutoRotateMin != nil {
 		p.AutoRotateMin = *req.AutoRotateMin
 	}
 	if req.Note != nil {
 		p.Note = *req.Note
 	}
+	bwReset, _, err := applyProxyQuotaEdit(p, req, s.engine.PortTotalUsedBytes(port))
+	if err != nil {
+		return nil, err
+	}
 
 	if p.Enabled {
 		if err := s.engine.UpsertProxy(*p); err != nil {
 			return nil, err
+		}
+		if bwReset {
+			s.engine.ResetPortBandwidth(p.Port, 0)
 		}
 	} else {
 		s.engine.RemoveProxy(p.Port, false)
@@ -1220,6 +1254,122 @@ func (s *Service) EditProxy(ctx context.Context, port int, req model.EditProxyRe
 		DBEpoch: s.repo.DBEpoch(),
 		Proxy:   p,
 	}, nil
+}
+
+// BulkUpdateProxyQuota updates expiry, bandwidth quota, speed limit, and/or IP whitelist across multiple ports atomically.
+func (s *Service) BulkUpdateProxyQuota(ctx context.Context, req model.BulkProxyQuotaRequest) (*model.MutationResponse, error) {
+	if len(req.Ports) == 0 {
+		return nil, errors.New("ports must not be empty")
+	}
+	editReq := bulkQuotaToEditReq(req)
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	var (
+		updated []model.Proxy
+		resets  []int
+	)
+	for _, port := range req.Ports {
+		p, err := s.repo.GetProxy(ctx, port)
+		if err != nil {
+			return nil, err
+		}
+		if p == nil {
+			continue
+		}
+		bwReset, _, err := applyProxyQuotaEdit(p, editReq, s.engine.PortTotalUsedBytes(port))
+		if err != nil {
+			return nil, fmt.Errorf("port %d: %w", port, err)
+		}
+		updated = append(updated, *p)
+		if bwReset {
+			resets = append(resets, p.Port)
+		}
+	}
+	if len(updated) == 0 {
+		curRev, _ := s.repo.CurrentRev(ctx)
+		return &model.MutationResponse{Rev: curRev, DBEpoch: s.repo.DBEpoch()}, nil
+	}
+	for _, p := range updated {
+		if p.Enabled {
+			if err := s.engine.UpsertProxy(p); err != nil {
+				return nil, fmt.Errorf("port %d: %w", p.Port, err)
+			}
+		} else {
+			s.engine.RemoveProxy(p.Port, false)
+		}
+	}
+	for _, port := range resets {
+		s.engine.ResetPortBandwidth(port, 0)
+	}
+	rev, err := s.repo.UpsertProxiesBatch(ctx, updated)
+	if err != nil {
+		return nil, err
+	}
+	s.notifyHubOutbox()
+	ptrs := make([]*model.Proxy, len(updated))
+	for i := range updated {
+		cp := updated[i]
+		ptrs[i] = &cp
+	}
+	return &model.MutationResponse{
+		Rev:     rev,
+		DBEpoch: s.repo.DBEpoch(),
+		Proxies: ptrs,
+	}, nil
+}
+
+// enforceProxyQuotas flushes dirty per-port bandwidth counters to SQLite and auto-disables
+// any enabled proxy that has expired or exhausted its bandwidth cap.
+func (s *Service) enforceProxyQuotas(ctx context.Context) {
+	flushDirtyBandwidth(ctx, s.engine, s.repo, s.logger)
+
+	proxies, err := s.repo.ListProxies(ctx)
+	if err != nil {
+		return
+	}
+	now := time.Now().UTC()
+	var candidatePorts []int
+	for _, p := range proxies {
+		if !p.Enabled {
+			continue
+		}
+		if reason, _ := evaluateProxyQuotaViolation(p, now, s.engine.PortTotalUsedBytes(p.Port)); reason != "" {
+			candidatePorts = append(candidatePorts, p.Port)
+		}
+	}
+	if len(candidatePorts) == 0 {
+		return
+	}
+
+	s.applyMu.Lock()
+	var disabled []model.Proxy
+	for _, port := range candidatePorts {
+		p, err := s.repo.GetProxy(ctx, port)
+		if err != nil || p == nil || !p.Enabled {
+			continue
+		}
+		reason, usedBytes := evaluateProxyQuotaViolation(*p, now, s.engine.PortTotalUsedBytes(port))
+		if reason == "" {
+			continue
+		}
+		p.Enabled = false
+		p.DisableReason = reason
+		p.BandwidthUsedBytes = usedBytes
+		s.engine.RemoveProxy(p.Port, true)
+		disabled = append(disabled, *p)
+		s.logger.Warn("proxy auto-disabled by policy", "port", p.Port, "reason", reason, "used_bytes", usedBytes, "limit_bytes", p.BandwidthLimitBytes)
+	}
+	if len(disabled) > 0 {
+		if _, err := s.repo.UpsertProxiesBatch(ctx, disabled); err != nil {
+			s.logger.Error("persist auto-disabled proxies failed", "err", err)
+		}
+	}
+	s.applyMu.Unlock()
+
+	if len(disabled) > 0 {
+		s.notifyHubOutbox()
+	}
 }
 
 // SetEgressModeBatch updates egress mode (-64, -6, -4, -46) for multiple ports in one atomic DB & OS batch.

@@ -469,6 +469,9 @@ func (s *Service) validateRelayCreateRequest(ctx context.Context, relayNodeID, e
 	if req.Port > 0 && req.Port < 1024 {
 		return nil, http.StatusBadRequest, errors.New("Relay Node không mở port thấp < 1024")
 	}
+	if _, _, err := model.ValidateProxyAccessPolicy(req.AuthMode, req.IPWhitelist, req.BandwidthLimitBytes, req.SpeedLimitKbps); err != nil {
+		return nil, http.StatusBadRequest, err
+	}
 	if relayNode.MaxProxies > 0 && relayNode.ProxyCount+count > relayNode.MaxProxies {
 		avail := relayNode.MaxProxies - relayNode.ProxyCount
 		if avail < 0 {
@@ -621,10 +624,15 @@ func (s *Service) createRelayProxiesChunk(ctx context.Context, v *validatedRelay
 			Note:              v.req.Note,
 			RelayStrategy:     v.strategy,
 			RelayPoolScope:    v.poolScope,
-			RelayExitPool:     v.cleanPool,
-			RelayTagFilter:    v.cleanTags,
-			RelayFailbackMode: v.failbackMode,
-			RelayRotateMode:   v.rotateMode,
+			RelayExitPool:       v.cleanPool,
+			RelayTagFilter:      v.cleanTags,
+			RelayFailbackMode:   v.failbackMode,
+			RelayRotateMode:     v.rotateMode,
+			ExpiresAt:           v.req.ExpiresAt,
+			BandwidthLimitBytes: v.req.BandwidthLimitBytes,
+			SpeedLimitKbps:      v.req.SpeedLimitKbps,
+			IPWhitelist:         append([]string(nil), v.req.IPWhitelist...),
+			AuthMode:            v.req.AuthMode,
 		}
 		if i < len(allocatedSlots) {
 			sl := allocatedSlots[i]

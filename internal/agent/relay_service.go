@@ -21,6 +21,7 @@ import (
 
 	"v6node/internal/auth"
 	"v6node/internal/db"
+	"v6node/internal/logbuf"
 	"v6node/internal/model"
 	"v6node/internal/netmgr"
 	"v6node/internal/proxyengine"
@@ -58,6 +59,7 @@ type RelayConfig struct {
 type RelayService struct {
 	cfg      RelayConfig
 	logger   *slog.Logger
+	logBuf   *logbuf.RingBuffer
 	repo     *db.NodeRepo
 	ssrf     *proxyengine.SSRFGuard
 	engine   *proxyengine.Engine
@@ -123,6 +125,8 @@ func NewRelayService(ctx context.Context, cfg RelayConfig) (*RelayService, error
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+	wrappedLogger, logBuf := logbuf.WrapLogger(cfg.Logger, logbuf.DefaultCapacity)
+	cfg.Logger = wrappedLogger
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create relay data dir: %w", err)
 	}
@@ -156,6 +160,7 @@ func NewRelayService(ctx context.Context, cfg RelayConfig) (*RelayService, error
 	s := &RelayService{
 		cfg:       cfg,
 		logger:    cfg.Logger,
+		logBuf:    logBuf,
 		repo:      repo,
 		ssrf:      ssrf,
 		pubKey:    pub,
@@ -225,6 +230,9 @@ func (s *RelayService) RelayServer() *relaytunnel.Server { return s.relaySrv }
 // Router returns the local multi-exit RelayRouter (useful for diagnostics & tests).
 func (s *RelayService) Router() *RelayRouter { return s.router }
 
+// LogBuffer returns the in-memory redacted live log buffer.
+func (s *RelayService) LogBuffer() *logbuf.RingBuffer { return s.logBuf }
+
 // Start boots the Dual-Stack QUIC/TCP tunnel listener, restores persisted authorized exits & proxy ports,
 // and connects outbound to the Central Hub if enrolled.
 func (s *RelayService) Start(ctx context.Context) error {
@@ -238,6 +246,7 @@ func (s *RelayService) Start(ctx context.Context) error {
 	if err := s.relaySrv.Start(s.ctx); err != nil {
 		return err
 	}
+	s.enforceProxyQuotas(ctx)
 
 	proxies, err := s.repo.ListProxies(ctx)
 	if err != nil {
@@ -279,6 +288,11 @@ func (s *RelayService) Close() error {
 	s.tunnelMu.Unlock()
 	if s.relaySrv != nil {
 		_ = s.relaySrv.Close()
+	}
+	if s.engine != nil && s.repo != nil {
+		flushCtx, flushCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		flushDirtyBandwidth(flushCtx, s.engine, s.repo, s.logger)
+		flushCancel()
 	}
 	if s.engine != nil {
 		s.engine.Close()
@@ -698,7 +712,7 @@ func (s *RelayService) BindRelayProxiesBulk(ctx context.Context, specs []model.R
 		if gen <= 0 {
 			gen = 1
 		}
-		toCreate = append(toCreate, model.Proxy{
+		p := model.Proxy{
 			Port:              port,
 			Backend:           model.BackendRelay,
 			Protocol:          proto,
@@ -720,7 +734,11 @@ func (s *RelayService) BindRelayProxiesBulk(ctx context.Context, specs []model.R
 			RelayTagFilter:    sp.RelayTagFilter,
 			RelayFailbackMode: failback,
 			RelayRotateMode:   rotateMode,
-		})
+		}
+		if err := applyProxyQuotaCreate(&p, sp.ExpiresAt, sp.BandwidthLimitBytes, sp.SpeedLimitKbps, sp.IPWhitelist, sp.AuthMode); err != nil {
+			return nil, err
+		}
+		toCreate = append(toCreate, p)
 	}
 
 	// Register in RelayRouter and start listeners first; rollback on any bind error
@@ -841,9 +859,6 @@ func (s *RelayService) EditProxy(ctx context.Context, port int, req model.EditPr
 		}
 		p.Password = *req.Password
 	}
-	if req.Enabled != nil {
-		p.Enabled = *req.Enabled
-	}
 	if req.AutoRotateMin != nil {
 		p.AutoRotateMin = *req.AutoRotateMin
 	}
@@ -888,11 +903,18 @@ func (s *RelayService) EditProxy(ctx context.Context, port int, req model.EditPr
 		}
 		p.RelayRotateMode = normalizeRelayRotateMode(*req.RelayRotateMode)
 	}
+	bwReset, _, err := applyProxyQuotaEdit(p, req, s.engine.PortTotalUsedBytes(port))
+	if err != nil {
+		return nil, err
+	}
 
 	s.router.UpsertPort(*p)
 	if p.Enabled {
 		if err := s.engine.UpsertProxy(*p); err != nil {
 			return nil, err
+		}
+		if bwReset {
+			s.engine.ResetPortBandwidth(p.Port, 0)
 		}
 	} else {
 		s.engine.RemoveProxy(p.Port, true)
@@ -904,6 +926,120 @@ func (s *RelayService) EditProxy(ctx context.Context, port int, req model.EditPr
 	s.notifyHubOutbox()
 	go s.pushStatsOnce(s.ctx)
 	return &model.MutationResponse{Rev: rev, DBEpoch: s.repo.DBEpoch(), Proxy: p}, nil
+}
+
+// BulkUpdateProxyQuota updates expiry, bandwidth quota, speed limit, and/or IP whitelist across multiple Relay ports.
+func (s *RelayService) BulkUpdateProxyQuota(ctx context.Context, req model.BulkProxyQuotaRequest) (*model.MutationResponse, error) {
+	if len(req.Ports) == 0 {
+		return nil, errors.New("ports must not be empty")
+	}
+	editReq := bulkQuotaToEditReq(req)
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	var (
+		updated []model.Proxy
+		resets  []int
+	)
+	for _, port := range req.Ports {
+		p, err := s.repo.GetProxy(ctx, port)
+		if err != nil {
+			return nil, err
+		}
+		if p == nil {
+			continue
+		}
+		bwReset, _, err := applyProxyQuotaEdit(p, editReq, s.engine.PortTotalUsedBytes(port))
+		if err != nil {
+			return nil, fmt.Errorf("port %d: %w", port, err)
+		}
+		updated = append(updated, *p)
+		if bwReset {
+			resets = append(resets, p.Port)
+		}
+	}
+	if len(updated) == 0 {
+		curRev, _ := s.repo.CurrentRev(ctx)
+		return &model.MutationResponse{Rev: curRev, DBEpoch: s.repo.DBEpoch()}, nil
+	}
+	for _, p := range updated {
+		s.router.UpsertPort(p)
+		if p.Enabled {
+			if err := s.engine.UpsertProxy(p); err != nil {
+				return nil, fmt.Errorf("port %d: %w", p.Port, err)
+			}
+		} else {
+			s.engine.RemoveProxy(p.Port, true)
+		}
+	}
+	for _, port := range resets {
+		s.engine.ResetPortBandwidth(port, 0)
+	}
+	rev, err := s.repo.UpsertProxiesBatch(ctx, updated)
+	if err != nil {
+		return nil, err
+	}
+	s.notifyHubOutbox()
+	go s.pushStatsOnce(s.ctx)
+	ptrs := make([]*model.Proxy, len(updated))
+	for i := range updated {
+		cp := updated[i]
+		ptrs[i] = &cp
+	}
+	return &model.MutationResponse{Rev: rev, DBEpoch: s.repo.DBEpoch(), Proxies: ptrs}, nil
+}
+
+func (s *RelayService) enforceProxyQuotas(ctx context.Context) {
+	flushDirtyBandwidth(ctx, s.engine, s.repo, s.logger)
+
+	proxies, err := s.repo.ListProxies(ctx)
+	if err != nil {
+		return
+	}
+	now := time.Now().UTC()
+	var candidatePorts []int
+	for _, p := range proxies {
+		if !p.Enabled {
+			continue
+		}
+		if reason, _ := evaluateProxyQuotaViolation(p, now, s.engine.PortTotalUsedBytes(p.Port)); reason != "" {
+			candidatePorts = append(candidatePorts, p.Port)
+		}
+	}
+	if len(candidatePorts) == 0 {
+		return
+	}
+
+	s.applyMu.Lock()
+	var disabled []model.Proxy
+	for _, port := range candidatePorts {
+		p, err := s.repo.GetProxy(ctx, port)
+		if err != nil || p == nil || !p.Enabled {
+			continue
+		}
+		reason, usedBytes := evaluateProxyQuotaViolation(*p, now, s.engine.PortTotalUsedBytes(port))
+		if reason == "" {
+			continue
+		}
+		p.Enabled = false
+		p.DisableReason = reason
+		p.BandwidthUsedBytes = usedBytes
+		s.router.UpsertPort(*p)
+		s.engine.RemoveProxy(p.Port, true)
+		disabled = append(disabled, *p)
+		s.logger.Warn("relay proxy auto-disabled by policy", "port", p.Port, "reason", reason, "used_bytes", usedBytes, "limit_bytes", p.BandwidthLimitBytes)
+	}
+	if len(disabled) > 0 {
+		if _, err := s.repo.UpsertProxiesBatch(ctx, disabled); err != nil {
+			s.logger.Error("persist auto-disabled relay proxies failed", "err", err)
+		}
+	}
+	s.applyMu.Unlock()
+
+	if len(disabled) > 0 {
+		s.notifyHubOutbox()
+		go s.pushStatsOnce(s.ctx)
+	}
 }
 
 // SwitchPortsExit rotates one or more Relay ports onto the next online Exit Node in their pool.
@@ -984,6 +1120,7 @@ func (s *RelayService) autoRotateLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			s.enforceProxyQuotas(ctx)
 			s.runDueExitAutoRotations(ctx)
 		}
 	}
@@ -1056,6 +1193,22 @@ func (s *RelayService) HubRPCHandler() http.Handler {
 
 	mux.HandleFunc("GET /agent/v1/status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.Status(r.Context()))
+	})
+	mux.HandleFunc("GET /agent/v1/live-logs", func(w http.ResponseWriter, r *http.Request) {
+		writeLiveLogsResponse(w, r, s.logBuf)
+	})
+	mux.HandleFunc("POST /agent/v1/proxies/quota", func(w http.ResponseWriter, r *http.Request) {
+		var req model.BulkProxyQuotaRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		res, err := s.BulkUpdateProxyQuota(r.Context(), req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 	})
 	mux.HandleFunc("GET /agent/v1/proxies", func(w http.ResponseWriter, r *http.Request) {
 		list, err := s.repo.ListProxies(r.Context())

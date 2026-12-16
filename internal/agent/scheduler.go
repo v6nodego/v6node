@@ -45,6 +45,7 @@ func (s *Service) runScheduler(ctx context.Context) {
 			}
 
 		case <-autoRotTicker.C:
+			s.enforceProxyQuotas(ctx)
 			s.runAutoRotatePass(ctx)
 
 		case <-statsTicker.C:

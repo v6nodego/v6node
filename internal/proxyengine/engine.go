@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/time/rate"
+
 	"v6node/internal/auth"
 	"v6node/internal/model"
 )
@@ -38,19 +40,45 @@ type EngineConfig struct {
 }
 
 type portConfig struct {
-	Port            int
-	Backend         string
-	Protocol        string
-	Username        string
-	Password        string
-	EgressIP        string
-	EgressFamily    string
-	IPv4Fallback    bool
-	Enabled         bool
-	Generation      int64
-	Upstream        *UpstreamTarget // non-nil for VPN-backed ports chaining to local sing-box (C1)
-	RelayExitNodeID string          // non-empty for Relay-backed ports routing to a NAT Exit Node
-	RelayExitSlotID string
+	Port                int
+	Backend             string
+	Protocol            string
+	Username            string
+	Password            string
+	EgressIP            string
+	EgressFamily        string
+	IPv4Fallback        bool
+	Enabled             bool
+	Generation          int64
+	Upstream            *UpstreamTarget // non-nil for VPN-backed ports chaining to local sing-box (C1)
+	RelayExitNodeID     string          // non-empty for Relay-backed ports routing to a NAT Exit Node
+	RelayExitSlotID     string
+	ExpiresAt           *time.Time
+	BandwidthLimitBytes int64
+	SpeedLimitKbps      int
+	AuthMode            string
+	Whitelist           []netip.Prefix
+}
+
+func (c *portConfig) isExpired(now time.Time) bool {
+	return c.ExpiresAt != nil && !now.Before(*c.ExpiresAt)
+}
+
+func (c *portConfig) matchWhitelist(ipStr string) bool {
+	if len(c.Whitelist) == 0 {
+		return false
+	}
+	addr, err := netip.ParseAddr(ipStr)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, pfx := range c.Whitelist {
+		if pfx.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 type trackedPair struct {
@@ -98,24 +126,66 @@ type portSlot struct {
 	totalConns       atomic.Int64
 	bytesIn          atomic.Int64
 	bytesOut         atomic.Int64
+	baseUsedBytes    atomic.Int64 // persisted historical usage loaded from SQLite on boot
+	flushedBytes     atomic.Int64 // session bytesIn+bytesOut already flushed to SQLite
 	lastActivityUnix atomic.Int64
 	dirty            atomic.Bool
+
+	speedMu   sync.Mutex
+	speedKbps int
+	speedLim  *rate.Limiter
 
 	genMu        sync.Mutex
 	genConns     map[int64]map[*trackedPair]struct{}
 	drainWaiters map[int64][]chan struct{}
 }
 
-func newPortSlot(port int, ln net.Listener, cfg *portConfig) *portSlot {
+func newPortSlot(port int, ln net.Listener, cfg *portConfig, initialUsedBytes int64) *portSlot {
 	s := &portSlot{
 		port:         port,
 		listener:     ln,
 		genConns:     make(map[int64]map[*trackedPair]struct{}),
 		drainWaiters: make(map[int64][]chan struct{}),
 	}
+	if initialUsedBytes > 0 {
+		s.baseUsedBytes.Store(initialUsedBytes)
+	}
 	s.lastActivityUnix.Store(time.Now().Unix())
 	s.cfg.Store(cfg)
 	return s
+}
+
+func (s *portSlot) TotalUsedBytes() int64 {
+	return s.baseUsedBytes.Load() + s.bytesIn.Load() + s.bytesOut.Load()
+}
+
+func (s *portSlot) quotaExceeded(cfg *portConfig) bool {
+	return cfg != nil && cfg.BandwidthLimitBytes > 0 && s.TotalUsedBytes() >= cfg.BandwidthLimitBytes
+}
+
+func (s *portSlot) getSpeedLimiter(kbps int) *rate.Limiter {
+	if kbps <= 0 {
+		return nil
+	}
+	s.speedMu.Lock()
+	defer s.speedMu.Unlock()
+	if s.speedLim != nil && s.speedKbps == kbps {
+		return s.speedLim
+	}
+	bytesPerSec := float64(kbps) * 1000.0 / 8.0
+	if bytesPerSec < 1024 {
+		bytesPerSec = 1024
+	}
+	burst := int(bytesPerSec / 4)
+	if burst < 16*1024 {
+		burst = 16 * 1024
+	}
+	if burst > 256*1024 {
+		burst = 256 * 1024
+	}
+	s.speedKbps = kbps
+	s.speedLim = rate.NewLimiter(rate.Limit(bytesPerSec), burst)
+	return s.speedLim
 }
 
 func (s *portSlot) registerConn(gen int64, p *trackedPair) {
@@ -402,25 +472,57 @@ func (e *Engine) dialForPort(ctx context.Context, cfg *portConfig, host string, 
 	return e.dialer.DialTarget(ctx, host, port, cfg.EgressFamily, cfg.EgressIP, cfg.IPv4Fallback)
 }
 
+func parseWhitelistPrefixes(entries []string) []netip.Prefix {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]netip.Prefix, 0, len(entries))
+	for _, s := range entries {
+		if p, err := netip.ParsePrefix(s); err == nil {
+			out = append(out, p.Masked())
+			continue
+		}
+		if a, err := netip.ParseAddr(s); err == nil {
+			a = a.Unmap()
+			bits := 32
+			if a.Is6() {
+				bits = 128
+			}
+			out = append(out, netip.PrefixFrom(a, bits))
+		}
+	}
+	return out
+}
+
 func toPortConfig(p model.Proxy, upstream *UpstreamTarget) *portConfig {
 	gen := p.Generation
 	if gen <= 0 {
 		gen = 1
 	}
+	var expCopy *time.Time
+	if p.ExpiresAt != nil {
+		t := p.ExpiresAt.UTC()
+		expCopy = &t
+	}
 	return &portConfig{
-		Port:            p.Port,
-		Backend:         p.Backend,
-		Protocol:        p.Protocol,
-		Username:        p.Username,
-		Password:        p.Password,
-		EgressIP:        p.EgressIP,
-		EgressFamily:    p.EgressFamily,
-		IPv4Fallback:    p.IPv4Fallback,
-		Enabled:         p.Enabled,
-		Generation:      gen,
-		Upstream:        upstream,
-		RelayExitNodeID: p.RelayExitNodeID,
-		RelayExitSlotID: p.RelayExitSlotID,
+		Port:                p.Port,
+		Backend:             p.Backend,
+		Protocol:            p.Protocol,
+		Username:            p.Username,
+		Password:            p.Password,
+		EgressIP:            p.EgressIP,
+		EgressFamily:        p.EgressFamily,
+		IPv4Fallback:        p.IPv4Fallback,
+		Enabled:             p.Enabled,
+		Generation:          gen,
+		Upstream:            upstream,
+		RelayExitNodeID:     p.RelayExitNodeID,
+		RelayExitSlotID:     p.RelayExitSlotID,
+		ExpiresAt:           expCopy,
+		BandwidthLimitBytes: p.BandwidthLimitBytes,
+		SpeedLimitKbps:      p.SpeedLimitKbps,
+		AuthMode:            model.NormalizeAuthMode(p.AuthMode),
+		Whitelist:           parseWhitelistPrefixes(p.IPWhitelist),
 	}
 }
 
@@ -445,7 +547,7 @@ func (e *Engine) UpsertProxyWithUpstream(p model.Proxy, upstream *UpstreamTarget
 		return fmt.Errorf("listen %s: %w", addr, err)
 	}
 
-	slot := newPortSlot(p.Port, ln, toPortConfig(p, upstream))
+	slot := newPortSlot(p.Port, ln, toPortConfig(p, upstream), p.BandwidthUsedBytes)
 
 	e.slotsMu.Lock()
 	if existing, ok := e.slots[p.Port]; ok {
@@ -554,6 +656,64 @@ func (e *Engine) RotatePortWithUpstream(p model.Proxy, upstream *UpstreamTarget,
 	return nil
 }
 
+// ForceClosePortConns terminates all in-flight connections on port while keeping the listener slot intact.
+func (e *Engine) ForceClosePortConns(port int) {
+	e.slotsMu.RLock()
+	slot := e.slots[port]
+	e.slotsMu.RUnlock()
+	if slot != nil {
+		slot.forceCloseAll()
+	}
+}
+
+// ResetPortBandwidth sets a port's persisted usage baseline (e.g. 0 on admin reset) and clears session deltas.
+func (e *Engine) ResetPortBandwidth(port int, newUsedBytes int64) {
+	e.slotsMu.RLock()
+	slot := e.slots[port]
+	e.slotsMu.RUnlock()
+	if slot == nil {
+		return
+	}
+	if newUsedBytes < 0 {
+		newUsedBytes = 0
+	}
+	slot.baseUsedBytes.Store(newUsedBytes)
+	slot.bytesIn.Store(0)
+	slot.bytesOut.Store(0)
+	slot.flushedBytes.Store(0)
+	slot.dirty.Store(true)
+}
+
+// CollectDirtyUsage returns map[port]totalUsedBytes for ports whose byte counters advanced since the last flush.
+func (e *Engine) CollectDirtyUsage() map[int]int64 {
+	e.slotsMu.RLock()
+	defer e.slotsMu.RUnlock()
+	var out map[int]int64
+	for port, slot := range e.slots {
+		sessBytes := slot.bytesIn.Load() + slot.bytesOut.Load()
+		if sessBytes <= slot.flushedBytes.Load() {
+			continue
+		}
+		slot.flushedBytes.Store(sessBytes)
+		if out == nil {
+			out = make(map[int]int64)
+		}
+		out[port] = slot.baseUsedBytes.Load() + sessBytes
+	}
+	return out
+}
+
+// PortTotalUsedBytes returns the live cumulative (persisted + session) bytes transferred on port.
+func (e *Engine) PortTotalUsedBytes(port int) int64 {
+	e.slotsMu.RLock()
+	slot := e.slots[port]
+	e.slotsMu.RUnlock()
+	if slot == nil {
+		return 0
+	}
+	return slot.TotalUsedBytes()
+}
+
 // RemoveProxy closes the listener for port and optionally force-closes active connections.
 func (e *Engine) RemoveProxy(port int, force bool) {
 	e.slotsMu.Lock()
@@ -596,12 +756,13 @@ func (e *Engine) CollectStats(all bool) []model.ProxyStats {
 			slot.dirty.Store(false)
 		}
 		out = append(out, model.ProxyStats{
-			Port:        slot.port,
-			ActiveConns: slot.activeConns.Load(),
-			TotalConns:  slot.totalConns.Load(),
-			BytesIn:     slot.bytesIn.Load(),
-			BytesOut:    slot.bytesOut.Load(),
-			UpdatedAt:   now,
+			Port:               slot.port,
+			ActiveConns:        slot.activeConns.Load(),
+			TotalConns:         slot.totalConns.Load(),
+			BytesIn:            slot.bytesIn.Load(),
+			BytesOut:           slot.bytesOut.Load(),
+			BandwidthUsedBytes: slot.TotalUsedBytes(),
+			UpdatedAt:          now,
 		})
 	}
 	return out

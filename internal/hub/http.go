@@ -1253,6 +1253,71 @@ func (s *Service) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, mut)
 	}))
 
+	mux.HandleFunc("POST /api/v1/nodes/{id}/proxies/quota", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		var req model.BulkProxyQuotaRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		var mut model.MutationResponse
+		code, err := s.CallNodeJSON(r.Context(), node.ID, http.MethodPost, "/agent/v1/proxies/quota", req, &mut)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		if req.ResetBandwidthUsed {
+			s.ClearCachedPortBandwidth(node.ID, req.Ports)
+		}
+		_ = s.WaitForAppliedRev(r.Context(), node.ID, mut.Rev)
+		if !p.canReadSecrets() {
+			for _, pr := range mut.Proxies {
+				if pr != nil {
+					pr.Password = ""
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, mut)
+	}))
+
+	mux.HandleFunc("GET /api/v1/nodes/{id}/live-logs", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
+		if !ok {
+			return
+		}
+		path := "/agent/v1/live-logs"
+		if rawQ := r.URL.RawQuery; rawQ != "" {
+			path += "?" + rawQ
+		}
+		var resp model.LiveLogsResponse
+		code, err := s.CallNodeJSON(r.Context(), node.ID, http.MethodGet, path, nil, &resp)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}))
+
+	mux.HandleFunc("GET /api/v1/hub/live-logs", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		q := r.URL.Query()
+		var sinceSeq uint64
+		if raw := strings.TrimSpace(q.Get("since_seq")); raw != "" {
+			if v, err := strconv.ParseUint(raw, 10, 64); err == nil {
+				sinceSeq = v
+			}
+		}
+		limit := 200
+		if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+			if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+				limit = v
+			}
+		}
+		writeJSON(w, http.StatusOK, s.QueryHubLiveLogs(sinceSeq, limit, strings.TrimSpace(q.Get("level")), strings.TrimSpace(q.Get("q"))))
+	}))
+
 	mux.HandleFunc("PATCH /api/v1/nodes/{id}/proxies/{port}", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
 		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
 		if !ok {
@@ -1310,6 +1375,9 @@ func (s *Service) Handler() http.Handler {
 		if err != nil {
 			writeErr(w, code, err.Error())
 			return
+		}
+		if req.ResetBandwidthUsed {
+			s.ClearCachedPortBandwidth(node.ID, []int{port})
 		}
 		_ = s.WaitForAppliedRev(r.Context(), node.ID, mut.Rev)
 		if !p.canReadSecrets() && mut.Proxy != nil {
@@ -1789,6 +1857,7 @@ func (s *Service) Handler() http.Handler {
 		tgChat, _ := s.repo.GetMeta(r.Context(), "telegram_chat_id")
 		tgTok, _ := s.repo.GetMeta(r.Context(), "telegram_bot_token")
 		autoUpd, idleOnly := s.GetAutoUpdateSettings(r.Context())
+		bak := s.GetBackupSettings(r.Context())
 		writeJSON(w, http.StatusOK, map[string]any{
 			"public_api_url":           apiURL,
 			"public_ui_url":            uiURL,
@@ -1797,6 +1866,18 @@ func (s *Service) Handler() http.Handler {
 			"auto_update_windows_exit": autoUpd,
 			"auto_update_idle_only":    idleOnly,
 			"hub_version":              model.NormalizeVersion(HubVersion),
+			"backup_enabled":           bak.Enabled,
+			"backup_interval_hours":    bak.IntervalHours,
+			"backup_retention_count":   bak.RetentionCount,
+			"backup_send_telegram":     bak.SendTelegram,
+			"backup_encrypt_external":  bak.EncryptExternal,
+			"backup_s3_enabled":        bak.S3Enabled,
+			"backup_s3_endpoint":       bak.S3Endpoint,
+			"backup_s3_bucket":         bak.S3Bucket,
+			"backup_s3_region":         bak.S3Region,
+			"backup_s3_prefix":         bak.S3Prefix,
+			"backup_s3_has_access_key": bak.S3HasAccessKey,
+			"backup_s3_has_secret_key": bak.S3HasSecretKey,
 		})
 	}))
 
@@ -1808,6 +1889,7 @@ func (s *Service) Handler() http.Handler {
 			TelegramChatID        *string `json:"telegram_chat_id"`
 			AutoUpdateWindowsExit *bool   `json:"auto_update_windows_exit"`
 			AutoUpdateIdleOnly    *bool   `json:"auto_update_idle_only"`
+			BackupSettingsUpdateRequest
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -1849,7 +1931,57 @@ func (s *Service) Handler() http.Handler {
 			}
 			_ = s.repo.SetMeta(r.Context(), "auto_update_idle_only", val)
 		}
+		if err := s.SaveBackupSettings(r.Context(), body.BackupSettingsUpdateRequest); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}))
+
+	mux.HandleFunc("GET /api/v1/backups", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		writeJSON(w, http.StatusOK, s.BackupStatus(r.Context()))
+	}))
+
+	mux.HandleFunc("POST /api/v1/backups/run", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		status, err := s.RunBackupNow(r.Context(), "manual")
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, status)
+	}))
+
+	mux.HandleFunc("GET /api/v1/backups/{filename}", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		full, err := s.ResolveBackupFilePath(r.PathValue("filename"))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				writeErr(w, http.StatusNotFound, "không tìm thấy file backup")
+			} else {
+				writeErr(w, http.StatusBadRequest, err.Error())
+			}
+			return
+		}
+		f, err := os.Open(full)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		defer f.Close()
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(full)))
+		_, _ = io.Copy(w, f)
+	}))
+
+	mux.HandleFunc("DELETE /api/v1/backups/{filename}", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
+		if err := s.DeleteBackupFile(r.PathValue("filename")); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				writeErr(w, http.StatusNotFound, "không tìm thấy file backup")
+			} else {
+				writeErr(w, http.StatusBadRequest, err.Error())
+			}
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 	}))
 
 	mux.HandleFunc("POST /api/v1/backup", s.requireAuth(model.ScopeAdmin, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {

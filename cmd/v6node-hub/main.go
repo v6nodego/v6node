@@ -10,9 +10,11 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
+	"v6node/internal/auth"
 	"v6node/internal/hub"
 )
 
@@ -22,6 +24,11 @@ func main() {
 	if runtime.GOOS != "linux" {
 		defaultData = filepath.Join(".", ".v6node-hub-data")
 		defaultKey = filepath.Join(defaultData, "master.key")
+	}
+
+	if len(os.Args) > 1 && os.Args[1] == "decrypt-backup" {
+		runDecryptBackup(os.Args[2:], defaultKey)
+		return
 	}
 
 	var (
@@ -96,4 +103,39 @@ func main() {
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutCancel()
 	_ = srv.Shutdown(shutCtx)
+}
+
+func runDecryptBackup(args []string, defaultKey string) {
+	fs := flag.NewFlagSet("decrypt-backup", flag.ExitOnError)
+	inPath := fs.String("in", "", "Đường dẫn file backup đã mã hóa (.db.gz.enc)")
+	outPath := fs.String("out", "", "Đường dẫn file đầu ra (.db.gz, mặc định bỏ đuôi .enc)")
+	keyPath := fs.String("master-key", defaultKey, "Đường dẫn master.key AES-256-GCM của Central Hub")
+	_ = fs.Parse(args)
+
+	if strings.TrimSpace(*inPath) == "" {
+		fmt.Fprintln(os.Stderr, "Cách dùng: v6node-hub decrypt-backup -in <file.db.gz.enc> [-out <file.db.gz>] [-master-key <path>]")
+		os.Exit(2)
+	}
+	dst := strings.TrimSpace(*outPath)
+	if dst == "" {
+		if strings.HasSuffix(*inPath, ".enc") {
+			dst = strings.TrimSuffix(*inPath, ".enc")
+		} else {
+			dst = *inPath + ".decrypted"
+		}
+	}
+	if _, err := os.Stat(*keyPath); err != nil {
+		fmt.Fprintf(os.Stderr, "Không tìm thấy master.key tại %s: %v\n", *keyPath, err)
+		os.Exit(1)
+	}
+	box, err := auth.LoadOrCreateMasterKey(*keyPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Không thể nạp master.key: %v\n", err)
+		os.Exit(1)
+	}
+	if err := hub.DecryptBackupFile(box, *inPath, dst); err != nil {
+		fmt.Fprintf(os.Stderr, "Lỗi giải mã: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("Đã giải mã thành công: %s -> %s\n", *inPath, dst)
 }

@@ -107,6 +107,13 @@ export interface HubMirrorProxy {
   active_conns: number;
   bytes_in: number;
   bytes_out: number;
+  expires_at?: string;
+  bandwidth_limit_bytes?: number;
+  bandwidth_used_bytes?: number;
+  speed_limit_kbps?: number;
+  ip_whitelist?: string[];
+  auth_mode?: 'userpass' | 'whitelist_only' | 'whitelist_and_pass' | 'whitelist_or_pass' | string;
+  disable_reason?: 'expired' | 'quota_exceeded' | string;
   has_rotate_link: boolean;
   last_rotated_at?: string;
   updated_at: string;
@@ -314,4 +321,51 @@ export interface FleetUpdateStatus {
   auto_update_idle_only: boolean;
   outdated_windows_exits: number;
   outdated_linux_nodes: number;
+}
+
+export interface LiveLogEntry {
+  seq: number;
+  time: string;
+  level: string;
+  msg: string;
+  line: string;
+}
+
+export interface LiveLogsResponse {
+  entries: LiveLogEntry[];
+  next_seq: number;
+  dropped: number;
+  buffer_size: number;
+}
+
+export interface BackupSettings {
+  backup_enabled: boolean;
+  backup_interval_hours: number;
+  backup_retention_count: number;
+  backup_send_telegram: boolean;
+  backup_encrypt_external: boolean;
+  backup_s3_enabled: boolean;
+  backup_s3_endpoint: string;
+  backup_s3_bucket: string;
+  backup_s3_region: string;
+  backup_s3_prefix: string;
+  backup_s3_has_access_key: boolean;
+  backup_s3_has_secret_key: boolean;
+}
+
+export interface BackupFileInfo {
+  filename: string;
+  size_bytes: number;
+  encrypted: boolean;
+  created_at: string;
+}
+
+export interface BackupStatusResponse {
+  settings: BackupSettings;
+  last_run_at?: string;
+  last_status?: 'ok' | 'partial' | 'failed' | string;
+  last_file?: string;
+  last_size?: number;
+  last_error?: string;
+  files: BackupFileInfo[];
 }

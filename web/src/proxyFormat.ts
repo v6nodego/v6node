@@ -74,6 +74,12 @@ export function formatProxyLine(
   const user = p.username || '';
   const pass = p.password || '';
   const scheme = p.protocol === 'http' ? 'http' : 'socks5';
+  if (p.auth_mode === 'whitelist_only') {
+    if (format === 'url') {
+      return `${scheme}://${host}:${p.port}`;
+    }
+    return `${host}:${p.port}`;
+  }
 
   switch (format) {
     case 'host:port:user:pass':

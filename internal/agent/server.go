@@ -134,6 +134,10 @@ func (s *Service) buildMux() *http.ServeMux {
 		writeJSON(w, http.StatusOK, s.Status(r.Context()))
 	})
 
+	mux.HandleFunc("GET /agent/v1/live-logs", func(w http.ResponseWriter, r *http.Request) {
+		writeLiveLogsResponse(w, r, s.logBuf)
+	})
+
 	mux.HandleFunc("GET /agent/v1/quota", func(w http.ResponseWriter, r *http.Request) {
 		ps, mp := s.getQuota(r.Context())
 		writeJSON(w, http.StatusOK, model.QuotaConfig{PortStart: ps, MaxProxies: mp})
@@ -256,6 +260,20 @@ func (s *Service) buildMux() *http.ServeMux {
 			return
 		}
 		res, err := s.SetEgressModeBatch(r.Context(), req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("POST /agent/v1/proxies/quota", func(w http.ResponseWriter, r *http.Request) {
+		var req model.BulkProxyQuotaRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		res, err := s.BulkUpdateProxyQuota(r.Context(), req)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return

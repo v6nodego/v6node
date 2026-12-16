@@ -26,6 +26,7 @@ import (
 	"v6node/internal/auth"
 	"v6node/internal/cloudflare"
 	"v6node/internal/db"
+	"v6node/internal/logbuf"
 	"v6node/internal/model"
 	"v6node/internal/netmgr"
 	"v6node/internal/tunnel"
@@ -61,10 +62,12 @@ type Config struct {
 	ZoogCatalog      *zoogvpn.Catalog
 	SurfsharkCatalog *surfshark.Catalog
 	WARPAPIBase      string
-	WindowsExitBin      string        // optional local path to clean v6node-windows-amd64.exe (air-gapped / tests)
-	ReleaseBaseURL      string        // optional override for GitHub release download base URL (tests)
-	UpdateVerifyTimeout time.Duration // optional override for rolling-update reconnect verify wait (default 75s)
-	Logger              *slog.Logger
+	WindowsExitBin           string        // optional local path to clean v6node-windows-amd64.exe (air-gapped / tests)
+	ReleaseBaseURL           string        // optional override for GitHub release download base URL (tests)
+	UpdateVerifyTimeout      time.Duration // optional override for rolling-update reconnect verify wait (default 75s)
+	TelegramAPIBase          string        // optional override for Telegram Bot API base URL (tests)
+	AllowInsecureBackupTests bool          // ONLY for unit tests targeting local httptest S3/mock endpoints
+	Logger                   *slog.Logger
 }
 
 type nodeStatsBucket struct {
@@ -76,6 +79,7 @@ type nodeStatsBucket struct {
 type Service struct {
 	cfg     Config
 	logger  *slog.Logger
+	logBuf  *logbuf.RingBuffer
 	repo    *db.HubRepo
 	cipher      *auth.CipherBox
 	dnsCli      cloudflare.DNSClient
@@ -133,6 +137,10 @@ type Service struct {
 	winBinHashMod  time.Time
 	winBinHashHex  string
 
+	backupMu     sync.Mutex
+	expiryWarnMu sync.Mutex
+	expiryWarned map[string]string
+
 	httpClient *http.Client
 }
 
@@ -156,6 +164,8 @@ func NewService(cfg Config) (*Service, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+	wrappedLogger, logBuf := logbuf.WrapLogger(cfg.Logger, logbuf.DefaultCapacity)
+	cfg.Logger = wrappedLogger
 	if cfg.DNSClient == nil {
 		cfg.DNSClient = cloudflare.NewClient()
 	}
@@ -217,6 +227,7 @@ func NewService(cfg Config) (*Service, error) {
 	s := &Service{
 		cfg:              cfg,
 		logger:           cfg.Logger,
+		logBuf:           logBuf,
 		repo:             repo,
 		cipher:           cipher,
 		dnsCli:           cfg.DNSClient,
@@ -240,15 +251,47 @@ func NewService(cfg Config) (*Service, error) {
 		checkLimiter:     auth.NewBoundedLimiter(5000, 30, time.Minute, time.Minute),
 		enrollLimiter:    auth.NewBoundedLimiter(10000, 15, time.Minute, 5*time.Minute),
 		downloadLimiter:  auth.NewBoundedLimiter(10000, 10, time.Minute, 5*time.Minute),
+		expiryWarned:     make(map[string]string),
 		httpClient:       &http.Client{Timeout: 10 * time.Second},
 	}
 
 	s.jobs = newHubJobManager(s)
-	s.bgWG.Add(1)
+	s.bgWG.Add(3)
 	go s.telegramWorker()
+	go s.backupLoop()
+	go s.expiryWarningLoop()
 
 	s.broker = tunnel.NewHubBroker(s, s.tunnelPushHandler(), cfg.Logger)
 	return s, nil
+}
+
+// LogBuffer returns the Hub's in-memory redacted live log buffer.
+func (s *Service) LogBuffer() *logbuf.RingBuffer { return s.logBuf }
+
+// QueryHubLiveLogs queries the Hub's in-memory live log ring buffer.
+func (s *Service) QueryHubLiveLogs(sinceSeq uint64, limit int, level, q string) model.LiveLogsResponse {
+	if s.logBuf == nil {
+		return model.LiveLogsResponse{Entries: []model.LiveLogEntry{}}
+	}
+	return s.logBuf.Query(sinceSeq, limit, level, q)
+}
+
+// ClearCachedPortBandwidth zeroes cached in-memory BandwidthUsedBytes for the specified ports
+// after an explicit admin quota reset so UI reflects 0 immediately before the next 15-20s stats push.
+func (s *Service) ClearCachedPortBandwidth(nodeID string, ports []int) {
+	if nodeID == "" || len(ports) == 0 {
+		return
+	}
+	s.statsMu.Lock()
+	if b := s.stats[nodeID]; b != nil {
+		for _, port := range ports {
+			if st, ok := b.byPort[port]; ok {
+				st.BandwidthUsedBytes = 0
+				b.byPort[port] = st
+			}
+		}
+	}
+	s.statsMu.Unlock()
 }
 
 func (s *Service) Close() error {
@@ -915,6 +958,7 @@ func (s *Service) syncNodeNow(ctx context.Context, nodeID string, refreshPrefix 
 			return err
 		}
 	} else {
+		s.notifyPolicyDisableTransitions(ctx, node, out.Events)
 		appliedRev, err = s.repo.ApplyOutboxEvents(ctx, nodeID, out.DBEpoch, out.Events)
 		if err != nil {
 			// Fallback to snapshot if epoch changed concurrently
@@ -1637,6 +1681,9 @@ func (s *Service) EnrichProxies(proxies []model.HubMirrorProxy) []model.HubMirro
 				proxies[i].ActiveConns = st.ActiveConns
 				proxies[i].BytesIn = st.BytesIn
 				proxies[i].BytesOut = st.BytesOut
+				if st.BandwidthUsedBytes > proxies[i].BandwidthUsedBytes {
+					proxies[i].BandwidthUsedBytes = st.BandwidthUsedBytes
+				}
 				proxies[i].VPNState = st.VPNState
 				proxies[i].RelayState = st.RelayState
 				proxies[i].RelayTransport = st.RelayTransport
@@ -1770,7 +1817,11 @@ func (s *Service) telegramWorker() {
 				"text":    text,
 			})
 			reqCtx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
-			req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "https://api.telegram.org/bot"+token+"/sendMessage", bytes.NewReader(body))
+			apiBase := strings.TrimRight(s.cfg.TelegramAPIBase, "/")
+			if apiBase == "" {
+				apiBase = "https://api.telegram.org"
+			}
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, apiBase+"/bot"+token+"/sendMessage", bytes.NewReader(body))
 			if err == nil {
 				req.Header.Set("Content-Type", "application/json")
 				resp, doErr := s.httpClient.Do(req)
@@ -1814,6 +1865,112 @@ func (s *Service) SendTelegramExport(ctx context.Context, caption, content strin
 		return fmt.Errorf("telegram api %d: %s", resp.StatusCode, string(raw))
 	}
 	return nil
+}
+
+func (s *Service) notifyPolicyDisableTransitions(ctx context.Context, node *model.HubNode, events []model.OutboxEvent) {
+	if node == nil || len(events) == 0 {
+		return
+	}
+	var candidates []model.Proxy
+	for _, ev := range events {
+		if ev.Rev <= node.LastAppliedRev || ev.EventType != model.EventProxyUpsert {
+			continue
+		}
+		var p model.Proxy
+		if err := json.Unmarshal(ev.Payload, &p); err != nil {
+			continue
+		}
+		if !p.Enabled && (p.DisableReason == model.DisableReasonExpired || p.DisableReason == model.DisableReasonQuotaExceeded) {
+			candidates = append(candidates, p)
+		}
+	}
+	if len(candidates) == 0 {
+		return
+	}
+	existing, err := s.repo.QueryFleetProxies(ctx, db.ProxyQueryFilter{NodeIDs: []string{node.ID}})
+	if err != nil {
+		return
+	}
+	prevEnabled := make(map[int]bool, len(existing))
+	for _, m := range existing {
+		prevEnabled[m.Port] = m.Enabled
+	}
+	for _, p := range candidates {
+		if !prevEnabled[p.Port] {
+			continue
+		}
+		var msg string
+		if p.DisableReason == model.DisableReasonExpired {
+			msg = fmt.Sprintf("Proxy %s:%d đã tự động tắt vì hết hạn sử dụng.", node.Name, p.Port)
+		} else {
+			msg = fmt.Sprintf("Proxy %s:%d đã tự động tắt vì hết hạn mức dung lượng (%s / %s).",
+				node.Name, p.Port, formatBytesSimple(p.BandwidthUsedBytes), formatBytesSimple(p.BandwidthLimitBytes))
+		}
+		_ = s.repo.RecordAlert(ctx, "warning", "quota", node.ID, msg)
+		s.notifyTelegram(ctx, "⏳ "+msg)
+	}
+}
+
+func (s *Service) expiryWarningLoop() {
+	defer s.bgWG.Done()
+	ticker := time.NewTicker(30 * time.Minute)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			s.checkExpiringSoonProxies(s.ctx)
+		}
+	}
+}
+
+func (s *Service) checkExpiringSoonProxies(ctx context.Context) {
+	list, err := s.repo.QueryFleetProxies(ctx, db.ProxyQueryFilter{})
+	if err != nil || len(list) == 0 {
+		return
+	}
+	now := time.Now().UTC()
+	horizon := now.Add(24 * time.Hour)
+	var lines []string
+
+	s.expiryWarnMu.Lock()
+	for _, m := range list {
+		if !m.Enabled || m.ExpiresAt == nil || m.ExpiresAt.IsZero() {
+			continue
+		}
+		exp := m.ExpiresAt.UTC()
+		if !exp.After(now) || exp.After(horizon) {
+			continue
+		}
+		key := fmt.Sprintf("%s:%d", m.NodeID, m.Port)
+		stamp := exp.Format(time.RFC3339)
+		if s.expiryWarned[key] == stamp {
+			continue
+		}
+		s.expiryWarned[key] = stamp
+		remHrs := int(exp.Sub(now).Hours())
+		if remHrs < 1 {
+			remHrs = 1
+		}
+		lines = append(lines, fmt.Sprintf("• %s:%d (còn ~%dh — hết hạn %s)", m.NodeName, m.Port, remHrs, exp.Format("2006-01-02 15:04 UTC")))
+	}
+	// Prune stale entries so map stays bounded
+	if len(s.expiryWarned) > 10000 {
+		s.expiryWarned = make(map[string]string)
+	}
+	s.expiryWarnMu.Unlock()
+
+	if len(lines) == 0 {
+		return
+	}
+	summary := fmt.Sprintf("Có %d proxy sắp hết hạn trong 24h tới:\n%s", len(lines), strings.Join(lines[:min(len(lines), 15)], "\n"))
+	if len(lines) > 15 {
+		summary += fmt.Sprintf("\n… và %d proxy khác", len(lines)-15)
+	}
+	_ = s.repo.RecordAlert(ctx, "info", "quota", "", summary)
+	s.notifyTelegram(ctx, "⏰ "+summary)
 }
 
 func containsStr(slice []string, target string) bool {

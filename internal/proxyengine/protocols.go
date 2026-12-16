@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/time/rate"
+
 	"v6node/internal/model"
 )
 
@@ -70,15 +72,40 @@ func (e *Engine) handleClient(ctx context.Context, slot *portSlot, rawConn net.C
 		_ = rawConn.Close()
 		return
 	}
+	if cfg.isExpired(time.Now().UTC()) || slot.quotaExceeded(cfg) {
+		_ = rawConn.Close()
+		return
+	}
 
-	// Enforce client IP allowlist if configured
+	// Enforce global client IP allowlist if configured
 	srcIP := extractRemoteIP(rawConn.RemoteAddr())
 	if !e.isClientAllowed(srcIP) {
 		_ = rawConn.Close()
 		return
 	}
+
+	// Enforce per-port IP whitelist & determine whether credentials can be bypassed
+	bypassAuth := false
+	switch cfg.AuthMode {
+	case model.AuthModeWhitelistOnly:
+		if !cfg.matchWhitelist(srcIP) {
+			_ = rawConn.Close()
+			return
+		}
+		bypassAuth = true
+	case model.AuthModeWhitelistAndPass:
+		if !cfg.matchWhitelist(srcIP) {
+			_ = rawConn.Close()
+			return
+		}
+	case model.AuthModeWhitelistOrPass:
+		if cfg.matchWhitelist(srcIP) {
+			bypassAuth = true
+		}
+	}
+
 	// Reject immediately if source IP is currently auth-throttled
-	if e.authLimiter.IsBlocked(srcIP) {
+	if !bypassAuth && e.authLimiter.IsBlocked(srcIP) {
 		_ = rawConn.Close()
 		return
 	}
@@ -116,16 +143,16 @@ func (e *Engine) handleClient(ctx context.Context, slot *portSlot, rawConn net.C
 
 	switch proto {
 	case model.ProtoSOCKS5:
-		e.serveSOCKS5(ctx, slot, cfg, bc, connHolder, srcIP)
+		e.serveSOCKS5(ctx, slot, cfg, bc, connHolder, srcIP, bypassAuth)
 	case model.ProtoHTTP:
-		e.serveHTTP(ctx, slot, cfg, bc, connHolder, srcIP)
+		e.serveHTTP(ctx, slot, cfg, bc, connHolder, srcIP, bypassAuth)
 	default:
 		return
 	}
 }
 
 // serveSOCKS5 implements RFC 1928 & RFC 1929 (TCP CONNECT only at v1).
-func (e *Engine) serveSOCKS5(ctx context.Context, slot *portSlot, cfg *portConfig, c *bufConn, pair *trackedPair, srcIP string) {
+func (e *Engine) serveSOCKS5(ctx context.Context, slot *portSlot, cfg *portConfig, c *bufConn, pair *trackedPair, srcIP string, bypassAuth bool) {
 	var hdr [2]byte
 	if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
 		return
@@ -139,16 +166,31 @@ func (e *Engine) serveSOCKS5(ctx context.Context, slot *portSlot, cfg *portConfi
 		return
 	}
 
-	requireAuth := cfg.Username != "" || cfg.Password != ""
+	hasCreds := cfg.Username != "" || cfg.Password != ""
+	requireAuth := !bypassAuth && hasCreds
 	var chosen byte = 0xFF
-	for _, m := range methods {
-		if requireAuth && m == 0x02 {
-			chosen = 0x02
-			break
+	if requireAuth {
+		for _, m := range methods {
+			if m == 0x02 {
+				chosen = 0x02
+				break
+			}
 		}
-		if !requireAuth && m == 0x00 {
-			chosen = 0x00
-			break
+	} else {
+		// Prefer NO AUTH (0x00), but still tolerate clients that only offer 0x02 when creds are configured.
+		for _, m := range methods {
+			if m == 0x00 {
+				chosen = 0x00
+				break
+			}
+		}
+		if chosen == 0xFF && hasCreds {
+			for _, m := range methods {
+				if m == 0x02 {
+					chosen = 0x02
+					break
+				}
+			}
 		}
 	}
 	if _, err := c.Write([]byte{0x05, chosen}); err != nil || chosen == 0xFF {
@@ -225,7 +267,7 @@ func (e *Engine) serveSOCKS5(ctx context.Context, slot *portSlot, cfg *portConfi
 		return
 	}
 	_ = c.SetDeadline(time.Time{})
-	e.relayBidirectional(slot, c, upstream)
+	e.relayBidirectional(ctx, slot, cfg, pair, c, upstream)
 }
 
 func readSOCKS5Target(r *bufio.Reader, atyp byte) (string, int, error) {
@@ -267,15 +309,15 @@ func readSOCKS5Target(r *bufio.Reader, atyp byte) (string, int, error) {
 }
 
 // serveHTTP handles HTTP CONNECT tunneling and HTTP Forward absolute-URI (Connection: close at v1).
-func (e *Engine) serveHTTP(ctx context.Context, slot *portSlot, cfg *portConfig, c *bufConn, pair *trackedPair, srcIP string) {
+func (e *Engine) serveHTTP(ctx context.Context, slot *portSlot, cfg *portConfig, c *bufConn, pair *trackedPair, srcIP string, bypassAuth bool) {
 	req, err := http.ReadRequest(c.br)
 	if err != nil {
 		return
 	}
 	defer req.Body.Close()
 
-	// Authenticate Proxy-Authorization if credentials are configured
-	if cfg.Username != "" || cfg.Password != "" {
+	// Authenticate Proxy-Authorization if credentials are required for this source IP
+	if !bypassAuth && (cfg.Username != "" || cfg.Password != "") {
 		if !checkProxyBasicAuth(req.Header.Get("Proxy-Authorization"), cfg.Username, cfg.Password) {
 			e.authLimiter.RecordFailure(srcIP)
 			_, _ = io.WriteString(c, "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"v6node\"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
@@ -313,7 +355,7 @@ func (e *Engine) serveHTTP(ctx context.Context, slot *portSlot, cfg *portConfig,
 			return
 		}
 		_ = c.SetDeadline(time.Time{})
-		e.relayBidirectional(slot, c, upstream)
+		e.relayBidirectional(ctx, slot, cfg, pair, c, upstream)
 		return
 	}
 
@@ -386,7 +428,14 @@ func (e *Engine) serveHTTP(ctx context.Context, slot *portSlot, cfg *portConfig,
 	resp.Close = true
 	resp.Header.Set("Connection", "close")
 
-	cw := &countingWriter{w: c, slot: slot, inbound: false}
+	cw := &countingWriter{
+		ctx:     ctx,
+		w:       c,
+		slot:    slot,
+		cfg:     cfg,
+		lim:     slot.getSpeedLimiter(cfg.SpeedLimitKbps),
+		inbound: false,
+	}
 	_ = resp.Write(cw)
 }
 
@@ -421,54 +470,92 @@ func checkProxyBasicAuth(headerVal, expectedUser, expectedPass string) bool {
 	return constantTimeEqual(u, expectedUser) && constantTimeEqual(p, expectedPass)
 }
 
+var errQuotaExceeded = errors.New("proxy bandwidth quota exceeded")
+
 type countingWriter struct {
+	ctx     context.Context
 	w       io.Writer
 	slot    *portSlot
+	cfg     *portConfig
+	lim     *rate.Limiter
 	inbound bool
 }
 
 func (c *countingWriter) Write(p []byte) (int, error) {
-	n, err := c.w.Write(p)
-	if n > 0 {
-		if c.inbound {
-			c.slot.bytesIn.Add(int64(n))
-		} else {
-			c.slot.bytesOut.Add(int64(n))
-		}
-		c.slot.dirty.Store(true)
+	if c.cfg != nil && c.slot.quotaExceeded(c.cfg) {
+		return 0, errQuotaExceeded
 	}
-	return n, err
+	written := 0
+	for written < len(p) {
+		chunk := p[written:]
+		if c.lim != nil {
+			b := c.lim.Burst()
+			if b > 0 && len(chunk) > b {
+				chunk = chunk[:b]
+			}
+			if err := c.lim.WaitN(c.ctx, len(chunk)); err != nil {
+				return written, err
+			}
+		}
+		n, err := c.w.Write(chunk)
+		if n > 0 {
+			written += n
+			if c.inbound {
+				c.slot.bytesIn.Add(int64(n))
+			} else {
+				c.slot.bytesOut.Add(int64(n))
+			}
+			c.slot.dirty.Store(true)
+			if c.cfg != nil && c.slot.quotaExceeded(c.cfg) {
+				return written, errQuotaExceeded
+			}
+		}
+		if err != nil {
+			return written, err
+		}
+	}
+	return written, nil
 }
 
-// relayBidirectional copies traffic in both directions with idle timeout and TCP half-close.
-func (e *Engine) relayBidirectional(slot *portSlot, client *bufConn, upstream net.Conn) {
+// relayBidirectional copies traffic in both directions with idle timeout, optional per-port speed/quota enforcement, and TCP half-close.
+func (e *Engine) relayBidirectional(ctx context.Context, slot *portSlot, cfg *portConfig, pair *trackedPair, client *bufConn, upstream net.Conn) {
+	lim := slot.getSpeedLimiter(cfg.SpeedLimitKbps)
+	useLimitedCopy := lim != nil || cfg.BandwidthLimitBytes > 0
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 
 	copySide := func(dst, src net.Conn, isClientToUpstream bool) {
 		defer wg.Done()
-		var n int64
-		if e.zeroCopy {
-			// Allows Linux splice(2) via TCPConn.ReadFrom when buffers are drained
-			var r io.Reader = src
-			if bc, ok := src.(*bufConn); ok && bc.br.Buffered() == 0 {
-				r = bc.Conn
+		if useLimitedCopy {
+			if exceeded := e.copyWithLimits(ctx, slot, cfg, dst, src, isClientToUpstream, lim); exceeded {
+				pair.CloseAll()
+				return
 			}
-			var w io.Writer = dst
-			if bc, ok := dst.(*bufConn); ok {
-				w = bc.Conn
-			}
-			n, _ = io.Copy(w, r)
 		} else {
-			n = e.copyWithIdleTimeout(dst, src)
-		}
-		if n > 0 {
-			if isClientToUpstream {
-				slot.bytesIn.Add(n)
+			var n int64
+			if e.zeroCopy {
+				// Allows Linux splice(2) via TCPConn.ReadFrom when buffers are drained
+				var r io.Reader = src
+				if bc, ok := src.(*bufConn); ok && bc.br.Buffered() == 0 {
+					r = bc.Conn
+				}
+				var w io.Writer = dst
+				if bc, ok := dst.(*bufConn); ok {
+					w = bc.Conn
+				}
+				n, _ = io.Copy(w, r)
 			} else {
-				slot.bytesOut.Add(n)
+				n = e.copyWithIdleTimeout(dst, src)
 			}
-			slot.dirty.Store(true)
+			if n > 0 {
+				if isClientToUpstream {
+					slot.bytesIn.Add(n)
+				} else {
+					slot.bytesOut.Add(n)
+				}
+				slot.dirty.Store(true)
+			}
 		}
 		// Half-close write side cleanly so the peer finishes flushing
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
@@ -481,6 +568,67 @@ func (e *Engine) relayBidirectional(slot *portSlot, client *bufConn, upstream ne
 	go copySide(upstream, client, true)
 	go copySide(client, upstream, false)
 	wg.Wait()
+}
+
+// copyWithLimits relays traffic with real-time per-port bandwidth quota cutoff and shared Token Bucket speed limiting.
+func (e *Engine) copyWithLimits(ctx context.Context, slot *portSlot, cfg *portConfig, dst, src net.Conn, isClientToUpstream bool, lim *rate.Limiter) bool {
+	bufPtr := relayBufPool.Get().(*[]byte)
+	defer relayBufPool.Put(bufPtr)
+	buf := *bufPtr
+	if lim != nil {
+		if b := lim.Burst(); b > 0 && b < len(buf) {
+			buf = buf[:b]
+		}
+	}
+
+	idle := e.idleTimeout
+	for {
+		curCfg := slot.cfg.Load()
+		if curCfg == nil || !curCfg.Enabled || curCfg.isExpired(time.Now().UTC()) || slot.quotaExceeded(curCfg) {
+			return true
+		}
+		if idle > 0 {
+			_ = src.SetReadDeadline(time.Now().Add(idle))
+		}
+		nr, rErr := src.Read(buf)
+		if nr > 0 {
+			if curLim := slot.getSpeedLimiter(curCfg.SpeedLimitKbps); curLim != nil {
+				rem := nr
+				for rem > 0 {
+					take := rem
+					if b := curLim.Burst(); b > 0 && take > b {
+						take = b
+					}
+					if err := curLim.WaitN(ctx, take); err != nil {
+						return false
+					}
+					rem -= take
+				}
+			}
+			if idle > 0 {
+				_ = dst.SetWriteDeadline(time.Now().Add(idle))
+			}
+			nw, wErr := dst.Write(buf[:nr])
+			if nw > 0 {
+				if isClientToUpstream {
+					slot.bytesIn.Add(int64(nw))
+				} else {
+					slot.bytesOut.Add(int64(nw))
+				}
+				slot.lastActivityUnix.Store(time.Now().Unix())
+				slot.dirty.Store(true)
+				if slot.quotaExceeded(curCfg) {
+					return true
+				}
+			}
+			if wErr != nil || nw != nr {
+				return false
+			}
+		}
+		if rErr != nil {
+			return false
+		}
+	}
 }
 
 func (e *Engine) copyWithIdleTimeout(dst, src net.Conn) int64 {

@@ -26,6 +26,7 @@ import (
 
 	"v6node/internal/auth"
 	"v6node/internal/db"
+	"v6node/internal/logbuf"
 	"v6node/internal/model"
 	"v6node/internal/netmgr"
 	"v6node/internal/proxyengine"
@@ -100,6 +101,7 @@ type autoSlotFlight struct {
 type ExitService struct {
 	cfg           ExitConfig
 	logger        *slog.Logger
+	logBuf        *logbuf.RingBuffer
 	repo          *db.NodeRepo
 	driverMu      sync.RWMutex
 	driver        netmgr.NetDriver
@@ -177,9 +179,12 @@ func NewExitService(ctx context.Context, cfg ExitConfig) (*ExitService, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+	wrappedLogger, logBuf := logbuf.WrapLogger(cfg.Logger, logbuf.DefaultCapacity)
+	cfg.Logger = wrappedLogger
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create exit data dir: %w", err)
 	}
+	logBuf.PreloadTail(filepath.Join(cfg.DataDir, "exit-agent.log"), 200)
 
 	repo, err := db.OpenNodeRepo(filepath.Join(cfg.DataDir, "exit.db"))
 	if err != nil {
@@ -234,6 +239,7 @@ func NewExitService(ctx context.Context, cfg ExitConfig) (*ExitService, error) {
 	s := &ExitService{
 		cfg:              cfg,
 		logger:           cfg.Logger,
+		logBuf:           logBuf,
 		repo:             repo,
 		driver:           drv,
 		canManageIPv6:    canManage,
@@ -284,6 +290,9 @@ func NewExitService(ctx context.Context, cfg ExitConfig) (*ExitService, error) {
 
 // LocalToken returns the loopback Tray control token persisted in DataDir/local.token.
 func (s *ExitService) LocalToken() string { return s.localToken }
+
+// LogBuffer returns the in-memory redacted live log buffer.
+func (s *ExitService) LogBuffer() *logbuf.RingBuffer { return s.logBuf }
 
 // Driver returns the underlying NetDriver (useful for tests, e.g. SimulateSubnetChange).
 func (s *ExitService) Driver() netmgr.NetDriver {
@@ -2155,6 +2164,9 @@ func (s *ExitService) HubRPCHandler() http.Handler {
 
 	mux.HandleFunc("GET /agent/v1/status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.Status(r.Context()))
+	})
+	mux.HandleFunc("GET /agent/v1/live-logs", func(w http.ResponseWriter, r *http.Request) {
+		writeLiveLogsResponse(w, r, s.logBuf)
 	})
 	mux.HandleFunc("GET /agent/v1/exit/tray-status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.TrayStatus(r.Context()))

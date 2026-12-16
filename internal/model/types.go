@@ -127,6 +127,20 @@ const (
 	ProtoMixed  = "mixed"
 )
 
+// Per-proxy authentication & IP whitelist modes (Plan 013).
+const (
+	AuthModeUserPass         = "userpass"           // default: any source IP, requires username:password
+	AuthModeWhitelistOnly    = "whitelist_only"     // only whitelisted IPs/CIDRs allowed, no user:pass required
+	AuthModeWhitelistAndPass = "whitelist_and_pass" // only whitelisted IPs/CIDRs allowed AND user:pass required
+	AuthModeWhitelistOrPass  = "whitelist_or_pass"  // whitelisted IPs bypass auth; other IPs allowed with user:pass
+)
+
+// Automated disable reasons when a proxy hits expiry or bandwidth quota (Plan 013).
+const (
+	DisableReasonExpired       = "expired"
+	DisableReasonQuotaExceeded = "quota_exceeded"
+)
+
 // Egress IP families.
 const (
 	FamilyIPv6 = "ipv6"
@@ -214,9 +228,16 @@ type Proxy struct {
 	RelayPoolScope    string     `json:"relay_pool_scope,omitempty"`    // explicit | all_attached | tag
 	RelayExitPool     []string   `json:"relay_exit_pool,omitempty"`     // ordered backup/pool exit node IDs
 	RelayTagFilter    []string   `json:"relay_tag_filter,omitempty"`    // exit tags when relay_pool_scope == tag
-	RelayFailbackMode string     `json:"relay_failback_mode,omitempty"` // auto | sticky
-	RelayRotateMode   string     `json:"relay_rotate_mode,omitempty"`   // ipv6_then_exit | switch_exit | same_exit_only
-	LastRotatedAt     *time.Time `json:"last_rotated_at,omitempty"`
+	RelayFailbackMode   string     `json:"relay_failback_mode,omitempty"` // auto | sticky
+	RelayRotateMode     string     `json:"relay_rotate_mode,omitempty"`   // ipv6_then_exit | switch_exit | same_exit_only
+	ExpiresAt           *time.Time `json:"expires_at,omitempty"`
+	BandwidthLimitBytes int64      `json:"bandwidth_limit_bytes,omitempty"` // 0 = unlimited
+	BandwidthUsedBytes  int64      `json:"bandwidth_used_bytes,omitempty"`  // persisted total (in + out) across restarts
+	SpeedLimitKbps      int        `json:"speed_limit_kbps,omitempty"`      // 0 = unlimited (1 Mbps = 1000 Kbps)
+	IPWhitelist         []string   `json:"ip_whitelist,omitempty"`          // allowed client IPs/CIDRs
+	AuthMode            string     `json:"auth_mode,omitempty"`             // userpass | whitelist_only | whitelist_and_pass | whitelist_or_pass
+	DisableReason       string     `json:"disable_reason,omitempty"`        // "" | expired | quota_exceeded
+	LastRotatedAt       *time.Time `json:"last_rotated_at,omitempty"`
 	CreatedAt     time.Time  `json:"created_at"`
 	UpdatedAt     time.Time  `json:"updated_at"`
 }
@@ -263,9 +284,10 @@ type ProxyStats struct {
 	Port        int        `json:"port"`
 	ActiveConns int64      `json:"active_conns"`
 	TotalConns  int64      `json:"total_conns"`
-	BytesIn     int64      `json:"bytes_in"`
-	BytesOut    int64      `json:"bytes_out"`
-	VPNState         string     `json:"vpn_state,omitempty"`
+	BytesIn            int64      `json:"bytes_in"`
+	BytesOut           int64      `json:"bytes_out"`
+	BandwidthUsedBytes int64      `json:"bandwidth_used_bytes,omitempty"`
+	VPNState           string     `json:"vpn_state,omitempty"`
 	RelayState       string     `json:"relay_state,omitempty"`
 	RelayTransport   string     `json:"relay_transport,omitempty"`
 	ActiveExitNodeID string     `json:"active_exit_node_id,omitempty"`
@@ -360,48 +382,77 @@ type CreateProxyRequest struct {
 	IPv6Mode      string `json:"ipv6_mode,omitempty"`     // random (default) | sequential
 	IPv4Fallback  *bool  `json:"ipv4_fallback,omitempty"`
 	SharedBase    bool   `json:"shared_base,omitempty"`
-	AutoRotateMin int    `json:"auto_rotate_min,omitempty"`
-	Note          string `json:"note,omitempty"`
+	AutoRotateMin       int        `json:"auto_rotate_min,omitempty"`
+	Note                string     `json:"note,omitempty"`
+	ExpiresAt           *time.Time `json:"expires_at,omitempty"`
+	BandwidthLimitBytes int64      `json:"bandwidth_limit_bytes,omitempty"`
+	SpeedLimitKbps      int        `json:"speed_limit_kbps,omitempty"`
+	IPWhitelist         []string   `json:"ip_whitelist,omitempty"`
+	AuthMode            string     `json:"auth_mode,omitempty"`
 }
 
 // BulkCreateRequest creates N proxies atomically on a Node.
 type BulkCreateRequest struct {
-	Count          int    `json:"count"`
-	StartPort      int    `json:"start_port,omitempty"`
-	Protocol       string `json:"protocol,omitempty"`
-	UsernamePrefix string `json:"username_prefix,omitempty"`
-	SamePassword   string `json:"same_password,omitempty"`
-	RandomPassword bool   `json:"random_password,omitempty"`
-	ReuseCreds     bool   `json:"reuse_creds,omitempty"`
-	IPv6Mode       string `json:"ipv6_mode,omitempty"` // random | sequential
-	EgressMode     string `json:"egress_mode,omitempty"` // "64" | "6" | "4" | "46"
-	IPv4Fallback   *bool  `json:"ipv4_fallback,omitempty"`
-	AutoRotateMin  int    `json:"auto_rotate_min,omitempty"`
-	IncludeIPv4    bool   `json:"include_ipv4,omitempty"` // if true, first port is IPv4 egress
-	Async          bool   `json:"async,omitempty"`
+	Count               int        `json:"count"`
+	StartPort           int        `json:"start_port,omitempty"`
+	Protocol            string     `json:"protocol,omitempty"`
+	UsernamePrefix      string     `json:"username_prefix,omitempty"`
+	SamePassword        string     `json:"same_password,omitempty"`
+	RandomPassword      bool       `json:"random_password,omitempty"`
+	ReuseCreds          bool       `json:"reuse_creds,omitempty"`
+	IPv6Mode            string     `json:"ipv6_mode,omitempty"`   // random | sequential
+	EgressMode          string     `json:"egress_mode,omitempty"` // "64" | "6" | "4" | "46"
+	IPv4Fallback        *bool      `json:"ipv4_fallback,omitempty"`
+	AutoRotateMin       int        `json:"auto_rotate_min,omitempty"`
+	IncludeIPv4         bool       `json:"include_ipv4,omitempty"` // if true, first port is IPv4 egress
+	ExpiresAt           *time.Time `json:"expires_at,omitempty"`
+	BandwidthLimitBytes int64      `json:"bandwidth_limit_bytes,omitempty"`
+	SpeedLimitKbps      int        `json:"speed_limit_kbps,omitempty"`
+	IPWhitelist         []string   `json:"ip_whitelist,omitempty"`
+	AuthMode            string     `json:"auth_mode,omitempty"`
+	Async               bool       `json:"async,omitempty"`
 }
 
 // EditProxyRequest updates mutable proxy settings.
 type EditProxyRequest struct {
-	Protocol       *string  `json:"protocol,omitempty"`
-	Username       *string  `json:"username,omitempty"`
-	Password       *string  `json:"password,omitempty"`
-	EgressMode     *string  `json:"egress_mode,omitempty"` // "64" | "6" | "4" | "46"
-	IPv4Fallback   *bool    `json:"ipv4_fallback,omitempty"`
-	Enabled           *bool    `json:"enabled,omitempty"`
-	AutoRotateMin     *int     `json:"auto_rotate_min,omitempty"`
-	IdleDisconnectMin *int     `json:"idle_disconnect_min,omitempty"`
-	Note              *string  `json:"note,omitempty"`
-	VPNLocation       *string  `json:"vpn_location,omitempty"`
-	VPNRotateScope    *string   `json:"vpn_rotate_scope,omitempty"`
-	VPNRotatePool     []string  `json:"vpn_rotate_pool,omitempty"`
-	RelayExitNodeID   *string   `json:"relay_exit_node_id,omitempty"`
-	RelayStrategy     *string   `json:"relay_strategy,omitempty"`
-	RelayPoolScope    *string   `json:"relay_pool_scope,omitempty"`
-	RelayExitPool     *[]string `json:"relay_exit_pool,omitempty"`
-	RelayTagFilter    *[]string `json:"relay_tag_filter,omitempty"`
-	RelayFailbackMode *string   `json:"relay_failback_mode,omitempty"`
-	RelayRotateMode   *string   `json:"relay_rotate_mode,omitempty"`
+	Protocol            *string    `json:"protocol,omitempty"`
+	Username            *string    `json:"username,omitempty"`
+	Password            *string    `json:"password,omitempty"`
+	EgressMode          *string    `json:"egress_mode,omitempty"` // "64" | "6" | "4" | "46"
+	IPv4Fallback        *bool      `json:"ipv4_fallback,omitempty"`
+	Enabled             *bool      `json:"enabled,omitempty"`
+	AutoRotateMin       *int       `json:"auto_rotate_min,omitempty"`
+	IdleDisconnectMin   *int       `json:"idle_disconnect_min,omitempty"`
+	Note                *string    `json:"note,omitempty"`
+	VPNLocation         *string    `json:"vpn_location,omitempty"`
+	VPNRotateScope      *string    `json:"vpn_rotate_scope,omitempty"`
+	VPNRotatePool       []string   `json:"vpn_rotate_pool,omitempty"`
+	RelayExitNodeID     *string    `json:"relay_exit_node_id,omitempty"`
+	RelayStrategy       *string    `json:"relay_strategy,omitempty"`
+	RelayPoolScope      *string    `json:"relay_pool_scope,omitempty"`
+	RelayExitPool       *[]string  `json:"relay_exit_pool,omitempty"`
+	RelayTagFilter      *[]string  `json:"relay_tag_filter,omitempty"`
+	RelayFailbackMode   *string    `json:"relay_failback_mode,omitempty"`
+	RelayRotateMode     *string    `json:"relay_rotate_mode,omitempty"`
+	ExpiresAt           *time.Time `json:"expires_at,omitempty"`
+	ClearExpiresAt      bool       `json:"clear_expires_at,omitempty"`
+	BandwidthLimitBytes *int64     `json:"bandwidth_limit_bytes,omitempty"`
+	ResetBandwidthUsed  bool       `json:"reset_bandwidth_used,omitempty"`
+	SpeedLimitKbps      *int       `json:"speed_limit_kbps,omitempty"`
+	IPWhitelist         *[]string  `json:"ip_whitelist,omitempty"`
+	AuthMode            *string    `json:"auth_mode,omitempty"`
+}
+
+// BulkProxyQuotaRequest updates expiry, bandwidth quota, speed limit, and/or IP whitelist across multiple ports at once.
+type BulkProxyQuotaRequest struct {
+	Ports               []int      `json:"ports"`
+	ExpiresAt           *time.Time `json:"expires_at,omitempty"`
+	ClearExpiresAt      bool       `json:"clear_expires_at,omitempty"`
+	BandwidthLimitBytes *int64     `json:"bandwidth_limit_bytes,omitempty"`
+	ResetBandwidthUsed  bool       `json:"reset_bandwidth_used,omitempty"`
+	SpeedLimitKbps      *int       `json:"speed_limit_kbps,omitempty"`
+	IPWhitelist         *[]string  `json:"ip_whitelist,omitempty"`
+	AuthMode            *string    `json:"auth_mode,omitempty"`
 }
 
 // BulkEgressModeRequest switches egress mode (-64, -6, -4, -46) for one or more ports.
@@ -729,10 +780,17 @@ type HubMirrorProxy struct {
 	LatencyMs     int64      `json:"latency_ms,omitempty"`
 	LastError     string     `json:"last_error,omitempty"`
 	RetryAt       *time.Time `json:"retry_at,omitempty"`
-	ActiveConns   int64      `json:"active_conns"`
-	BytesIn       int64      `json:"bytes_in"`
-	BytesOut      int64      `json:"bytes_out"`
-	HasRotateLink bool       `json:"has_rotate_link"`
+	ActiveConns         int64      `json:"active_conns"`
+	BytesIn             int64      `json:"bytes_in"`
+	BytesOut            int64      `json:"bytes_out"`
+	ExpiresAt           *time.Time `json:"expires_at,omitempty"`
+	BandwidthLimitBytes int64      `json:"bandwidth_limit_bytes,omitempty"`
+	BandwidthUsedBytes  int64      `json:"bandwidth_used_bytes,omitempty"`
+	SpeedLimitKbps      int        `json:"speed_limit_kbps,omitempty"`
+	IPWhitelist         []string   `json:"ip_whitelist,omitempty"`
+	AuthMode            string     `json:"auth_mode,omitempty"`
+	DisableReason       string     `json:"disable_reason,omitempty"`
+	HasRotateLink       bool       `json:"has_rotate_link"`
 	LastRotatedAt *time.Time `json:"last_rotated_at,omitempty"`
 	UpdatedAt     time.Time  `json:"updated_at"`
 }
@@ -851,9 +909,14 @@ type CreateVPNProxyRequest struct {
 	ServerIP          string   `json:"server_ip,omitempty"`
 	AutoRotateMin     *int     `json:"auto_rotate_min,omitempty"`
 	IdleDisconnectMin *int     `json:"idle_disconnect_min,omitempty"`
-	VPNRotateScope    string   `json:"vpn_rotate_scope,omitempty"`
-	VPNRotatePool  []string `json:"vpn_rotate_pool,omitempty"`
-	Note           string   `json:"note,omitempty"`
+	VPNRotateScope      string     `json:"vpn_rotate_scope,omitempty"`
+	VPNRotatePool       []string   `json:"vpn_rotate_pool,omitempty"`
+	Note                string     `json:"note,omitempty"`
+	ExpiresAt           *time.Time `json:"expires_at,omitempty"`
+	BandwidthLimitBytes int64      `json:"bandwidth_limit_bytes,omitempty"`
+	SpeedLimitKbps      int        `json:"speed_limit_kbps,omitempty"`
+	IPWhitelist         []string   `json:"ip_whitelist,omitempty"`
+	AuthMode            string     `json:"auth_mode,omitempty"`
 }
 
 // AsyncRotateResponse is returned with HTTP 202 when rotating VPN ports asynchronously (H3).
@@ -1036,32 +1099,42 @@ type CreateRelayProxyRequest struct {
 	RelayExitPool     []string `json:"relay_exit_pool,omitempty"`     // ordered backup/pool exit node IDs
 	RelayTagFilter    []string `json:"relay_tag_filter,omitempty"`    // exit tags when relay_pool_scope == tag
 	RelayFailbackMode string   `json:"relay_failback_mode,omitempty"` // auto | sticky
-	RelayRotateMode   string   `json:"relay_rotate_mode,omitempty"`   // ipv6_then_exit | switch_exit | same_exit_only
-	Note              string   `json:"note,omitempty"`
-	Async             bool     `json:"async,omitempty"`
+	RelayRotateMode     string     `json:"relay_rotate_mode,omitempty"` // ipv6_then_exit | switch_exit | same_exit_only
+	Note                string     `json:"note,omitempty"`
+	ExpiresAt           *time.Time `json:"expires_at,omitempty"`
+	BandwidthLimitBytes int64      `json:"bandwidth_limit_bytes,omitempty"`
+	SpeedLimitKbps      int        `json:"speed_limit_kbps,omitempty"`
+	IPWhitelist         []string   `json:"ip_whitelist,omitempty"`
+	AuthMode            string     `json:"auth_mode,omitempty"`
+	Async               bool       `json:"async,omitempty"`
 }
 
 // RelayProxyBindSpec is sent from Hub to Relay Node to bind public ports (>=1024) to Exit slots & routing strategies.
 type RelayProxyBindSpec struct {
-	Port              int      `json:"port,omitempty"`
-	Protocol          string   `json:"protocol"`
-	Username          string   `json:"username"`
-	Password          string   `json:"password"`
-	RelayExitNodeID   string   `json:"relay_exit_node_id"`
-	RelayExitSlotID   string   `json:"relay_exit_slot_id"`
-	RelayStrategy     string   `json:"relay_strategy,omitempty"`
-	RelayPoolScope    string   `json:"relay_pool_scope,omitempty"`
-	RelayExitPool     []string `json:"relay_exit_pool,omitempty"`
-	RelayTagFilter    []string `json:"relay_tag_filter,omitempty"`
-	RelayFailbackMode string   `json:"relay_failback_mode,omitempty"`
-	RelayRotateMode   string   `json:"relay_rotate_mode,omitempty"`
-	EgressIP          string   `json:"egress_ip"`
-	EgressFamily      string   `json:"egress_family"`
-	IPv4Fallback      bool     `json:"ipv4_fallback"`
-	SharedBase        bool     `json:"shared_base"`
-	AutoRotateMin     int      `json:"auto_rotate_min"`
-	Generation        int64    `json:"generation"`
-	Note              string   `json:"note,omitempty"`
+	Port                int        `json:"port,omitempty"`
+	Protocol            string     `json:"protocol"`
+	Username            string     `json:"username"`
+	Password            string     `json:"password"`
+	RelayExitNodeID     string     `json:"relay_exit_node_id"`
+	RelayExitSlotID     string     `json:"relay_exit_slot_id"`
+	RelayStrategy       string     `json:"relay_strategy,omitempty"`
+	RelayPoolScope      string     `json:"relay_pool_scope,omitempty"`
+	RelayExitPool       []string   `json:"relay_exit_pool,omitempty"`
+	RelayTagFilter      []string   `json:"relay_tag_filter,omitempty"`
+	RelayFailbackMode   string     `json:"relay_failback_mode,omitempty"`
+	RelayRotateMode     string     `json:"relay_rotate_mode,omitempty"`
+	EgressIP            string     `json:"egress_ip"`
+	EgressFamily        string     `json:"egress_family"`
+	IPv4Fallback        bool       `json:"ipv4_fallback"`
+	SharedBase          bool       `json:"shared_base"`
+	AutoRotateMin       int        `json:"auto_rotate_min"`
+	Generation          int64      `json:"generation"`
+	Note                string     `json:"note,omitempty"`
+	ExpiresAt           *time.Time `json:"expires_at,omitempty"`
+	BandwidthLimitBytes int64      `json:"bandwidth_limit_bytes,omitempty"`
+	SpeedLimitKbps      int        `json:"speed_limit_kbps,omitempty"`
+	IPWhitelist         []string   `json:"ip_whitelist,omitempty"`
+	AuthMode            string     `json:"auth_mode,omitempty"`
 }
 
 // RelaySwitchExitResult reports the outcome of switching a Relay port to the next online Exit Node in its pool.
@@ -1210,4 +1283,56 @@ type FleetUpdateStatus struct {
 	AutoUpdateIdleOnly     bool   `json:"auto_update_idle_only"`
 	OutdatedWindowsExits   int    `json:"outdated_windows_exits"`
 	OutdatedLinuxNodes     int    `json:"outdated_linux_nodes"`
+}
+
+// LiveLogEntry is a single redacted structured log line captured in a node or Hub ring buffer (Plan 013).
+type LiveLogEntry struct {
+	Seq   uint64    `json:"seq"`
+	Time  time.Time `json:"time"`
+	Level string    `json:"level"`
+	Msg   string    `json:"msg"`
+	Line  string    `json:"line"`
+}
+
+// LiveLogsResponse returns incremental log lines after since_seq for Live Log Viewer.
+type LiveLogsResponse struct {
+	Entries    []LiveLogEntry `json:"entries"`
+	NextSeq    uint64         `json:"next_seq"`
+	Dropped    uint64         `json:"dropped"`
+	BufferSize int            `json:"buffer_size"`
+}
+
+// BackupSettings configures scheduled Hub SQLite hot backups (local rotation, Telegram, S3/R2).
+type BackupSettings struct {
+	Enabled         bool   `json:"backup_enabled"`
+	IntervalHours   int    `json:"backup_interval_hours"`
+	RetentionCount  int    `json:"backup_retention_count"`
+	SendTelegram    bool   `json:"backup_send_telegram"`
+	EncryptExternal bool   `json:"backup_encrypt_external"`
+	S3Enabled       bool   `json:"backup_s3_enabled"`
+	S3Endpoint      string `json:"backup_s3_endpoint"`
+	S3Bucket        string `json:"backup_s3_bucket"`
+	S3Region        string `json:"backup_s3_region"`
+	S3Prefix        string `json:"backup_s3_prefix"`
+	S3HasAccessKey  bool   `json:"backup_s3_has_access_key"`
+	S3HasSecretKey  bool   `json:"backup_s3_has_secret_key"`
+}
+
+// BackupFileInfo describes a local backup archive stored in <DataDir>/backups/.
+type BackupFileInfo struct {
+	Filename  string    `json:"filename"`
+	SizeBytes int64     `json:"size_bytes"`
+	Encrypted bool      `json:"encrypted"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// BackupStatusResponse reports current backup history and last scheduled/manual run result.
+type BackupStatusResponse struct {
+	Settings    BackupSettings   `json:"settings"`
+	LastRunAt   *time.Time       `json:"last_run_at,omitempty"`
+	LastStatus  string           `json:"last_status,omitempty"` // ok | partial | failed
+	LastFile    string           `json:"last_file,omitempty"`
+	LastSize    int64            `json:"last_size,omitempty"`
+	LastError   string           `json:"last_error,omitempty"`
+	Files       []BackupFileInfo `json:"files"`
 }

@@ -27,6 +27,8 @@ import {
   Unlink,
   Undo2,
   ArrowUpCircle,
+  Terminal,
+  ShieldCheck,
 } from 'lucide-react';
 import { apiFetch, formatBytes } from '../api';
 import {
@@ -58,6 +60,15 @@ import {
 } from '../types';
 import { isOutdatedVer, normalizeVer } from '../semver';
 import { Toast } from './Toast';
+import { LiveLogModal } from './LiveLogModal';
+import {
+  CreatePolicyFields,
+  CreatePolicyState,
+  EMPTY_CREATE_POLICY,
+  ProxyPolicyBadges,
+  ProxyQuotaModal,
+  buildCreatePolicyPayload,
+} from './ProxyQuotaModal';
 import { JobProgressBanner } from './JobProgressBanner';
 import { VPNSourceForwardModal, formatForwardRemaining } from './VPNSourceForwardModal';
 import { ProxyCredentialsModal } from './ProxyCredentialsModal';
@@ -196,9 +207,17 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   const [editName, setEditName] = useState('');
   const [editTags, setEditTags] = useState('');
 
-  // Quick rotate link / restore / check / logs / credentials popups
+  // Quick rotate link / restore / check / logs / credentials / quota popups
   const [switchForwardPort, setSwitchForwardPort] = useState<HubMirrorProxy | null>(null);
   const [credEditPort, setCredEditPort] = useState<HubMirrorProxy | null>(null);
+  const [showLiveLogs, setShowLiveLogs] = useState(false);
+  const [createPolicy, setCreatePolicy] = useState<CreatePolicyState>(EMPTY_CREATE_POLICY);
+  const [quotaEditTarget, setQuotaEditTarget] = useState<{
+    nodeId: string;
+    nodeName: string;
+    proxy?: HubMirrorProxy;
+    bulkPorts?: number[];
+  } | null>(null);
   const [rotateLinkInfo, setRotateLinkInfo] = useState<{ port: number; url: string; post_url: string } | null>(null);
   const [restoreInfo, setRestoreInfo] = useState<{ restore_token: string; command: string } | null>(null);
   const [checkResult, setCheckResult] = useState<ProxyCheckResult | null>(null);
@@ -329,6 +348,11 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         return;
       }
     }
+    const pol = buildCreatePolicyPayload(createPolicy);
+    if (pol.error) {
+      notify('err', pol.error);
+      return;
+    }
     setBusy(true);
     try {
       await apiFetch(`/api/v1/nodes/${nodeId}/vpn/proxies`, {
@@ -343,6 +367,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
               password: vpnPass,
               auto_rotate_min: Number(vpnAutoRot),
               idle_disconnect_min: Number(vpnIdleDisc),
+              ...pol.payload,
             }
           : isLocalMW
           ? {
@@ -356,6 +381,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
               username: vpnUser.trim(),
               password: vpnPass,
               auto_rotate_min: Number(vpnAutoRot),
+              ...pol.payload,
             }
           : {
               lease_id: vpnLeaseId,
@@ -367,9 +393,11 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
               auto_rotate_min: Number(vpnAutoRot),
               idle_disconnect_min: Number(vpnIdleDisc),
               vpn_rotate_scope: vpnRotateScope,
+              ...pol.payload,
             },
       });
       setShowCreateVPN(false);
+      setCreatePolicy(EMPTY_CREATE_POLICY);
       notify(
         'ok',
         isAutoWarp
@@ -408,6 +436,11 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         return;
       }
     }
+    const pol = buildCreatePolicyPayload(createPolicy);
+    if (pol.error) {
+      notify('err', pol.error);
+      return;
+    }
     setBusy(true);
     try {
       const res = await apiFetch<Partial<AsyncJobResponse>>(`/api/v1/nodes/${nodeId}/proxies/bulk`, {
@@ -421,9 +454,11 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
           ipv6_mode: bulkMode,
           egress_mode: bulkEgressMode,
           auto_rotate_min: Number(bulkAutoRot),
+          ...pol.payload,
         },
       });
       setShowBulk(false);
+      setCreatePolicy(EMPTY_CREATE_POLICY);
       if (res?.accepted) {
         setJobRefreshKey((k) => k + 1);
         notify('ok', res.message || `Đã đưa yêu cầu tạo ${bulkCount} proxy vào hàng đợi xử lý nền!`);
@@ -551,6 +586,11 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         return;
       }
     }
+    const pol = buildCreatePolicyPayload(createPolicy);
+    if (pol.error) {
+      notify('err', pol.error);
+      return;
+    }
     setBusy(true);
     try {
       const primaryExitId = isExitKind ? node.id : relayPartnerId;
@@ -575,12 +615,14 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         relay_tag_filter: isMultiExit && relayPoolScope === 'tag' ? parsedTags : [],
         relay_failback_mode: relayFailbackMode,
         relay_rotate_mode: relayRotateMode,
+        ...pol.payload,
       };
       const res = await apiFetch<Partial<AsyncJobResponse>>(`/api/v1/nodes/${nodeId}/relay/proxies`, {
         method: 'POST',
         body,
       });
       setShowCreateRelay(false);
+      setCreatePolicy(EMPTY_CREATE_POLICY);
       if (res?.accepted) {
         setJobRefreshKey((k) => k + 1);
         notify('ok', res.message || `Đã đưa yêu cầu tạo ${relayCount} Relay Proxy vào hàng đợi xử lý theo từng đợt!`);
@@ -1560,6 +1602,14 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={() => setShowLiveLogs(true)}
+            disabled={!node.online}
+            title="Xem nhật ký trực tiếp (Live Log) từ Node qua tunnel"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 px-3 py-2 text-xs text-emerald-300 cursor-pointer"
+          >
+            <Terminal className="h-3.5 w-3.5" /> Xem Log
+          </button>
           {!isExit && (
             <button
               onClick={() => void handleSync()}
@@ -2255,6 +2305,21 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                   <option value="46">-46 (IPv4 → IPv6)</option>
                 </select>
               )}
+              {!isExit && (
+                <button
+                  onClick={() =>
+                    setQuotaEditTarget({
+                      nodeId: node.id,
+                      nodeName: node.name,
+                      bulkPorts: selectedProxyList.map((p) => p.port),
+                    })
+                  }
+                  disabled={!node.online || busy}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-40 px-3 py-2 text-xs font-semibold text-emerald-200 cursor-pointer"
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" /> Hạn mức &amp; WL ({selectedKeys.length})
+                </button>
+              )}
               <button
                 onClick={() => void handleDeleteProxies(selectedProxyList)}
                 disabled={(!node.online && !isExit) || busy}
@@ -2519,7 +2584,10 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                       )}
                     </td>
                     <td className="px-3 py-2.5 text-slate-300">
-                      {p.active_conns} conn · ↓{formatBytes(p.bytes_out)} ↑{formatBytes(p.bytes_in)}
+                      <div>
+                        {p.active_conns} conn · ↓{formatBytes(p.bytes_out)} ↑{formatBytes(p.bytes_in)}
+                      </div>
+                      <ProxyPolicyBadges proxy={p} />
                     </td>
                     <td className="px-3 py-2.5 text-right space-x-1.5 whitespace-nowrap">
                       <span className="relative inline-block">
@@ -2550,6 +2618,28 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                           <ArrowLeftRight className="h-3.5 w-3.5" />
                         </button>
                       )}
+                      <button
+                        onClick={() =>
+                          setQuotaEditTarget({
+                            nodeId: p.node_id || nodeId,
+                            nodeName: p.node_name || node.name,
+                            proxy: p,
+                          })
+                        }
+                        disabled={!rowOwnerOnline || busy}
+                        title="Cài đặt Hạn sử dụng, Dung lượng (GB), Tốc độ (Mbps) & IP Whitelist"
+                        className={`rounded border p-1.5 disabled:opacity-40 cursor-pointer ${
+                          p.expires_at ||
+                          (p.bandwidth_limit_bytes || 0) > 0 ||
+                          (p.speed_limit_kbps || 0) > 0 ||
+                          (p.ip_whitelist?.length || 0) > 0 ||
+                          (p.auth_mode && p.auth_mode !== 'userpass')
+                            ? 'border-emerald-500/60 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300'
+                            : 'border-slate-700 bg-slate-900 hover:bg-slate-800 text-emerald-300'
+                        }`}
+                      >
+                        <ShieldCheck className="h-3.5 w-3.5" />
+                      </button>
                       <button
                         onClick={() => void openPortSettings(p)}
                         disabled={!rowOwnerOnline || busy}
@@ -3047,6 +3137,8 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                   </label>
                 </div>
 
+                <CreatePolicyFields value={createPolicy} onChange={setCreatePolicy} />
+
                 <div className="flex justify-end gap-2 pt-2">
                   <button
                     type="button"
@@ -3174,6 +3266,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                 />
               </div>
+              <CreatePolicyFields value={createPolicy} onChange={setCreatePolicy} />
               <div className="flex justify-end gap-2 pt-3">
                 <button
                   type="button"
@@ -3468,6 +3561,8 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                     </div>
                   )}
                 </div>
+
+                <CreatePolicyFields value={createPolicy} onChange={setCreatePolicy} />
 
                 <div className="text-[11px] text-slate-400 bg-slate-950/60 border border-slate-800 rounded-lg p-2.5">
                   Lưu ý v1: Proxy VPN hỗ trợ <strong>TCP-only</strong> (HTTP/HTTPS &amp; SOCKS5 CONNECT) và tự chống rò DNS (ATYP=0x03) + Kill-Switch tuyệt đối.
@@ -4189,6 +4284,33 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
           onClose={() => setCredEditPort(null)}
           onSaved={(text) => {
             setCredEditPort(null);
+            notify('ok', text);
+            void loadAll();
+          }}
+        />
+      )}
+
+      {/* Node Live Log Viewer Modal (Plan 013) */}
+      {showLiveLogs && (
+        <LiveLogModal
+          title={`Nhật ký trực tiếp — ${node.name}`}
+          subtitle={`ID: ${node.id} · ${node.node_kind || 'ipv6'} · tự động làm mới mỗi 2 giây qua tunnel`}
+          endpoint={`/api/v1/nodes/${node.id}/live-logs`}
+          onClose={() => setShowLiveLogs(false)}
+        />
+      )}
+
+      {/* Per-Proxy & Bulk Quota / Speed Limit / IP Whitelist Modal (Plan 013) */}
+      {quotaEditTarget && (
+        <ProxyQuotaModal
+          nodeId={quotaEditTarget.nodeId}
+          nodeName={quotaEditTarget.nodeName}
+          proxy={quotaEditTarget.proxy}
+          bulkPorts={quotaEditTarget.bulkPorts}
+          onClose={() => setQuotaEditTarget(null)}
+          onSaved={(text) => {
+            setQuotaEditTarget(null);
+            setSelectedKeys([]);
             notify('ok', text);
             void loadAll();
           }}

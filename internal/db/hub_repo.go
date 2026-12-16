@@ -323,6 +323,13 @@ func OpenHubRepo(path string, cipher *auth.CipherBox) (*HubRepo, error) {
 		{"relay_failback_mode", "TEXT NOT NULL DEFAULT ''"},
 		{"relay_rotate_mode", "TEXT NOT NULL DEFAULT ''"},
 		{"forward_json", "TEXT NOT NULL DEFAULT ''"},
+		{"expires_at", "TEXT"},
+		{"bandwidth_limit_bytes", "INTEGER NOT NULL DEFAULT 0"},
+		{"bandwidth_used_bytes", "INTEGER NOT NULL DEFAULT 0"},
+		{"speed_limit_kbps", "INTEGER NOT NULL DEFAULT 0"},
+		{"ip_whitelist_json", "TEXT NOT NULL DEFAULT ''"},
+		{"auth_mode", "TEXT NOT NULL DEFAULT 'userpass'"},
+		{"disable_reason", "TEXT NOT NULL DEFAULT ''"},
 	}
 	if err := EnsureColumns(sqldb, "hub_node_proxies", proxyCols); err != nil {
 		_ = sqldb.Close()
@@ -1168,6 +1175,17 @@ func (r *HubRepo) ApplyOutboxEvents(ctx context.Context, nodeID, dbEpoch string,
 					forwardJSON = string(b)
 				}
 			}
+			var expiresAt any
+			if p.ExpiresAt != nil && !p.ExpiresAt.IsZero() {
+				expiresAt = p.ExpiresAt.UTC().Format(time.RFC3339Nano)
+			}
+			wlJSON := ""
+			if len(p.IPWhitelist) > 0 {
+				if b, merr := json.Marshal(p.IPWhitelist); merr == nil {
+					wlJSON = string(b)
+				}
+			}
+			authMode := model.NormalizeAuthMode(p.AuthMode)
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO hub_node_proxies(
 					node_id, port, backend, protocol, username, password_enc, egress_ip, egress_family,
@@ -1177,8 +1195,10 @@ func (r *HubRepo) ApplyOutboxEvents(ctx context.Context, nodeID, dbEpoch string,
 					relay_exit_node_id, relay_exit_slot_id,
 					relay_strategy, relay_pool_scope, relay_exit_pool_json, relay_tag_filter_json,
 					relay_failback_mode, relay_rotate_mode,
+					expires_at, bandwidth_limit_bytes, bandwidth_used_bytes, speed_limit_kbps,
+					ip_whitelist_json, auth_mode, disable_reason,
 					last_rotated_at, updated_at
-				) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT(node_id, port) DO UPDATE SET
 					backend=excluded.backend,
 					protocol=excluded.protocol,
@@ -1208,6 +1228,13 @@ func (r *HubRepo) ApplyOutboxEvents(ctx context.Context, nodeID, dbEpoch string,
 					relay_tag_filter_json=excluded.relay_tag_filter_json,
 					relay_failback_mode=excluded.relay_failback_mode,
 					relay_rotate_mode=excluded.relay_rotate_mode,
+					expires_at=excluded.expires_at,
+					bandwidth_limit_bytes=excluded.bandwidth_limit_bytes,
+					bandwidth_used_bytes=excluded.bandwidth_used_bytes,
+					speed_limit_kbps=excluded.speed_limit_kbps,
+					ip_whitelist_json=excluded.ip_whitelist_json,
+					auth_mode=excluded.auth_mode,
+					disable_reason=excluded.disable_reason,
 					last_rotated_at=excluded.last_rotated_at,
 					updated_at=excluded.updated_at
 			`, nodeID, p.Port, backend, p.Protocol, p.Username, encPass, p.EgressIP, p.EgressFamily,
@@ -1218,6 +1245,8 @@ func (r *HubRepo) ApplyOutboxEvents(ctx context.Context, nodeID, dbEpoch string,
 				p.RelayExitNodeID, p.RelayExitSlotID,
 				p.RelayStrategy, p.RelayPoolScope, relayPoolJSON, relayTagJSON,
 				p.RelayFailbackMode, p.RelayRotateMode,
+				expiresAt, p.BandwidthLimitBytes, p.BandwidthUsedBytes, p.SpeedLimitKbps,
+				wlJSON, authMode, p.DisableReason,
 				lastRot,
 				time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 				return lastRev, err
@@ -1315,6 +1344,17 @@ func (r *HubRepo) InsertSnapshotStaging(ctx context.Context, syncID, nodeID stri
 				forwardJSON = string(b)
 			}
 		}
+		var expiresAt any
+		if p.ExpiresAt != nil && !p.ExpiresAt.IsZero() {
+			expiresAt = p.ExpiresAt.UTC().Format(time.RFC3339Nano)
+		}
+		wlJSON := ""
+		if len(p.IPWhitelist) > 0 {
+			if b, merr := json.Marshal(p.IPWhitelist); merr == nil {
+				wlJSON = string(b)
+			}
+		}
+		authMode := model.NormalizeAuthMode(p.AuthMode)
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO hub_node_proxies_staging(
 				sync_id, node_id, port, backend, protocol, username, password_enc, egress_ip, egress_family,
@@ -1324,8 +1364,10 @@ func (r *HubRepo) InsertSnapshotStaging(ctx context.Context, syncID, nodeID stri
 				relay_exit_node_id, relay_exit_slot_id,
 				relay_strategy, relay_pool_scope, relay_exit_pool_json, relay_tag_filter_json,
 				relay_failback_mode, relay_rotate_mode,
+				expires_at, bandwidth_limit_bytes, bandwidth_used_bytes, speed_limit_kbps,
+				ip_whitelist_json, auth_mode, disable_reason,
 				last_rotated_at, updated_at
-			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(sync_id, node_id, port) DO UPDATE SET
 				backend=excluded.backend, protocol=excluded.protocol, username=excluded.username, password_enc=excluded.password_enc,
 				egress_ip=excluded.egress_ip, egress_family=excluded.egress_family,
@@ -1341,6 +1383,10 @@ func (r *HubRepo) InsertSnapshotStaging(ctx context.Context, syncID, nodeID stri
 				relay_strategy=excluded.relay_strategy, relay_pool_scope=excluded.relay_pool_scope,
 				relay_exit_pool_json=excluded.relay_exit_pool_json, relay_tag_filter_json=excluded.relay_tag_filter_json,
 				relay_failback_mode=excluded.relay_failback_mode, relay_rotate_mode=excluded.relay_rotate_mode,
+				expires_at=excluded.expires_at, bandwidth_limit_bytes=excluded.bandwidth_limit_bytes,
+				bandwidth_used_bytes=excluded.bandwidth_used_bytes, speed_limit_kbps=excluded.speed_limit_kbps,
+				ip_whitelist_json=excluded.ip_whitelist_json, auth_mode=excluded.auth_mode,
+				disable_reason=excluded.disable_reason,
 				last_rotated_at=excluded.last_rotated_at, updated_at=excluded.updated_at
 		`, syncID, nodeID, p.Port, backend, p.Protocol, p.Username, encPass, p.EgressIP, p.EgressFamily,
 			boolInt(p.IPv4Fallback), boolInt(p.SharedBase), boolInt(p.Enabled),
@@ -1350,6 +1396,8 @@ func (r *HubRepo) InsertSnapshotStaging(ctx context.Context, syncID, nodeID stri
 			p.RelayExitNodeID, p.RelayExitSlotID,
 			p.RelayStrategy, p.RelayPoolScope, relayPoolJSON, relayTagJSON,
 			p.RelayFailbackMode, p.RelayRotateMode,
+			expiresAt, p.BandwidthLimitBytes, p.BandwidthUsedBytes, p.SpeedLimitKbps,
+			wlJSON, authMode, p.DisableReason,
 			lastRot, now); err != nil {
 			return err
 		}
@@ -1377,6 +1425,8 @@ func (r *HubRepo) CommitSnapshotStaging(ctx context.Context, syncID, nodeID, dbE
 			relay_exit_node_id, relay_exit_slot_id,
 			relay_strategy, relay_pool_scope, relay_exit_pool_json, relay_tag_filter_json,
 			relay_failback_mode, relay_rotate_mode,
+			expires_at, bandwidth_limit_bytes, bandwidth_used_bytes, speed_limit_kbps,
+			ip_whitelist_json, auth_mode, disable_reason,
 			last_rotated_at, updated_at
 		)
 		SELECT node_id, port, backend, protocol, username, password_enc, egress_ip, egress_family,
@@ -1386,6 +1436,8 @@ func (r *HubRepo) CommitSnapshotStaging(ctx context.Context, syncID, nodeID, dbE
 		       relay_exit_node_id, relay_exit_slot_id,
 		       relay_strategy, relay_pool_scope, relay_exit_pool_json, relay_tag_filter_json,
 		       relay_failback_mode, relay_rotate_mode,
+		       expires_at, bandwidth_limit_bytes, bandwidth_used_bytes, speed_limit_kbps,
+		       ip_whitelist_json, auth_mode, disable_reason,
 		       last_rotated_at, updated_at
 		FROM hub_node_proxies_staging WHERE sync_id = ? AND node_id = ?
 	`, syncID, nodeID); err != nil {
@@ -1464,6 +1516,8 @@ func (r *HubRepo) QueryFleetProxies(ctx context.Context, f ProxyQueryFilter) ([]
 		       p.relay_exit_node_id, COALESCE(ex.name, ''), p.relay_exit_slot_id,
 		       p.relay_strategy, p.relay_pool_scope, p.relay_exit_pool_json, p.relay_tag_filter_json,
 		       p.relay_failback_mode, p.relay_rotate_mode,
+		       p.expires_at, p.bandwidth_limit_bytes, p.bandwidth_used_bytes, p.speed_limit_kbps,
+		       p.ip_whitelist_json, p.auth_mode, p.disable_reason,
 		       p.last_rotated_at, p.updated_at,
 		       CASE WHEN q.token_hash IS NOT NULL THEN 1 ELSE 0 END
 		FROM hub_node_proxies p
@@ -1488,8 +1542,8 @@ func (r *HubRepo) QueryFleetProxies(ctx context.Context, f ProxyQueryFilter) ([]
 	var out []model.HubMirrorProxy
 	for rows.Next() {
 		var m model.HubMirrorProxy
-		var encPass, updated, poolJSON, forwardJSON, relayPoolJSON, relayTagJSON string
-		var lastRot sql.NullString
+		var encPass, updated, poolJSON, forwardJSON, relayPoolJSON, relayTagJSON, wlJSON string
+		var lastRot, expiresAt sql.NullString
 		var v4fb, shared, enabled, hasQR int
 		if err := rows.Scan(
 			&m.NodeID, &m.NodeKind, &m.NodeName, &m.NodeIPv4, &m.NodeFQDN,
@@ -1500,6 +1554,8 @@ func (r *HubRepo) QueryFleetProxies(ctx context.Context, f ProxyQueryFilter) ([]
 			&m.RelayExitNodeID, &m.RelayExitNodeName, &m.RelayExitSlotID,
 			&m.RelayStrategy, &m.RelayPoolScope, &relayPoolJSON, &relayTagJSON,
 			&m.RelayFailbackMode, &m.RelayRotateMode,
+			&expiresAt, &m.BandwidthLimitBytes, &m.BandwidthUsedBytes, &m.SpeedLimitKbps,
+			&wlJSON, &m.AuthMode, &m.DisableReason,
 			&lastRot, &updated, &hasQR,
 		); err != nil {
 			return nil, err
@@ -1519,6 +1575,10 @@ func (r *HubRepo) QueryFleetProxies(ctx context.Context, f ProxyQueryFilter) ([]
 		if relayTagJSON != "" {
 			_ = json.Unmarshal([]byte(relayTagJSON), &m.RelayTagFilter)
 		}
+		if wlJSON != "" {
+			_ = json.Unmarshal([]byte(wlJSON), &m.IPWhitelist)
+		}
+		m.AuthMode = model.NormalizeAuthMode(m.AuthMode)
 		if m.Backend == "" {
 			m.Backend = model.BackendNative
 		}
@@ -1532,6 +1592,11 @@ func (r *HubRepo) QueryFleetProxies(ctx context.Context, f ProxyQueryFilter) ([]
 		if f.IncludeSecrets && encPass != "" {
 			if plain, err := r.cipher.Decrypt(encPass); err == nil {
 				m.Password = plain
+			}
+		}
+		if expiresAt.Valid && expiresAt.String != "" {
+			if t, err := time.Parse(time.RFC3339Nano, expiresAt.String); err == nil {
+				m.ExpiresAt = &t
 			}
 		}
 		if lastRot.Valid && lastRot.String != "" {
@@ -1557,37 +1622,44 @@ func (r *HubRepo) GetNodeProxiesDecrypted(ctx context.Context, nodeID string) ([
 	out := make([]model.Proxy, 0, len(list))
 	for _, m := range list {
 		out = append(out, model.Proxy{
-			Port:          m.Port,
-			Backend:       m.Backend,
-			Protocol:      m.Protocol,
-			Username:      m.Username,
-			Password:      m.Password,
-			EgressIP:      m.EgressIP,
-			EgressFamily:  m.EgressFamily,
-			IPv4Fallback:  m.IPv4Fallback,
-			SharedBase:    m.SharedBase,
-			Enabled:       m.Enabled,
-			AutoRotateMin:     m.AutoRotateMin,
-			IdleDisconnectMin: m.IdleDisconnectMin,
-			Generation:        m.Generation,
-			Note:          m.Note,
-			VPNLeaseID:     m.VPNLeaseID,
-			VPNProvider:    m.VPNProvider,
-			VPNLocation:    m.VPNLocation,
-			VPNServerIP:    m.VPNServerIP,
-			VPNRotateScope:    m.VPNRotateScope,
-			VPNRotatePool:     m.VPNRotatePool,
-			ForwardTarget:     m.ForwardTarget,
-			RelayExitNodeID:   m.RelayExitNodeID,
-			RelayExitSlotID:   m.RelayExitSlotID,
-			RelayStrategy:     m.RelayStrategy,
-			RelayPoolScope:    m.RelayPoolScope,
-			RelayExitPool:     m.RelayExitPool,
-			RelayTagFilter:    m.RelayTagFilter,
-			RelayFailbackMode: m.RelayFailbackMode,
-			RelayRotateMode:   m.RelayRotateMode,
-			LastRotatedAt:     m.LastRotatedAt,
-			UpdatedAt:         m.UpdatedAt,
+			Port:                m.Port,
+			Backend:             m.Backend,
+			Protocol:            m.Protocol,
+			Username:            m.Username,
+			Password:            m.Password,
+			EgressIP:            m.EgressIP,
+			EgressFamily:        m.EgressFamily,
+			IPv4Fallback:        m.IPv4Fallback,
+			SharedBase:          m.SharedBase,
+			Enabled:             m.Enabled,
+			AutoRotateMin:       m.AutoRotateMin,
+			IdleDisconnectMin:   m.IdleDisconnectMin,
+			Generation:          m.Generation,
+			Note:                m.Note,
+			VPNLeaseID:          m.VPNLeaseID,
+			VPNProvider:         m.VPNProvider,
+			VPNLocation:         m.VPNLocation,
+			VPNServerIP:         m.VPNServerIP,
+			VPNRotateScope:      m.VPNRotateScope,
+			VPNRotatePool:       m.VPNRotatePool,
+			ForwardTarget:       m.ForwardTarget,
+			RelayExitNodeID:     m.RelayExitNodeID,
+			RelayExitSlotID:     m.RelayExitSlotID,
+			RelayStrategy:       m.RelayStrategy,
+			RelayPoolScope:      m.RelayPoolScope,
+			RelayExitPool:       m.RelayExitPool,
+			RelayTagFilter:      m.RelayTagFilter,
+			RelayFailbackMode:   m.RelayFailbackMode,
+			RelayRotateMode:     m.RelayRotateMode,
+			ExpiresAt:           m.ExpiresAt,
+			BandwidthLimitBytes: m.BandwidthLimitBytes,
+			BandwidthUsedBytes:  m.BandwidthUsedBytes,
+			SpeedLimitKbps:      m.SpeedLimitKbps,
+			IPWhitelist:         m.IPWhitelist,
+			AuthMode:            m.AuthMode,
+			DisableReason:       m.DisableReason,
+			LastRotatedAt:       m.LastRotatedAt,
+			UpdatedAt:           m.UpdatedAt,
 		})
 	}
 	return out, nil
