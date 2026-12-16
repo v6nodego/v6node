@@ -58,6 +58,7 @@ type Config struct {
 	MaxConnsGlobal     int
 	MaxConnsPerPort    int
 	ClientAllowlist    []string
+	PrefixSettleWait   time.Duration // Debounce wait to confirm dynamic IPv6 prefix stability before mass rebind (default 10s in production, 0 in mock unless set)
 	Logger             *slog.Logger
 }
 
@@ -80,9 +81,11 @@ type Service struct {
 	bootID    string
 	startedAt time.Time
 
-	applyMu    sync.Mutex
-	rebindMu   sync.Mutex
-	ipv4Mu     sync.RWMutex
+	applyMu             sync.Mutex
+	rebindMu            sync.Mutex
+	prefixSettleWait    time.Duration
+	lastCommittedSubnet netip.Prefix
+	ipv4Mu              sync.RWMutex
 	ipv4Public string
 	pendingV4  string
 	pendingHit int
@@ -200,22 +203,31 @@ func NewService(ctx context.Context, cfg Config) (*Service, error) {
 		ipv4Pub = driver.Info().IPv4LAN
 	}
 
+	settleWait := cfg.PrefixSettleWait
+	if settleWait < 0 {
+		settleWait = 0
+	} else if settleWait == 0 && cfg.DriverMode != model.DriverMock {
+		settleWait = 10 * time.Second
+	}
+
 	return &Service{
-		cfg:        cfg,
-		logger:     cfg.Logger,
-		logBuf:     logBuf,
-		repo:       repo,
-		driver:     driver,
-		reconciler: rec,
-		ssrf:       ssrf,
-		dialer:     dialer,
-		engine:     eng,
-		pubKey:     pub,
-		privKey:    priv,
-		machineID:  tunnel.ReadMachineID(cfg.DataDir),
-		bootID:     tunnel.ReadBootID(),
-		startedAt:  time.Now(),
-		ipv4Public: ipv4Pub,
+		cfg:                 cfg,
+		logger:              cfg.Logger,
+		logBuf:              logBuf,
+		repo:                repo,
+		driver:              driver,
+		reconciler:          rec,
+		ssrf:                ssrf,
+		dialer:              dialer,
+		engine:              eng,
+		pubKey:              pub,
+		privKey:             priv,
+		machineID:           tunnel.ReadMachineID(cfg.DataDir),
+		bootID:              tunnel.ReadBootID(),
+		startedAt:           time.Now(),
+		prefixSettleWait:    settleWait,
+		lastCommittedSubnet: driver.Info().IPv6Subnet,
+		ipv4Public:          ipv4Pub,
 	}, nil
 }
 
@@ -231,6 +243,9 @@ func (s *Service) Start(ctx context.Context) error {
 	} else if nRebound > 0 {
 		s.logger.Info("rebound IPv6 proxies to new subnet on boot", "count", nRebound, "subnet", s.driver.Info().IPv6Subnet.String())
 	}
+	s.rebindMu.Lock()
+	s.lastCommittedSubnet = s.driver.Info().IPv6Subnet
+	s.rebindMu.Unlock()
 
 	if err := s.reconciler.ReconcileOnce(ctx); err != nil {
 		s.logger.Warn("initial reconcile completed with warnings", "err", err)
@@ -299,7 +314,7 @@ func (s *Service) StartTunnelIfEnrolled(ctx context.Context) error {
 		RPCHandler: s.HubRPCHandler(),
 		OnConnected: func(cctx context.Context) {
 			go func() {
-				syncCtx, syncCancel := context.WithTimeout(cctx, 45*time.Second)
+				syncCtx, syncCancel := context.WithTimeout(cctx, 65*time.Second)
 				defer syncCancel()
 				rebound, _ := s.CheckAndRebindSubnet(syncCtx)
 				if rebound == 0 {
@@ -338,34 +353,109 @@ func (s *Service) Close() error {
 }
 
 // CheckAndRebindSubnet re-probes the OS interface for NIC resets or dynamic ISP IPv6 prefix changes.
-// If the IPv6 prefix changed (e.g. router reset / dynamic PD), all IPv6 proxies outside the new prefix
-// are automatically reassigned fresh IPv6 addresses while keeping 100% of ports and credentials intact.
+// Uses a stability settle debounce window (PrefixSettleWait, default 10s) so rapid ISP/router flaps
+// within seconds coalesce into a single mass rebind instead of thrashing 1000 proxies twice.
 func (s *Service) CheckAndRebindSubnet(ctx context.Context) (int, error) {
+	return s.checkAndRebindSubnet(ctx, true)
+}
+
+// CheckAndRebindSubnetImmediate performs an immediate prefix refresh & rebind without waiting for
+// the background settle window (used when the operator manually clicks Sync on the Hub UI).
+func (s *Service) CheckAndRebindSubnetImmediate(ctx context.Context) (int, error) {
+	return s.checkAndRebindSubnet(ctx, false)
+}
+
+func (s *Service) hasStaleIPv6Proxies(ctx context.Context, subnet netip.Prefix) (bool, error) {
+	if !subnet.IsValid() {
+		return false, nil
+	}
+	proxies, err := s.repo.ListProxies(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, p := range proxies {
+		if !proxyUsesIPv6(p) {
+			continue
+		}
+		if p.EgressIP == "" {
+			return true, nil
+		}
+		if ip, perr := netip.ParseAddr(p.EgressIP); perr != nil || !subnet.Contains(ip.Unmap()) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *Service) checkAndRebindSubnet(ctx context.Context, settle bool) (int, error) {
 	s.rebindMu.Lock()
 	defer s.rebindMu.Unlock()
 
-	oldSubnet := s.driver.Info().IPv6Subnet
+	origSubnet := s.lastCommittedSubnet
+	if !origSubnet.IsValid() {
+		origSubnet = s.driver.Info().IPv6Subnet
+	}
+
 	newInfo, changed, err := s.driver.RefreshInfo()
 	if err != nil {
 		return 0, err
 	}
-	if !changed {
-		// Also catch any residual stale proxy if an earlier partial rebind occurred.
-		proxies, listErr := s.repo.ListProxies(ctx)
+	subnetDiffers := newInfo.IPv6Subnet.IsValid() && origSubnet.IsValid() && newInfo.IPv6Subnet != origSubnet
+	if !changed && !subnetDiffers {
+		hasStale, listErr := s.hasStaleIPv6Proxies(ctx, newInfo.IPv6Subnet)
 		if listErr != nil {
 			return 0, listErr
 		}
-		hasStale := false
-		for _, p := range proxies {
-			if p.EgressFamily == model.FamilyIPv6 && p.EgressIP != "" {
-				if ip, perr := netip.ParseAddr(p.EgressIP); perr != nil || !newInfo.IPv6Subnet.Contains(ip.Unmap()) {
-					hasStale = true
-					break
-				}
-			}
-		}
 		if !hasStale {
+			s.lastCommittedSubnet = newInfo.IPv6Subnet
 			return 0, nil
+		}
+	}
+
+	// Anti-Flap Debounce / Settle Window: wait until the new dynamic prefix remains unchanged for
+	// PrefixSettleWait (default 10s). If the router flaps A -> B -> C within seconds, B is skipped
+	// completely and all proxies rebind ONCE directly from A -> C!
+	if settle && s.prefixSettleWait > 0 && newInfo.IPv6Subnet.IsValid() {
+		candidate := newInfo.IPv6Subnet
+		s.logger.Info("IPv6 prefix change detected; waiting for prefix to settle before rebinding",
+			"old_subnet", origSubnet.String(),
+			"candidate_subnet", candidate.String(),
+			"settle_wait", s.prefixSettleWait.String(),
+		)
+		const maxSettleRounds = 4
+		for round := 0; round < maxSettleRounds; round++ {
+			timer := time.NewTimer(s.prefixSettleWait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return 0, ctx.Err()
+			case <-timer.C:
+			}
+			recheckInfo, _, rerr := s.driver.RefreshInfo()
+			if rerr != nil {
+				s.logger.Warn("IPv6 prefix check unstable during settle window; deferring rebind", "err", rerr)
+				return 0, rerr
+			}
+			if recheckInfo.IPv6Subnet == candidate {
+				newInfo = recheckInfo
+				break
+			}
+			s.logger.Info("IPv6 prefix flapped during settle window; resetting settle timer",
+				"prev_candidate", candidate.String(),
+				"new_candidate", recheckInfo.IPv6Subnet.String(),
+			)
+			candidate = recheckInfo.IPv6Subnet
+			newInfo = recheckInfo
+		}
+
+		// If the prefix flapped back to the original subnet (A -> B -> A) and nothing is stale, skip rebind!
+		if newInfo.IPv6Subnet == origSubnet {
+			if hasStale, _ := s.hasStaleIPv6Proxies(ctx, newInfo.IPv6Subnet); !hasStale {
+				s.logger.Info("IPv6 prefix reverted to original subnet during settle window; skipping rebind",
+					"subnet", origSubnet.String(),
+				)
+				return 0, nil
+			}
 		}
 	}
 
@@ -373,21 +463,26 @@ func (s *Service) CheckAndRebindSubnet(ctx context.Context) (int, error) {
 	rebound, rebindErr := s.rebindStaleIPv6Locked(ctx, "prefix-changed", true)
 	s.applyMu.Unlock()
 
-	if rebound > 0 || changed {
+	if rebindErr == nil || rebound > 0 {
+		s.lastCommittedSubnet = newInfo.IPv6Subnet
+	}
+
+	if rebound > 0 || newInfo.IPv6Subnet != origSubnet {
 		s.logger.Info("dynamic IPv6 prefix change handled automatically",
-			"old_subnet", oldSubnet.String(),
+			"old_subnet", origSubnet.String(),
 			"new_subnet", newInfo.IPv6Subnet.String(),
 			"rebound_proxies", rebound,
 		)
 		s.refreshSSRFLocalIPs()
-		s.pushSubnetMetaToHub(ctx, oldSubnet.String(), newInfo, rebound)
+		s.pushSubnetMetaToHub(ctx, origSubnet.String(), newInfo, rebound)
 		s.notifyHubOutbox()
 	}
 	return rebound, rebindErr
 }
 
-// rebindStaleIPv6Locked regenerates egress IPv6 addresses for proxies outside current driver subnet,
-// removes dead old-prefix managed_addrs, and preserves all ports/usernames/passwords.
+// rebindStaleIPv6Locked regenerates egress IPv6 addresses for all proxies outside current driver subnet
+// using batched OS & SQLite transactions (AcquireIPBatch + RecordRotationsBatch + ReleaseIPBatch),
+// preserving 100% of ports and credentials while minimizing lock duration for 1000+ proxies.
 // Caller must hold applyMu (except during Start before concurrent access begins).
 func (s *Service) rebindStaleIPv6Locked(ctx context.Context, reason string, hotSwap bool) (int, error) {
 	info := s.driver.Info()
@@ -400,11 +495,22 @@ func (s *Service) rebindStaleIPv6Locked(ctx context.Context, reason string, hotS
 		return 0, err
 	}
 	excl := s.buildExcludeSet(ctx)
-	rebound := 0
-	var firstErr error
+
+	type hotSwapItem struct {
+		proxy  model.Proxy
+		oldGen int64
+	}
+	var (
+		toAcquire       []netmgr.ManagedAddrAcquire
+		acquiredIPs     []netip.Addr
+		rotEntries      []db.RotationBatchEntry
+		swaps           []hotSwapItem
+		oldIPsToRelease []netip.Addr
+		firstErr        error
+	)
 
 	for _, p := range proxies {
-		if p.EgressFamily != model.FamilyIPv6 {
+		if !proxyUsesIPv6(p) {
 			continue
 		}
 		needsRebind := p.EgressIP == ""
@@ -427,13 +533,6 @@ func (s *Service) rebindStaleIPv6Locked(ctx context.Context, reason string, hotS
 		}
 		excl[newIP] = struct{}{}
 
-		if acqErr := s.reconciler.AcquireIP(ctx, p.Port, newIP); acqErr != nil {
-			if firstErr == nil {
-				firstErr = acqErr
-			}
-			continue
-		}
-
 		oldIPStr := p.EgressIP
 		oldGen := p.Generation
 		if oldGen <= 0 {
@@ -443,34 +542,61 @@ func (s *Service) rebindStaleIPv6Locked(ctx context.Context, reason string, hotS
 		p.SharedBase = false
 		p.Generation = oldGen + 1
 
-		if _, recErr := s.repo.RecordRotation(ctx, p, oldIPStr, reason); recErr != nil {
-			_ = s.reconciler.ReleaseIP(ctx, newIP)
-			if firstErr == nil {
-				firstErr = recErr
-			}
-			continue
-		}
-
+		toAcquire = append(toAcquire, netmgr.ManagedAddrAcquire{Port: p.Port, IP: newIP})
+		acquiredIPs = append(acquiredIPs, newIP)
+		rotEntries = append(rotEntries, db.RotationBatchEntry{Proxy: p, OldIP: oldIPStr})
 		if hotSwap && p.Enabled {
-			// Old ISP prefix is already dead; force-drop stale sockets immediately and release dead IP
-			_ = s.engine.RotatePort(p, oldGen, 0, func() {
-				if oldAddr, perr := netip.ParseAddr(oldIPStr); perr == nil {
-					_ = s.reconciler.ReleaseIP(context.Background(), oldAddr)
-				}
-			})
-		} else if oldAddr, perr := netip.ParseAddr(oldIPStr); perr == nil {
-			_ = s.reconciler.ReleaseIP(ctx, oldAddr)
+			swaps = append(swaps, hotSwapItem{proxy: p, oldGen: oldGen})
 		}
-		rebound++
+		if oldAddr, perr := netip.ParseAddr(oldIPStr); perr == nil && oldAddr.Unmap().Is6() {
+			oldIPsToRelease = append(oldIPsToRelease, oldAddr.Unmap())
+		}
 	}
 
-	// Sweep any leftover managed_addrs outside the new subnet
+	rebound := 0
+	if len(rotEntries) > 0 {
+		if acqErr := s.reconciler.AcquireIPBatch(ctx, toAcquire); acqErr != nil {
+			return 0, acqErr
+		}
+		if _, recErr := s.repo.RecordRotationsBatch(ctx, rotEntries, reason); recErr != nil {
+			rbCtx, rbCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			_ = s.reconciler.ReleaseIPBatch(rbCtx, acquiredIPs)
+			rbCancel()
+			return 0, recErr
+		}
+		for _, sw := range swaps {
+			// Old ISP prefix is already dead; force-drop stale sockets immediately in O(1)
+			_ = s.engine.RotatePort(sw.proxy, sw.oldGen, 0, nil)
+		}
+		rebound = len(rotEntries)
+	}
+
+	// Collect all dead old-prefix managed_addrs (deduplicated) and release in ONE OS/DB batch.
+	seenRelease := make(map[netip.Addr]struct{}, len(oldIPsToRelease))
+	var releaseBatch []netip.Addr
+	addRelease := func(ip netip.Addr) {
+		ip = ip.Unmap()
+		if !ip.Is6() || info.IPv6Subnet.Contains(ip) {
+			return
+		}
+		if _, dup := seenRelease[ip]; dup {
+			return
+		}
+		seenRelease[ip] = struct{}{}
+		releaseBatch = append(releaseBatch, ip)
+	}
+	for _, ip := range oldIPsToRelease {
+		addRelease(ip)
+	}
 	if managed, merr := s.repo.ListManagedAddrs(ctx); merr == nil {
 		for _, ma := range managed {
-			if ip, perr := netip.ParseAddr(ma.IP); perr == nil && !info.IPv6Subnet.Contains(ip.Unmap()) {
-				_ = s.reconciler.ReleaseIP(ctx, ip)
+			if ip, perr := netip.ParseAddr(ma.IP); perr == nil {
+				addRelease(ip)
 			}
 		}
+	}
+	if len(releaseBatch) > 0 {
+		_ = s.reconciler.ReleaseIPBatch(ctx, releaseBatch)
 	}
 	return rebound, firstErr
 }

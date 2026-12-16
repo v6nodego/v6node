@@ -1,9 +1,17 @@
 package netmgr
 
 import (
+	"errors"
+	"fmt"
 	"net/netip"
 	"sort"
 )
+
+// ErrWaitingForDynamicRA is returned when a node that previously used a live dynamic router-advertised
+// (SLAAC/RA/DHCPv6) IPv6 prefix temporarily loses its RA route during a modem/ISP reset and only stale
+// permanent/manual addresses remain on the NIC. Returning this error prevents rebinding 1000 proxies
+// onto a dead legacy static prefix before the ISP delivers the new dynamic prefix.
+var ErrWaitingForDynamicRA = errors.New("waiting for live dynamic RA IPv6 prefix; ignoring stale static address")
 
 type linuxIPv6Candidate struct {
 	addr            netip.Addr
@@ -19,9 +27,29 @@ type linuxIPv6Candidate struct {
 }
 
 type linuxIPv6Selection struct {
-	addr   netip.Addr
-	subnet netip.Prefix
-	cand   linuxIPv6Candidate
+	addr      netip.Addr
+	subnet    netip.Prefix
+	cand      linuxIPv6Candidate
+	inRARoute bool
+}
+
+func isDynamicISPSelection(sel linuxIPv6Selection) bool {
+	return sel.inRARoute || sel.cand.isDynamic
+}
+
+// selectLinuxIPv6ForRefresh wraps selectBestLinuxIPv6Candidate with an Anti-Downgrade Guard:
+// once a node has observed a live dynamic ISP/RA prefix (previouslyDynamic=true), it refuses to
+// silently fall back to a stale permanent/forever address when the router temporarily drops RA
+// mid-reset (which otherwise causes double 1000-proxy rebinds: oldRA -> staleStatic -> newRA).
+func selectLinuxIPv6ForRefresh(cands []linuxIPv6Candidate, raPrefixes []netip.Prefix, previouslyDynamic bool) (linuxIPv6Selection, bool, error) {
+	best, ok := selectBestLinuxIPv6Candidate(cands, raPrefixes)
+	if !ok {
+		return linuxIPv6Selection{}, false, nil
+	}
+	if previouslyDynamic && !isDynamicISPSelection(best) {
+		return linuxIPv6Selection{}, false, fmt.Errorf("%w (ignored %s)", ErrWaitingForDynamicRA, best.addr)
+	}
+	return best, true, nil
 }
 
 // selectBestLinuxIPv6Candidate picks the authoritative live ISP/VPS IPv6 base address & subnet on Linux.
@@ -124,9 +152,10 @@ func selectBestLinuxIPv6Candidate(cands []linuxIPv6Candidate, raPrefixes []netip
 
 	top := list[0]
 	return linuxIPv6Selection{
-		addr:   top.cand.addr,
-		subnet: top.effectiveSubnet,
-		cand:   top.cand,
+		addr:      top.cand.addr,
+		subnet:    top.effectiveSubnet,
+		cand:      top.cand,
+		inRARoute: top.inRARoute,
 	}, true
 }
 

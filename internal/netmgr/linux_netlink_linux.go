@@ -35,6 +35,7 @@ type LinuxNetlinkDriver struct {
 	ifaceOverride  string
 	subnetOverride string
 	setupRan       bool
+	seenDynamicRA  bool
 }
 
 // SetNamespace pins netlink subscriptions (e.g. RTM_DELADDR) to a specific Linux netns.
@@ -219,7 +220,14 @@ func (d *LinuxNetlinkDriver) detectOnce(ifaceOverride, subnetOverride string) er
 			isManagedProxy:  isManagedProxy,
 		})
 	}
-	best, ok := selectBestLinuxIPv6Candidate(cands, raPrefixes)
+	d.mu.RLock()
+	prevDynamic := d.seenDynamicRA
+	d.mu.RUnlock()
+
+	best, ok, selErr := selectLinuxIPv6ForRefresh(cands, raPrefixes, prevDynamic && subnetOverride == "")
+	if selErr != nil {
+		return selErr
+	}
 	if !ok {
 		return fmt.Errorf("no global IPv6 address found on %s", link.Attrs().Name)
 	}
@@ -254,6 +262,9 @@ func (d *LinuxNetlinkDriver) detectOnce(ifaceOverride, subnetOverride string) er
 
 	d.mu.Lock()
 	d.link = link
+	if subnetOverride == "" && isDynamicISPSelection(best) {
+		d.seenDynamicRA = true
+	}
 	d.info = NetInfo{
 		DriverMode: d.mode,
 		Iface:      link.Attrs().Name,

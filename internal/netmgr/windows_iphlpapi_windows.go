@@ -217,6 +217,7 @@ type WindowsNetDriver struct {
 	ifaceLuid      uint64
 	ifaceOverride  string
 	subnetOverride string
+	seenDynamicRA  bool
 	info           NetInfo
 	dadWaitTimeout time.Duration
 }
@@ -351,6 +352,14 @@ func (d *WindowsNetDriver) detectOnce() error {
 		return fmt.Errorf("card mạng %s chưa có địa chỉ IPv6 toàn cầu hợp lệ từ router", nif.Name)
 	}
 
+	isDyn := best.prefixOrigin == winPrefixOriginRouterAdvertisement || best.prefixOrigin == winPrefixOriginDhcp
+	d.mu.RLock()
+	prevDynamic := d.seenDynamicRA
+	d.mu.RUnlock()
+	if d.subnetOverride == "" && prevDynamic && !isDyn {
+		return fmt.Errorf("%w (ignored %s on %s)", ErrWaitingForDynamicRA, best.ip, nif.Name)
+	}
+
 	var subnet netip.Prefix
 	if d.subnetOverride != "" {
 		subnet, err = netip.ParsePrefix(d.subnetOverride)
@@ -371,6 +380,9 @@ func (d *WindowsNetDriver) detectOnce() error {
 	d.mu.Lock()
 	d.ifaceIndex = uint32(nif.Index)
 	d.ifaceLuid = luid
+	if d.subnetOverride == "" && isDyn {
+		d.seenDynamicRA = true
+	}
 	d.info = NetInfo{
 		DriverMode: "windows-iphlpapi",
 		Iface:      nif.Name,

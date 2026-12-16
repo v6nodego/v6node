@@ -52,7 +52,8 @@ type ExitConfig struct {
 	BlockPort25        bool
 	IdleTimeoutSec     int
 	GraceDrainSec      int
-	CleanupIPv6OnExit    bool // Remove managed IPv6 addresses from PC NIC on clean stop (default true)
+	CleanupIPv6OnExit    bool          // Remove managed IPv6 addresses from PC NIC on clean stop (default true)
+	PrefixSettleWait     time.Duration // Debounce wait to confirm dynamic ISP IPv6 prefix stability before mass rebind (default 10s in production, 0 in mock unless set)
 	VersionOverride      string
 	OSTypeOverride       string
 	OnSelfUpdateShutdown func()
@@ -107,9 +108,11 @@ type ExitService struct {
 	driver        netmgr.NetDriver
 	canManageIPv6 bool
 	initReason    string
-	reconciler    *netmgr.Reconciler
-	rebindMu      sync.Mutex
-	ssrf          *proxyengine.SSRFGuard
+	reconciler          *netmgr.Reconciler
+	rebindMu            sync.Mutex
+	prefixSettleWait    time.Duration
+	lastCommittedSubnet netip.Prefix
+	ssrf                *proxyengine.SSRFGuard
 	dialer        *proxyengine.EgressDialer
 	relayCli      *relaytunnel.Client
 	localToken    string
@@ -236,15 +239,24 @@ func NewExitService(ctx context.Context, cfg ExitConfig) (*ExitService, error) {
 	nodeName, _ := repo.GetMeta(ctx, "node_name")
 	hubURL, _ := repo.GetMeta(ctx, "hub_url")
 
+	settleWait := cfg.PrefixSettleWait
+	if settleWait < 0 {
+		settleWait = 0
+	} else if settleWait == 0 && cfg.DriverMode != model.DriverMock && cfg.Driver == nil {
+		settleWait = 10 * time.Second
+	}
+
 	s := &ExitService{
-		cfg:              cfg,
-		logger:           cfg.Logger,
-		logBuf:           logBuf,
-		repo:             repo,
-		driver:           drv,
-		canManageIPv6:    canManage,
-		initReason:       initReason,
-		ssrf:             ssrf,
+		cfg:                 cfg,
+		logger:              cfg.Logger,
+		logBuf:              logBuf,
+		repo:                repo,
+		driver:              drv,
+		canManageIPv6:       canManage,
+		initReason:          initReason,
+		prefixSettleWait:    settleWait,
+		lastCommittedSubnet: drv.Info().IPv6Subnet,
+		ssrf:                ssrf,
 		dialer:           dialer,
 		localToken:       localTok,
 		pubKey:           pub,
@@ -1499,6 +1511,28 @@ func (s *ExitService) DeleteSlots(ctx context.Context, slotIDs []string) error {
 // IPv4-only boot), updates capabilities, regenerates all managed IPv6 exit slots in the new prefix without
 // blocking slotsMu during OS I/O, sweeps dead old-prefix addresses, and syncs Hub + Relay Nodes!
 func (s *ExitService) rebindStaleIPv6(ctx context.Context, reason string) (int, error) {
+	settle := reason == "isp-prefix-changed" || reason == "hub-reconnect"
+	return s.rebindStaleIPv6WithOptions(ctx, reason, settle)
+}
+
+func (s *ExitService) hasStaleIPv6Slots(subnet netip.Prefix) bool {
+	if !subnet.IsValid() {
+		return false
+	}
+	s.slotsMu.RLock()
+	defer s.slotsMu.RUnlock()
+	for _, sl := range s.slots {
+		if sl.EgressFamily != model.FamilyIPv6 || sl.EgressIP == "" {
+			continue
+		}
+		if ip, err := netip.ParseAddr(sl.EgressIP); err != nil || !subnet.Contains(ip.Unmap()) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *ExitService) rebindStaleIPv6WithOptions(ctx context.Context, reason string, settle bool) (int, error) {
 	s.rebindMu.Lock()
 	defer s.rebindMu.Unlock()
 
@@ -1513,10 +1547,13 @@ func (s *ExitService) rebindStaleIPv6(ctx context.Context, reason string) (int, 
 	}
 
 	prevCaps := s.getCaps()
-	oldSub := drv.Info().IPv6Subnet
+	origSub := s.lastCommittedSubnet
+	if !origSub.IsValid() {
+		origSub = drv.Info().IPv6Subnet
+	}
 	oldSubnetStr := ""
-	if oldSub.IsValid() {
-		oldSubnetStr = oldSub.String()
+	if origSub.IsValid() {
+		oldSubnetStr = origSub.String()
 	} else if prevCaps.IPv6Subnet != "" {
 		oldSubnetStr = prevCaps.IPv6Subnet
 	}
@@ -1532,8 +1569,60 @@ func (s *ExitService) rebindStaleIPv6(ctx context.Context, reason string) (int, 
 		newBaseStr = info.IPv6Base.String()
 	}
 	subnetChanged := changed || upgraded ||
+		(origSub.IsValid() && info.IPv6Subnet != origSub) ||
 		(prevCaps.IPv6Subnet != newSubnetStr) ||
 		(newBaseStr != "" && prevCaps.IPv6Base != newBaseStr)
+
+	// Anti-Flap Debounce / Settle Window for automatic ISP/reconnect triggers
+	if settle && s.prefixSettleWait > 0 && (subnetChanged || s.hasStaleIPv6Slots(info.IPv6Subnet)) {
+		candidate := info.IPv6Subnet
+		s.logger.Info("NAT exit IPv6 prefix change detected; waiting for prefix to settle before rebinding",
+			"reason", reason,
+			"old_subnet", oldSubnetStr,
+			"candidate_subnet", candidate.String(),
+			"settle_wait", s.prefixSettleWait.String(),
+		)
+		const maxSettleRounds = 4
+		for round := 0; round < maxSettleRounds; round++ {
+			timer := time.NewTimer(s.prefixSettleWait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return 0, ctx.Err()
+			case <-timer.C:
+			}
+			recheckInfo, _, rerr := drv.RefreshInfo()
+			if rerr != nil || !recheckInfo.IPv6Subnet.IsValid() || recheckInfo.IPv6Subnet.Bits() > 64 {
+				s.logger.Warn("NAT exit IPv6 prefix unstable during settle window; deferring rebind", "err", rerr)
+				return 0, rerr
+			}
+			if recheckInfo.IPv6Subnet == candidate {
+				info = recheckInfo
+				break
+			}
+			s.logger.Info("NAT exit IPv6 prefix flapped during settle window; resetting settle timer",
+				"prev_candidate", candidate.String(),
+				"new_candidate", recheckInfo.IPv6Subnet.String(),
+			)
+			candidate = recheckInfo.IPv6Subnet
+			info = recheckInfo
+		}
+		newSubnetStr = info.IPv6Subnet.String()
+		newBaseStr = ""
+		if info.IPv6Base.IsValid() {
+			newBaseStr = info.IPv6Base.String()
+		}
+		if origSub.IsValid() && info.IPv6Subnet == origSub && !s.hasStaleIPv6Slots(info.IPv6Subnet) {
+			s.logger.Info("NAT exit IPv6 prefix reverted to original subnet during settle window; skipping rebind",
+				"subnet", origSub.String(),
+			)
+			return 0, nil
+		}
+		subnetChanged = upgraded ||
+			(origSub.IsValid() && info.IPv6Subnet != origSub) ||
+			(prevCaps.IPv6Subnet != newSubnetStr) ||
+			(newBaseStr != "" && prevCaps.IPv6Base != newBaseStr)
+	}
 
 	if subnetChanged {
 		if upgraded || !prevCaps.IPv6MultiReady {
@@ -1693,6 +1782,7 @@ func (s *ExitService) rebindStaleIPv6(ctx context.Context, reason string) (int, 
 		_ = s.repo.UpsertExitSlotsBatch(ctx, updated)
 		s.logger.Info("rebound NAT exit IPv6 slots after prefix change", "reason", reason, "count", len(updated), "subnet", newSubnetStr)
 	}
+	s.lastCommittedSubnet = info.IPv6Subnet
 
 	// Sweep any leftover managed_addrs outside the current subnet (e.g. after power outage / crash)
 	if subnetChanged || len(updated) > 0 {
@@ -2126,7 +2216,7 @@ func (s *ExitService) StartTunnelIfEnrolled(ctx context.Context) error {
 			// Re-check dynamic ISP prefix & push latest subnet/capabilities + all slot egress IPs to Hub
 			// so any prefix change or slot rebind that occurred while offline (e.g. power outage) syncs immediately!
 			go func() {
-				syncCtx, cancel := context.WithTimeout(cctx, 45*time.Second)
+				syncCtx, cancel := context.WithTimeout(cctx, 65*time.Second)
 				defer cancel()
 				_, _ = s.rebindStaleIPv6(syncCtx, "hub-reconnect")
 				drv, _, _, _ := s.getDriverState()
