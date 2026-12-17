@@ -16,7 +16,7 @@ func TestVPNServiceBootsWithoutSingBoxForWARPAndRejectsSingBoxProviders(t *testi
 		DataDir:          t.TempDir(),
 		SingBoxBin:       filepath.Join(t.TempDir(), "nonexistent-sing-box"),
 		ListenHost:       "127.0.0.1",
-		PortStart:        62100,
+		PortStart:        62400,
 		MaxProxies:       5,
 		SkipVersionCheck: false, // explicitly verify non-fatal boot without sing-box
 	})

@@ -335,10 +335,10 @@ func (s *Service) StartTunnelIfEnrolled(ctx context.Context) error {
 				syncCtx, syncCancel := context.WithTimeout(cctx, 65*time.Second)
 				defer syncCancel()
 				rebound, _ := s.CheckAndRebindSubnet(syncCtx)
-				if rebound == 0 {
+				if rebound == 0 && s.hasUsableIPv6() {
 					info := s.driver.Info()
 					if info.IPv6Subnet.IsValid() {
-						s.pushSubnetMetaToHub(syncCtx, "", info, 0)
+						s.pushSubnetMetaToHub(syncCtx, "", info, 0, false)
 					}
 				}
 			}()
@@ -588,7 +588,7 @@ func (s *Service) checkAndRebindSubnet(ctx context.Context, settle bool) (int, e
 			"rebound_proxies", rebound,
 		)
 		s.refreshSSRFLocalIPs()
-		s.pushSubnetMetaToHub(ctx, formatNetPrefix(origSubnet), newInfo, rebound)
+		s.pushSubnetMetaToHub(ctx, formatNetPrefix(origSubnet), newInfo, rebound, upgraded)
 		s.notifyHubOutbox()
 	}
 	return rebound, rebindErr
@@ -719,7 +719,7 @@ func (s *Service) rebindStaleIPv6Locked(ctx context.Context, reason string, hotS
 	return rebound, firstErr
 }
 
-func (s *Service) pushSubnetMetaToHub(ctx context.Context, oldSubnet string, info netmgr.NetInfo, rebound int) {
+func (s *Service) pushSubnetMetaToHub(ctx context.Context, oldSubnet string, info netmgr.NetInfo, rebound int, upgradedFromIPv4 bool) {
 	s.tunnelMu.RLock()
 	cli := s.tunnelCli
 	s.tunnelMu.RUnlock()
@@ -728,14 +728,15 @@ func (s *Service) pushSubnetMetaToHub(ctx context.Context, oldSubnet string, inf
 	}
 	nodeID, _ := s.repo.GetMeta(ctx, "node_id")
 	_ = cli.PushToHub(ctx, "/_tunnel/meta", map[string]any{
-		"node_id":         nodeID,
-		"driver":          info.DriverMode,
-		"iface":           info.Iface,
-		"old_subnet":      oldSubnet,
-		"ipv6_subnet":     formatNetPrefix(info.IPv6Subnet),
-		"ipv6_base":       formatNetAddr(info.IPv6Base),
-		"prefix_len":      info.PrefixLen,
-		"rebound_proxies": rebound,
+		"node_id":            nodeID,
+		"driver":             info.DriverMode,
+		"iface":              info.Iface,
+		"old_subnet":         oldSubnet,
+		"ipv6_subnet":        formatNetPrefix(info.IPv6Subnet),
+		"ipv6_base":          formatNetAddr(info.IPv6Base),
+		"prefix_len":         info.PrefixLen,
+		"rebound_proxies":    rebound,
+		"upgraded_from_ipv4": upgradedFromIPv4,
 	})
 }
 

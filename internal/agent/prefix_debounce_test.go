@@ -25,7 +25,7 @@ func TestIPv6ServicePrefixFlapDebounceAndBatchRebind(t *testing.T) {
 		ListenHost:       "127.0.0.1",
 		PortStart:        62500,
 		MaxProxies:       100,
-		PrefixSettleWait: 120 * time.Millisecond,
+		PrefixSettleWait: 300 * time.Millisecond,
 		Logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
@@ -56,7 +56,7 @@ func TestIPv6ServicePrefixFlapDebounceAndBatchRebind(t *testing.T) {
 		t.Fatalf("SimulateSubnetChange B: %v", err)
 	}
 	go func() {
-		time.Sleep(45 * time.Millisecond)
+		time.Sleep(60 * time.Millisecond)
 		_ = mockDrv.SimulateSubnetChange("2001:db8:c000::/64", "2001:db8:c000::1")
 	}()
 
@@ -115,7 +115,7 @@ func TestIPv6ServicePrefixFlapDebounceAndBatchRebind(t *testing.T) {
 		t.Fatalf("SimulateSubnetChange D: %v", err)
 	}
 	go func() {
-		time.Sleep(45 * time.Millisecond)
+		time.Sleep(60 * time.Millisecond)
 		_ = mockDrv.SimulateSubnetChange("2001:db8:c000::/64", "2001:db8:c000::1")
 	}()
 

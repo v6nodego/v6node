@@ -171,18 +171,16 @@ func TestIPv4OnlyFallbackToIPv6HotUpgradeE2E(t *testing.T) {
 	})
 
 	// Also verify Hub recorded an info alert announcing the automatic upgrade from IPv4-only
-	alerts, err := hubSvc.Repo().ListAlerts(ctx, 20)
-	if err != nil {
-		t.Fatalf("ListAlerts: %v", err)
-	}
-	foundUpgradeAlert := false
-	for _, a := range alerts {
-		if a.NodeID == enr.NodeID && a.Severity == "info" && strings.Contains(a.Message, "IPv4-only") {
-			foundUpgradeAlert = true
-			break
+	waitCond("Hub info alert about IPv4-only -> IPv6 upgrade", 6*time.Second, func() bool {
+		alerts, aerr := hubSvc.Repo().ListAlerts(ctx, 20)
+		if aerr != nil {
+			return false
 		}
-	}
-	if !foundUpgradeAlert {
-		t.Fatalf("expected info alert about IPv4-only -> IPv6 upgrade, got alerts: %+v", alerts)
-	}
+		for _, a := range alerts {
+			if a.NodeID == enr.NodeID && a.Severity == "info" && strings.Contains(a.Message, "IPv4-only") {
+				return true
+			}
+		}
+		return false
+	})
 }

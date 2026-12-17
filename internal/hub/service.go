@@ -616,9 +616,10 @@ func (s *Service) tunnelPushHandler() http.Handler {
 			OldSubnet       string `json:"old_subnet"`
 			IPv6Subnet      string `json:"ipv6_subnet"`
 			IPv6Base        string `json:"ipv6_base"`
-			PrefixLen       int    `json:"prefix_len"`
-			ReboundProxies  int    `json:"rebound_proxies"`
-			HasCaps         bool   `json:"has_caps"`
+			PrefixLen        int    `json:"prefix_len"`
+			ReboundProxies   int    `json:"rebound_proxies"`
+			UpgradedFromIPv4 bool   `json:"upgraded_from_ipv4"`
+			HasCaps          bool   `json:"has_caps"`
 			OSType          string `json:"os_type"`
 			Arch            string `json:"arch"`
 			IPv4Ready       bool   `json:"ipv4_ready"`
@@ -647,7 +648,7 @@ func (s *Service) tunnelPushHandler() http.Handler {
 				if effectiveOld == "" && prevSubnet != "" && msg.IPv6Subnet != "" && prevSubnet != msg.IPv6Subnet {
 					effectiveOld = prevSubnet
 				}
-				if node.NodeKind == model.NodeKindIPv6 && node.Driver == model.DriverIPv4Only && msg.IPv6Subnet != "" {
+				if msg.UpgradedFromIPv4 || (node.NodeKind == model.NodeKindIPv6 && node.Driver == model.DriverIPv4Only && msg.IPv6Subnet != "") {
 					drv := msg.Driver
 					if drv == "" {
 						drv = "ipv6"
