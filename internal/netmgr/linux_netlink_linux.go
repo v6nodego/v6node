@@ -48,6 +48,11 @@ func (d *LinuxNetlinkDriver) SetNamespace(ns netns.NsHandle) {
 
 // NewLinuxDriver creates and initializes a LinuxNetlinkDriver for mode ("auto", "routed", "onlink").
 func NewLinuxDriver(ctx context.Context, mode, ifaceOverride, subnetOverride string) (*LinuxNetlinkDriver, error) {
+	return NewLinuxDriverWithTimeout(ctx, mode, ifaceOverride, subnetOverride, 15*time.Second)
+}
+
+// NewLinuxDriverWithTimeout creates a LinuxNetlinkDriver retrying IPv6 detection for up to maxWait.
+func NewLinuxDriverWithTimeout(ctx context.Context, mode, ifaceOverride, subnetOverride string, maxWait time.Duration) (*LinuxNetlinkDriver, error) {
 	if mode == "" {
 		mode = model.DriverAuto
 	}
@@ -55,18 +60,25 @@ func NewLinuxDriver(ctx context.Context, mode, ifaceOverride, subnetOverride str
 	if err != nil {
 		return nil, fmt.Errorf("netlink handle: %w", err)
 	}
-	return NewLinuxDriverWithHandle(ctx, h, mode, ifaceOverride, subnetOverride)
+	return newLinuxDriverWithHandleTimeout(ctx, h, mode, ifaceOverride, subnetOverride, maxWait)
 }
 
 // NewLinuxDriverWithHandle allows injecting a netlink.Handle bound to a specific netns (used by netns tests).
 func NewLinuxDriverWithHandle(ctx context.Context, h *netlink.Handle, mode, ifaceOverride, subnetOverride string) (*LinuxNetlinkDriver, error) {
+	return newLinuxDriverWithHandleTimeout(ctx, h, mode, ifaceOverride, subnetOverride, 15*time.Second)
+}
+
+func newLinuxDriverWithHandleTimeout(ctx context.Context, h *netlink.Handle, mode, ifaceOverride, subnetOverride string, maxWait time.Duration) (*LinuxNetlinkDriver, error) {
+	if maxWait < 0 {
+		maxWait = 0
+	}
 	d := &LinuxNetlinkDriver{
 		handle:         h,
 		mode:           mode,
 		ifaceOverride:  ifaceOverride,
 		subnetOverride: subnetOverride,
 	}
-	if err := d.detectWithRetry(ctx, ifaceOverride, subnetOverride, 15*time.Second); err != nil {
+	if err := d.detectWithRetry(ctx, ifaceOverride, subnetOverride, maxWait); err != nil {
 		h.Close()
 		return nil, err
 	}

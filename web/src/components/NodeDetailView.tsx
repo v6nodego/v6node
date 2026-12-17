@@ -1352,6 +1352,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   const isRelay = node.node_kind === 'relay';
   const isExit = node.node_kind === 'exit';
   const isNativeIPv6 = !isVPN && !isRelay && !isExit;
+  const isIPv4OnlyNative = isNativeIPv6 && (node.driver === 'ipv4-only' || !node.ipv6_subnet);
 
   const selectedProxyList = proxies.filter((p) => selectedKeys.includes(proxyKey(p)));
   const attachedPartnerIds = new Set(
@@ -1555,6 +1556,8 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                       ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'
                       : isExit
                       ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                      : isIPv4OnlyNative
+                      ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
                       : 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
                   }`}
                 >
@@ -1564,6 +1567,8 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                     ? 'Relay (Node hỗ trợ)'
                     : isExit
                     ? `NAT Exit · ${(node.os_type || 'OS').toUpperCase()}`
+                    : isIPv4OnlyNative
+                    ? 'IPv6 · Tạm chạy IPv4'
                     : 'IPv6'}
                 </span>
                 <span
@@ -1689,6 +1694,30 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
         onProgress={() => void loadAll()}
         onNotify={notify}
       />
+
+      {isIPv4OnlyNative && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+          <div className="space-y-0.5">
+            <div className="font-semibold text-amber-300">
+              VPS hiện chưa có IPv6 khả dụng — đang chạy tạm chế độ IPv4-only
+            </div>
+            <div className="text-amber-200/90">
+              Node tự động quét IPv6 mỗi 30 giây. Proxy chế độ <code className="font-mono text-amber-100">-64</code> /{' '}
+              <code className="font-mono text-amber-100">-46</code> đang chạy bằng IPv4 và sẽ tự động nhận IPv6 ngay khi VPS có subnet IPv6; chế độ{' '}
+              <code className="font-mono text-amber-100">-4</code> giữ nguyên IPv4 thuần.
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleSync()}
+            disabled={!node.online || busy}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-500/20 hover:bg-amber-500/30 disabled:opacity-40 px-3 py-1.5 text-xs font-semibold text-amber-100 cursor-pointer shrink-0"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
+            Kiểm tra IPv6 ngay
+          </button>
+        </div>
+      )}
 
       {/* Node Config Cards: DNS + Quota (hidden on NAT Exit Node) */}
       {!isExit && (
@@ -2300,7 +2329,9 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                 >
                   <option value="">Đổi mode ({selectedKeys.length})...</option>
                   <option value="64">-64 (IPv6 → IPv4)</option>
-                  <option value="6">-6 (IPv6 thuần)</option>
+                  <option value="6" disabled={isIPv4OnlyNative}>
+                    -6 (IPv6 thuần{isIPv4OnlyNative ? ' — cần IPv6' : ''})
+                  </option>
                   <option value="4">-4 (IPv4 thuần)</option>
                   <option value="46">-46 (IPv4 → IPv6)</option>
                 </select>
@@ -2554,7 +2585,15 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                         </div>
                       ) : (
                         <>
-                          <div>{p.egress_ip}</div>
+                          <div>
+                            {p.egress_ip ? (
+                              p.egress_ip
+                            ) : p.egress_family === 'ipv6' ? (
+                              <span className="text-amber-300">Chờ IPv6 (đang chạy IPv4)</span>
+                            ) : (
+                              '—'
+                            )}
+                          </div>
                           <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-500">
                             <select
                               value={getProxyEgressMode(p)}
@@ -2564,7 +2603,9 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                               className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-300 disabled:opacity-50 cursor-pointer"
                             >
                               <option value="64">-64</option>
-                              <option value="6">-6</option>
+                              <option value="6" disabled={isIPv4OnlyNative}>
+                                -6{isIPv4OnlyNative ? ' (cần IPv6)' : ''}
+                              </option>
                               <option value="4">-4</option>
                               <option value="46">-46</option>
                             </select>
@@ -3221,8 +3262,16 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                   onChange={(e) => setBulkEgressMode(e.target.value as '64' | '6' | '4' | '46')}
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                 >
-                  <option value="64">-64 — Ưu tiên IPv6, fallback IPv4 (mặc định)</option>
-                  <option value="6">-6 — IPv6 thuần (từ chối đích chỉ có IPv4)</option>
+                  <option value="64">
+                    {isIPv4OnlyNative
+                      ? '-64 — Tạm chạy IPv4, tự nâng lên IPv6 khi VPS có IPv6 (khuyên dùng)'
+                      : '-64 — Ưu tiên IPv6, fallback IPv4 (mặc định)'}
+                  </option>
+                  <option value="6" disabled={isIPv4OnlyNative}>
+                    {isIPv4OnlyNative
+                      ? '-6 — IPv6 thuần (VPS hiện chưa có IPv6)'
+                      : '-6 — IPv6 thuần (từ chối đích chỉ có IPv4)'}
+                  </option>
                   <option value="4">-4 — IPv4 thuần (dùng IPv4 VPS)</option>
                   <option value="46">-46 — Ưu tiên IPv4, fallback IPv6</option>
                 </select>

@@ -522,6 +522,13 @@ journalctl -u v6node-vpn -f`}</pre>
                               </span>
                             </div>
                           </>
+                        ) : n.driver === 'ipv4-only' || !n.ipv6_subnet ? (
+                          <>
+                            <div className="text-amber-300">Chờ IPv6 (đang chạy IPv4)</div>
+                            <span className="inline-block mt-0.5 rounded bg-amber-500/15 border border-amber-500/30 px-1.5 py-0.5 text-[10px] text-amber-300 uppercase">
+                              {n.driver || 'ipv4-only'}
+                            </span>
+                          </>
                         ) : (
                           <>
                             <div className="text-slate-200">{n.ipv6_subnet || '—'}</div>

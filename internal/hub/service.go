@@ -611,6 +611,8 @@ func (s *Service) tunnelPushHandler() http.Handler {
 	mux.HandleFunc("POST /_tunnel/meta", func(w http.ResponseWriter, r *http.Request) {
 		nodeID := r.Header.Get("X-V6Node-ID")
 		var msg struct {
+			Driver          string `json:"driver"`
+			Iface           string `json:"iface"`
 			OldSubnet       string `json:"old_subnet"`
 			IPv6Subnet      string `json:"ipv6_subnet"`
 			IPv6Base        string `json:"ipv6_base"`
@@ -627,8 +629,8 @@ func (s *Service) tunnelPushHandler() http.Handler {
 		if err := json.NewDecoder(r.Body).Decode(&msg); err == nil && nodeID != "" && (msg.IPv6Subnet != "" || msg.HasCaps) {
 			if node, err := s.repo.GetNode(r.Context(), nodeID); err == nil && node != nil {
 				prevSubnet := node.IPv6Subnet
-				if msg.IPv6Subnet != "" {
-					_ = s.repo.UpdateNodeSessionInfo(r.Context(), nodeID, "", "", msg.IPv6Subnet, msg.IPv6Base, "", node.SessionEpoch)
+				if msg.IPv6Subnet != "" || msg.Driver != "" {
+					_ = s.repo.UpdateNodeSessionInfo(r.Context(), nodeID, "", msg.Driver, msg.IPv6Subnet, msg.IPv6Base, "", node.SessionEpoch)
 				}
 				if node.NodeKind == model.NodeKindExit && msg.HasCaps {
 					_ = s.repo.UpdateNodeExitCapabilities(r.Context(), nodeID, msg.OSType, msg.Arch, msg.IPv6Subnet, msg.IPv6Base,
@@ -645,7 +647,16 @@ func (s *Service) tunnelPushHandler() http.Handler {
 				if effectiveOld == "" && prevSubnet != "" && msg.IPv6Subnet != "" && prevSubnet != msg.IPv6Subnet {
 					effectiveOld = prevSubnet
 				}
-				if (effectiveOld != "" && msg.IPv6Subnet != "" && effectiveOld != msg.IPv6Subnet) || msg.ReboundProxies > 0 {
+				if node.NodeKind == model.NodeKindIPv6 && node.Driver == model.DriverIPv4Only && msg.IPv6Subnet != "" {
+					drv := msg.Driver
+					if drv == "" {
+						drv = "ipv6"
+					}
+					alertMsg := fmt.Sprintf("Node %s đã phát hiện IPv6 khả dụng (%s) và tự động nâng cấp từ IPv4-only sang %s (đã cấp IPv6 cho %d proxy)",
+						node.Name, msg.IPv6Subnet, drv, msg.ReboundProxies)
+					_ = s.repo.RecordAlert(r.Context(), "info", "prefix", nodeID, alertMsg)
+					s.notifyTelegram(r.Context(), "🌐 "+alertMsg)
+				} else if (effectiveOld != "" && msg.IPv6Subnet != "" && effectiveOld != msg.IPv6Subnet) || msg.ReboundProxies > 0 {
 					alertMsg := fmt.Sprintf("Node %s tự phục hồi sau khi ISP đổi IPv6 prefix: %s -> %s (đã tái cấp phát %d proxy, giữ nguyên port & user:pass)",
 						node.Name, effectiveOld, msg.IPv6Subnet, msg.ReboundProxies)
 					_ = s.repo.RecordAlert(r.Context(), "warning", "prefix", nodeID, alertMsg)
@@ -926,10 +937,11 @@ func (s *Service) syncNodeNow(ctx context.Context, nodeID string, refreshPrefix 
 		return decErr
 	}
 
-	// Keep node IPv6 subnet / base / Exit capabilities fresh on every sync (including manual Sync button!)
+	// Keep node driver / IPv6 subnet / base / Exit capabilities fresh on every sync (including manual Sync button!)
 	if out.Node != nil {
-		if out.Node.IPv6Subnet != "" && (out.Node.IPv6Subnet != node.IPv6Subnet || out.Node.IPv6Base != node.IPv6Base) {
-			_ = s.repo.UpdateNodeSessionInfo(ctx, nodeID, "", "", out.Node.IPv6Subnet, out.Node.IPv6Base, out.Node.Version, node.SessionEpoch)
+		if (out.Node.IPv6Subnet != "" && (out.Node.IPv6Subnet != node.IPv6Subnet || out.Node.IPv6Base != node.IPv6Base)) ||
+			(out.Node.Driver != "" && out.Node.Driver != node.Driver) {
+			_ = s.repo.UpdateNodeSessionInfo(ctx, nodeID, "", out.Node.Driver, out.Node.IPv6Subnet, out.Node.IPv6Base, out.Node.Version, node.SessionEpoch)
 		}
 		if node.NodeKind == model.NodeKindExit &&
 			(out.Node.IPv6Subnet != node.IPv6Subnet || out.Node.IPv6Base != node.IPv6Base ||

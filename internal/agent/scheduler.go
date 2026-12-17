@@ -63,6 +63,9 @@ func (s *Service) runScheduler(ctx context.Context) {
 }
 
 func (s *Service) runAutoRotatePass(ctx context.Context) {
+	if !s.hasUsableIPv6() {
+		return
+	}
 	proxies, err := s.repo.ListProxies(ctx)
 	if err != nil {
 		return

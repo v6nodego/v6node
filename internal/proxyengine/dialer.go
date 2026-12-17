@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -21,7 +22,13 @@ type EgressDialer struct {
 	ConnectTimeout  time.Duration
 	KeepAlive       time.Duration
 	UseFreebind     bool
+	freebindDyn     atomic.Bool
 	MockLocalBypass bool // When true (--driver=mock), skips binding unowned mock IPv6 addresses
+}
+
+// SetFreebind dynamically updates whether IPV6_FREEBIND is enabled (e.g. after hot-upgrading from ipv4-only).
+func (d *EgressDialer) SetFreebind(v bool) {
+	d.freebindDyn.Store(v)
 }
 
 // NewEgressDialer builds an EgressDialer with recommended defaults.
@@ -82,12 +89,18 @@ func (d *EgressDialer) DialTarget(ctx context.Context, host string, port int, fa
 	var attempts []attempt
 
 	appendV6 := func() {
+		// When a node is temporarily in ipv4-only fallback mode, a -64/-46 proxy has no IPv6
+		// egressIP yet; skip unreachable tcp6 attempts and go straight to tcp4 with zero latency!
+		if !srcV6.IsValid() && !d.MockLocalBypass && ipv4Fallback {
+			return
+		}
+		useFB := d.UseFreebind || d.freebindDyn.Load()
 		for _, ip := range v6Addrs {
 			var la net.Addr
 			fb := false
 			if srcV6.IsValid() && !d.MockLocalBypass {
 				la = &net.TCPAddr{IP: net.IP(srcV6.AsSlice()), Port: 0}
-				fb = d.UseFreebind
+				fb = useFB
 			}
 			attempts = append(attempts, attempt{network: "tcp6", dst: ip, localAddr: la, freebind: fb})
 		}

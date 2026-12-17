@@ -192,6 +192,50 @@ echo "  Modes: IPv6=${INSTALL_IPV6} | VPN=${INSTALL_VPN} | Relay=${INSTALL_RELAY
 echo "======================================================================"
 
 # Helper: check if an agent socket is already enrolled AND actively connected to Hub.
+# Helper: wait for a systemd service to create its Unix control socket,
+# aborting early if the service fails and dumping recent journalctl diagnostics.
+wait_for_service_socket() {
+  local svc="$1"
+  local sock="$2"
+  local timeout_sec="${3:-20}"
+  local max_ticks=$(( timeout_sec * 5 ))
+  local i=0
+
+  while (( i < max_ticks )); do
+    if [[ -S "$sock" ]]; then
+      return 0
+    fi
+    if (( i >= 5 && i % 5 == 0 )); then
+      local active_state sub_state result
+      active_state=$(systemctl show -p ActiveState --value "$svc" 2>/dev/null || true)
+      sub_state=$(systemctl show -p SubState --value "$svc" 2>/dev/null || true)
+      result=$(systemctl show -p Result --value "$svc" 2>/dev/null || true)
+      if [[ "$active_state" == "failed" || "$sub_state" == "failed" || "$sub_state" == "auto-restart" ]]; then
+        echo "" >&2
+        echo "❌ Dịch vụ ${svc} khởi động thất bại (state=${active_state}/${sub_state}, result=${result})!" >&2
+        break
+      fi
+    fi
+    sleep 0.2
+    i=$(( i + 1 ))
+  done
+
+  if [[ -S "$sock" ]]; then
+    return 0
+  fi
+
+  echo "" >&2
+  echo "❌ Không thấy socket điều khiển ${sock} sau ${timeout_sec}s — kiểm tra nhật ký ${svc}:" >&2
+  echo "----------------------------------------------------------------------" >&2
+  journalctl -u "$svc" -n 25 --no-pager >&2 || systemctl status "$svc" --no-pager -l >&2 || true
+  echo "----------------------------------------------------------------------" >&2
+  if journalctl -u "$svc" -n 25 --no-pager 2>/dev/null | grep -q "226/NAMESPACE"; then
+    echo "💡 Gợi ý: VPS/Container LXC chưa bật nesting cho systemd sandboxing — bật nesting hoặc gỡ các dòng Protect*/Private* trong /etc/systemd/system/${svc}." >&2
+  fi
+  echo "💡 Xem thêm: journalctl -u ${svc} -n 50 --no-pager" >&2
+  return 1
+}
+
 # If the node was deleted/revoked on Hub (hub_connected=false) or FORCE_REENROLL=1, re-enroll with the new token!
 maybe_enroll_node() {
   local sock="$1"
@@ -456,10 +500,12 @@ EOF
   systemctl enable --now v6node.service
   systemctl restart v6node.service
 
-  for _ in $(seq 1 30); do
-    [[ -S /run/v6node/agent.sock ]] && break
-    sleep 0.2
-  done
+  wait_for_service_socket v6node.service /run/v6node/agent.sock 20
+
+  V6_BOOT_JSON=$(v6node status --json 2>/dev/null || true)
+  if echo "$V6_BOOT_JSON" | grep -q '"driver":"ipv4-only"'; then
+    echo "ℹ️  VPS hiện chưa có IPv6 khả dụng — v6node đang chạy tạm chế độ IPv4-only và tự động quét/nâng cấp sang IPv6 mỗi 30 giây."
+  fi
 
   if [[ -n "$RESTORE_FROM_HUB" && -n "$RESTORE_TOKEN" && -n "$HUB_URL" ]]; then
     echo "♻️  Đang khôi phục Node ${RESTORE_FROM_HUB} từ Hub..."
@@ -645,10 +691,7 @@ EOF
   systemctl enable --now v6node-vpn.service
   systemctl restart v6node-vpn.service
 
-  for _ in $(seq 1 30); do
-    [[ -S /run/v6node-vpn/agent.sock ]] && break
-    sleep 0.2
-  done
+  wait_for_service_socket v6node-vpn.service /run/v6node-vpn/agent.sock 20
 
   if [[ "$INSTALL_IPV6" != true && -n "$RESTORE_FROM_HUB" && -n "$RESTORE_TOKEN" && -n "$HUB_URL" ]]; then
     echo "♻️  Đang khôi phục VPN Node ${RESTORE_FROM_HUB} từ Hub..."
@@ -790,10 +833,7 @@ EOF
   systemctl enable --now v6node-relay.service
   systemctl restart v6node-relay.service
 
-  for _ in $(seq 1 30); do
-    [[ -S /run/v6node-relay/agent.sock ]] && break
-    sleep 0.2
-  done
+  wait_for_service_socket v6node-relay.service /run/v6node-relay/agent.sock 20
 
   if [[ -n "$RELAY_ENROLL_TOKEN" && -n "$HUB_URL" ]]; then
     maybe_enroll_node /run/v6node-relay/agent.sock "Relay Node" "$HUB_URL" "$RELAY_ENROLL_TOKEN"
@@ -860,10 +900,7 @@ EOF
   systemctl enable --now v6node-exit.service
   systemctl restart v6node-exit.service
 
-  for _ in $(seq 1 30); do
-    [[ -S /run/v6node-exit/agent.sock ]] && break
-    sleep 0.2
-  done
+  wait_for_service_socket v6node-exit.service /run/v6node-exit/agent.sock 20
 
   if [[ -n "$EXIT_ENROLL_TOKEN" && -n "$HUB_URL" ]]; then
     maybe_enroll_node /run/v6node-exit/agent.sock "NAT Exit Node" "$HUB_URL" "$EXIT_ENROLL_TOKEN"

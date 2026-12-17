@@ -299,6 +299,10 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if r.driver.Mode() == model.DriverIPv4Only {
+		return nil
+	}
+
 	addrs, err := r.store.ListManagedAddrs(ctx)
 	if err != nil {
 		return fmt.Errorf("list managed_addrs: %w", err)
@@ -431,6 +435,10 @@ func (r *Reconciler) Run(ctx context.Context) {
 func (r *Reconciler) handleAddrDeleted(ctx context.Context, ip netip.Addr) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	if r.driver.Mode() == model.DriverIPv4Only {
+		return
+	}
 
 	addrs, err := r.store.ListManagedAddrs(ctx)
 	if err != nil {

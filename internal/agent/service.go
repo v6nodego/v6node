@@ -59,6 +59,8 @@ type Config struct {
 	MaxConnsPerPort    int
 	ClientAllowlist    []string
 	PrefixSettleWait   time.Duration // Debounce wait to confirm dynamic IPv6 prefix stability before mass rebind (default 10s in production, 0 in mock unless set)
+	InitialDriver      netmgr.NetDriver
+	UpgradeDriverFn    func(ctx context.Context) (netmgr.NetDriver, error)
 	Logger             *slog.Logger
 }
 
@@ -68,7 +70,7 @@ type Service struct {
 	logger     *slog.Logger
 	logBuf     *logbuf.RingBuffer
 	repo       *db.NodeRepo
-	driver     netmgr.NetDriver
+	driver     *netmgr.SwappableDriver
 	reconciler *netmgr.Reconciler
 	ssrf       *proxyengine.SSRFGuard
 	dialer     *proxyengine.EgressDialer
@@ -144,17 +146,25 @@ func NewService(ctx context.Context, cfg Config) (*Service, error) {
 		return nil, fmt.Errorf("identity key: %w", err)
 	}
 
-	// Initialize NetDriver (mock or linux netlink)
-	var driver netmgr.NetDriver
-	if cfg.DriverMode == model.DriverMock {
-		driver, err = netmgr.NewMockNetDriver(cfg.IPv6Subnet, "", "127.0.0.1")
+	// Initialize NetDriver (mock, injected, linux netlink, or automatic ipv4-only fallback when IPv6 is not yet available)
+	var rawDriver netmgr.NetDriver
+	if cfg.InitialDriver != nil {
+		rawDriver = cfg.InitialDriver
+	} else if cfg.DriverMode == model.DriverMock {
+		rawDriver, err = netmgr.NewMockNetDriver(cfg.IPv6Subnet, "", "127.0.0.1")
+		if err != nil {
+			_ = repo.Close()
+			return nil, fmt.Errorf("init net driver (%s): %w", cfg.DriverMode, err)
+		}
 	} else {
-		driver, err = netmgr.NewLinuxDriver(ctx, cfg.DriverMode, cfg.Iface, cfg.IPv6Subnet)
+		rawDriver, err = netmgr.NewLinuxDriverWithTimeout(ctx, cfg.DriverMode, cfg.Iface, cfg.IPv6Subnet, 3*time.Second)
+		if err != nil {
+			cfg.Logger.Warn("no usable IPv6 route/prefix detected at startup; starting in ipv4-only fallback mode (will auto-upgrade when IPv6 becomes available)",
+				"mode", cfg.DriverMode, "iface", cfg.Iface, "err", err)
+			rawDriver = netmgr.NewIPv4OnlyDriver(cfg.Iface, err.Error())
+		}
 	}
-	if err != nil {
-		_ = repo.Close()
-		return nil, fmt.Errorf("init net driver (%s): %w", cfg.DriverMode, err)
-	}
+	driver := netmgr.NewSwappableDriver(rawDriver)
 
 	// Initialize persisted quota defaults if not already stored
 	if v, _ := repo.GetMeta(ctx, "port_start"); v == "" {
@@ -210,6 +220,11 @@ func NewService(ctx context.Context, cfg Config) (*Service, error) {
 		settleWait = 10 * time.Second
 	}
 
+	var initSubnet netip.Prefix
+	if driver.Mode() != model.DriverIPv4Only {
+		initSubnet = driver.Info().IPv6Subnet
+	}
+
 	return &Service{
 		cfg:                 cfg,
 		logger:              cfg.Logger,
@@ -226,7 +241,7 @@ func NewService(ctx context.Context, cfg Config) (*Service, error) {
 		bootID:              tunnel.ReadBootID(),
 		startedAt:           time.Now(),
 		prefixSettleWait:    settleWait,
-		lastCommittedSubnet: driver.Info().IPv6Subnet,
+		lastCommittedSubnet: initSubnet,
 		ipv4Public:          ipv4Pub,
 	}, nil
 }
@@ -238,17 +253,19 @@ func (s *Service) Start(ctx context.Context) error {
 		return fmt.Errorf("net driver setup: %w", err)
 	}
 	// If ISP/router changed the IPv6 prefix while VPS was powered off, rebind stale proxies on boot.
-	if nRebound, err := s.rebindStaleIPv6Locked(ctx, "boot-prefix-changed", false); err != nil {
-		s.logger.Warn("boot prefix rebind completed with warnings", "err", err)
-	} else if nRebound > 0 {
-		s.logger.Info("rebound IPv6 proxies to new subnet on boot", "count", nRebound, "subnet", s.driver.Info().IPv6Subnet.String())
-	}
-	s.rebindMu.Lock()
-	s.lastCommittedSubnet = s.driver.Info().IPv6Subnet
-	s.rebindMu.Unlock()
+	if s.hasUsableIPv6() {
+		if nRebound, err := s.rebindStaleIPv6Locked(ctx, "boot-prefix-changed", false); err != nil {
+			s.logger.Warn("boot prefix rebind completed with warnings", "err", err)
+		} else if nRebound > 0 {
+			s.logger.Info("rebound IPv6 proxies to new subnet on boot", "count", nRebound, "subnet", s.driver.Info().IPv6Subnet.String())
+		}
+		s.rebindMu.Lock()
+		s.lastCommittedSubnet = s.driver.Info().IPv6Subnet
+		s.rebindMu.Unlock()
 
-	if err := s.reconciler.ReconcileOnce(ctx); err != nil {
-		s.logger.Warn("initial reconcile completed with warnings", "err", err)
+		if err := s.reconciler.ReconcileOnce(ctx); err != nil {
+			s.logger.Warn("initial reconcile completed with warnings", "err", err)
+		}
 	}
 	s.refreshSSRFLocalIPs()
 	s.enforceProxyQuotas(ctx)
@@ -257,11 +274,12 @@ func (s *Service) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("load proxies: %w", err)
 	}
+	canV6 := s.hasUsableIPv6()
 	for _, p := range proxies {
 		if !p.Enabled {
 			continue
 		}
-		if p.EgressIP != "" && !p.SharedBase {
+		if canV6 && p.EgressIP != "" && !p.SharedBase {
 			if ip, err := netip.ParseAddr(p.EgressIP); err == nil && ip.Unmap().Is6() {
 				_ = s.reconciler.AcquireIP(ctx, p.Port, ip.Unmap())
 			}
@@ -387,20 +405,108 @@ func (s *Service) hasStaleIPv6Proxies(ctx context.Context, subnet netip.Prefix) 
 	return false, nil
 }
 
+func (s *Service) hasUsableIPv6() bool {
+	if s.driver == nil || s.driver.Mode() == model.DriverIPv4Only {
+		return false
+	}
+	info := s.driver.Info()
+	return netmgr.ValidatePrefix(info.IPv6Subnet) == nil
+}
+
+func formatNetAddr(a netip.Addr) string {
+	if !a.IsValid() {
+		return ""
+	}
+	return a.String()
+}
+
+func formatNetPrefix(p netip.Prefix) string {
+	if !p.IsValid() {
+		return ""
+	}
+	return p.String()
+}
+
+// tryUpgradeIPv6DriverLocked probes for a newly available IPv6 /64 prefix when running in ipv4-only fallback mode
+// and atomically hot-upgrades the SwappableDriver without dropping active IPv4 proxy connections.
+// Caller must hold rebindMu.
+func (s *Service) tryUpgradeIPv6DriverLocked(ctx context.Context) (bool, error) {
+	if s.hasUsableIPv6() {
+		return false, nil
+	}
+	if s.cfg.DriverMode == model.DriverMock && s.cfg.UpgradeDriverFn == nil {
+		return false, nil
+	}
+	var (
+		newDrv netmgr.NetDriver
+		err    error
+	)
+	if s.cfg.UpgradeDriverFn != nil {
+		newDrv, err = s.cfg.UpgradeDriverFn(ctx)
+	} else {
+		newDrv, err = netmgr.NewLinuxDriverWithTimeout(ctx, s.cfg.DriverMode, s.cfg.Iface, s.cfg.IPv6Subnet, 2*time.Second)
+	}
+	if err != nil || newDrv == nil {
+		return false, nil
+	}
+	info := newDrv.Info()
+	if err := netmgr.ValidatePrefix(info.IPv6Subnet); err != nil {
+		_ = newDrv.Close()
+		return false, nil
+	}
+	if err := newDrv.Setup(ctx); err != nil {
+		_ = newDrv.Close()
+		return false, err
+	}
+	oldDrv := s.driver.Swap(newDrv)
+	if oldDrv != nil {
+		_ = oldDrv.Close()
+	}
+	s.dialer.SetFreebind(newDrv.UsesFreebind())
+	s.logger.Info("IPv6 prefix became available; hot-upgraded node from ipv4-only to IPv6 driver",
+		"driver", newDrv.Mode(),
+		"iface", info.Iface,
+		"subnet", info.IPv6Subnet.String(),
+		"base", formatNetAddr(info.IPv6Base),
+	)
+	return true, nil
+}
+
 func (s *Service) checkAndRebindSubnet(ctx context.Context, settle bool) (int, error) {
 	s.rebindMu.Lock()
 	defer s.rebindMu.Unlock()
 
+	upgraded := false
+	if !s.hasUsableIPv6() {
+		var upErr error
+		upgraded, upErr = s.tryUpgradeIPv6DriverLocked(ctx)
+		if !upgraded {
+			return 0, upErr
+		}
+	}
+
 	origSubnet := s.lastCommittedSubnet
-	if !origSubnet.IsValid() {
+	if upgraded {
+		origSubnet = netip.Prefix{}
+	} else if !origSubnet.IsValid() {
 		origSubnet = s.driver.Info().IPv6Subnet
 	}
 
-	newInfo, changed, err := s.driver.RefreshInfo()
-	if err != nil {
-		return 0, err
+	var (
+		newInfo netmgr.NetInfo
+		changed bool
+		err     error
+	)
+	if upgraded {
+		newInfo = s.driver.Info()
+		changed = true
+	} else {
+		newInfo, changed, err = s.driver.RefreshInfo()
+		if err != nil {
+			return 0, err
+		}
 	}
-	subnetDiffers := newInfo.IPv6Subnet.IsValid() && origSubnet.IsValid() && newInfo.IPv6Subnet != origSubnet
+	subnetDiffers := newInfo.IPv6Subnet.IsValid() && (!origSubnet.IsValid() || newInfo.IPv6Subnet != origSubnet)
 	if !changed && !subnetDiffers {
 		hasStale, listErr := s.hasStaleIPv6Proxies(ctx, newInfo.IPv6Subnet)
 		if listErr != nil {
@@ -415,7 +521,7 @@ func (s *Service) checkAndRebindSubnet(ctx context.Context, settle bool) (int, e
 	// Anti-Flap Debounce / Settle Window: wait until the new dynamic prefix remains unchanged for
 	// PrefixSettleWait (default 10s). If the router flaps A -> B -> C within seconds, B is skipped
 	// completely and all proxies rebind ONCE directly from A -> C!
-	if settle && s.prefixSettleWait > 0 && newInfo.IPv6Subnet.IsValid() {
+	if settle && !upgraded && s.prefixSettleWait > 0 && newInfo.IPv6Subnet.IsValid() {
 		candidate := newInfo.IPv6Subnet
 		s.logger.Info("IPv6 prefix change detected; waiting for prefix to settle before rebinding",
 			"old_subnet", origSubnet.String(),
@@ -459,22 +565,30 @@ func (s *Service) checkAndRebindSubnet(ctx context.Context, settle bool) (int, e
 		}
 	}
 
+	reason := "prefix-changed"
+	if upgraded {
+		reason = "ipv6-available"
+		// If the node previously had same-subnet IPv6 proxies before booting into ipv4-only,
+		// ensure their managed_addrs are re-applied on the newly upgraded driver immediately.
+		_ = s.reconciler.ReconcileOnce(ctx)
+	}
 	s.applyMu.Lock()
-	rebound, rebindErr := s.rebindStaleIPv6Locked(ctx, "prefix-changed", true)
+	rebound, rebindErr := s.rebindStaleIPv6Locked(ctx, reason, true)
 	s.applyMu.Unlock()
 
 	if rebindErr == nil || rebound > 0 {
 		s.lastCommittedSubnet = newInfo.IPv6Subnet
 	}
 
-	if rebound > 0 || newInfo.IPv6Subnet != origSubnet {
+	if rebound > 0 || newInfo.IPv6Subnet != origSubnet || upgraded {
 		s.logger.Info("dynamic IPv6 prefix change handled automatically",
-			"old_subnet", origSubnet.String(),
-			"new_subnet", newInfo.IPv6Subnet.String(),
+			"old_subnet", formatNetPrefix(origSubnet),
+			"new_subnet", formatNetPrefix(newInfo.IPv6Subnet),
+			"driver", newInfo.DriverMode,
 			"rebound_proxies", rebound,
 		)
 		s.refreshSSRFLocalIPs()
-		s.pushSubnetMetaToHub(ctx, origSubnet.String(), newInfo, rebound)
+		s.pushSubnetMetaToHub(ctx, formatNetPrefix(origSubnet), newInfo, rebound)
 		s.notifyHubOutbox()
 	}
 	return rebound, rebindErr
@@ -485,10 +599,10 @@ func (s *Service) checkAndRebindSubnet(ctx context.Context, settle bool) (int, e
 // preserving 100% of ports and credentials while minimizing lock duration for 1000+ proxies.
 // Caller must hold applyMu (except during Start before concurrent access begins).
 func (s *Service) rebindStaleIPv6Locked(ctx context.Context, reason string, hotSwap bool) (int, error) {
-	info := s.driver.Info()
-	if !info.IPv6Subnet.IsValid() {
+	if !s.hasUsableIPv6() {
 		return 0, nil
 	}
+	info := s.driver.Info()
 
 	proxies, err := s.repo.ListProxies(ctx)
 	if err != nil {
@@ -564,9 +678,13 @@ func (s *Service) rebindStaleIPv6Locked(ctx context.Context, reason string, hotS
 			rbCancel()
 			return 0, recErr
 		}
+		grace := time.Duration(0)
+		if reason == "ipv6-available" {
+			// Active IPv4 fallback sockets are still healthy; let them drain gracefully while new conns use IPv6.
+			grace = 10 * time.Second
+		}
 		for _, sw := range swaps {
-			// Old ISP prefix is already dead; force-drop stale sockets immediately in O(1)
-			_ = s.engine.RotatePort(sw.proxy, sw.oldGen, 0, nil)
+			_ = s.engine.RotatePort(sw.proxy, sw.oldGen, grace, nil)
 		}
 		rebound = len(rotEntries)
 	}
@@ -611,9 +729,11 @@ func (s *Service) pushSubnetMetaToHub(ctx context.Context, oldSubnet string, inf
 	nodeID, _ := s.repo.GetMeta(ctx, "node_id")
 	_ = cli.PushToHub(ctx, "/_tunnel/meta", map[string]any{
 		"node_id":         nodeID,
+		"driver":          info.DriverMode,
+		"iface":           info.Iface,
 		"old_subnet":      oldSubnet,
-		"ipv6_subnet":     info.IPv6Subnet.String(),
-		"ipv6_base":       info.IPv6Base.String(),
+		"ipv6_subnet":     formatNetPrefix(info.IPv6Subnet),
+		"ipv6_base":       formatNetAddr(info.IPv6Base),
 		"prefix_len":      info.PrefixLen,
 		"rebound_proxies": rebound,
 	})
@@ -621,7 +741,7 @@ func (s *Service) pushSubnetMetaToHub(ctx context.Context, oldSubnet string, inf
 
 func (s *Service) Repo() *db.NodeRepo          { return s.repo }
 func (s *Service) Engine() *proxyengine.Engine { return s.engine }
-func (s *Service) Driver() netmgr.NetDriver    { return s.driver }
+func (s *Service) Driver() netmgr.NetDriver    { return s.driver.Inner() }
 func (s *Service) SSRF() *proxyengine.SSRFGuard { return s.ssrf }
 func (s *Service) LogBuffer() *logbuf.RingBuffer { return s.logBuf }
 func (s *Service) PublicKeyB64() string {
@@ -703,6 +823,15 @@ func (s *Service) Status(ctx context.Context) model.NodeStatus {
 	hubConn := s.tunnelCli != nil && s.tunnelCli.IsConnected()
 	s.tunnelMu.RUnlock()
 
+	ipv6Base := ""
+	ipv6Subnet := ""
+	prefixLen := 0
+	if s.hasUsableIPv6() {
+		ipv6Base = formatNetAddr(info.IPv6Base)
+		ipv6Subnet = formatNetPrefix(info.IPv6Subnet)
+		prefixLen = info.PrefixLen
+	}
+
 	return model.NodeStatus{
 		NodeID:          nodeID,
 		NodeKind:        model.NodeKindIPv6,
@@ -712,9 +841,9 @@ func (s *Service) Status(ctx context.Context) model.NodeStatus {
 		Iface:           info.Iface,
 		IPv4LAN:         info.IPv4LAN,
 		IPv4Public:      ipv4Pub,
-		IPv6Base:        info.IPv6Base.String(),
-		IPv6Subnet:      info.IPv6Subnet.String(),
-		PrefixLen:       info.PrefixLen,
+		IPv6Base:        ipv6Base,
+		IPv6Subnet:      ipv6Subnet,
+		PrefixLen:       prefixLen,
 		PortStart:       ps,
 		MaxProxies:      mp,
 		ActiveProxies:   s.engine.ActivePorts(),
@@ -954,36 +1083,44 @@ func (s *Service) CreateProxy(ctx context.Context, req model.CreateProxyRequest)
 
 	egressIP := ""
 	if family == model.FamilyIPv6 {
-		info := s.driver.Info()
-		excl := s.buildExcludeSet(ctx)
-		var chosen netip.Addr
-		if req.EgressIP != "" {
-			chosen, err = netip.ParseAddr(req.EgressIP)
-			if err != nil || !chosen.Unmap().Is6() {
-				return nil, fmt.Errorf("invalid IPv6 egress_ip %q", req.EgressIP)
+		if !s.hasUsableIPv6() {
+			if !ipv4Fallback {
+				return nil, errors.New("VPS hiện chưa có subnet IPv6 (chế độ IPv4-only) — hãy dùng chế độ -4 (IPv4 thuần) hoặc -64 (tạm chạy IPv4, tự động nâng lên IPv6 khi khả dụng)")
 			}
-			chosen = chosen.Unmap()
-		} else if strings.EqualFold(req.IPv6Mode, "sequential") {
-			offStr, _ := s.repo.GetMeta(ctx, "seq_offset")
-			off, _ := strconv.ParseUint(offStr, 10, 64)
-			var nextOff uint64
-			chosen, nextOff, err = netmgr.GenerateSequential(info.IPv6Subnet, off, excl)
-			if err != nil {
-				return nil, err
-			}
-			_ = s.repo.SetMeta(ctx, "seq_offset", strconv.FormatUint(nextOff, 10))
+			// -64 on an IPv4-only VPS: run via IPv4 fallback now; auto-upgraded to IPv6 once prefix arrives!
+			egressIP = ""
 		} else {
-			chosen, err = netmgr.GenerateRandom(info.IPv6Subnet, excl)
-			if err != nil {
-				return nil, err
+			info := s.driver.Info()
+			excl := s.buildExcludeSet(ctx)
+			var chosen netip.Addr
+			if req.EgressIP != "" {
+				chosen, err = netip.ParseAddr(req.EgressIP)
+				if err != nil || !chosen.Unmap().Is6() {
+					return nil, fmt.Errorf("invalid IPv6 egress_ip %q", req.EgressIP)
+				}
+				chosen = chosen.Unmap()
+			} else if strings.EqualFold(req.IPv6Mode, "sequential") {
+				offStr, _ := s.repo.GetMeta(ctx, "seq_offset")
+				off, _ := strconv.ParseUint(offStr, 10, 64)
+				var nextOff uint64
+				chosen, nextOff, err = netmgr.GenerateSequential(info.IPv6Subnet, off, excl)
+				if err != nil {
+					return nil, err
+				}
+				_ = s.repo.SetMeta(ctx, "seq_offset", strconv.FormatUint(nextOff, 10))
+			} else {
+				chosen, err = netmgr.GenerateRandom(info.IPv6Subnet, excl)
+				if err != nil {
+					return nil, err
+				}
 			}
-		}
-		if !req.SharedBase {
-			if err := s.reconciler.AcquireIP(ctx, port, chosen); err != nil {
-				return nil, err
+			if !req.SharedBase {
+				if err := s.reconciler.AcquireIP(ctx, port, chosen); err != nil {
+					return nil, err
+				}
 			}
+			egressIP = chosen.String()
 		}
-		egressIP = chosen.String()
 	} else {
 		egressIP = s.driver.Info().IPv4LAN
 	}
@@ -1128,6 +1265,19 @@ func (s *Service) BulkCreate(ctx context.Context, req model.BulkCreateRequest) (
 		ipv4Fallback = fb
 		defaultNeedsV6 = needsV6
 	}
+	canV6 := s.hasUsableIPv6()
+	if !canV6 {
+		if req.EgressMode == "" {
+			// Default to -64 fallback on IPv4-only VPS so proxies run on IPv4 now and auto-upgrade to IPv6 when available!
+			defaultFamily = model.FamilyIPv6
+			ipv4Fallback = true
+			defaultNeedsV6 = false
+		} else if defaultNeedsV6 && !ipv4Fallback {
+			return nil, errors.New("VPS hiện chưa có subnet IPv6 (chế độ IPv4-only) — không thể tạo proxy IPv6 thuần (-6). Hãy chọn -4 (IPv4 thuần) hoặc -64 (tạm chạy IPv4, tự động nâng lên IPv6 khi khả dụng)")
+		} else {
+			defaultNeedsV6 = false
+		}
+	}
 
 	for i, port := range freePorts {
 		family := defaultFamily
@@ -1167,6 +1317,11 @@ func (s *Service) BulkCreate(ctx context.Context, req model.BulkCreateRequest) (
 		}
 
 		egressIP := info.IPv4LAN
+		if !canV6 && family == model.FamilyIPv6 {
+			// Waiting for IPv6 prefix: leave egressIP empty so dialer uses IPv4 fallback immediately
+			// and hot-upgrade automatically assigns a real IPv6 when the subnet arrives.
+			egressIP = ""
+		}
 		if needsV6 {
 			var chosen netip.Addr
 			if isSeq {
@@ -1276,7 +1431,17 @@ func (s *Service) applyEgressModeLocked(ctx context.Context, p *model.Proxy, mod
 	}
 
 	if needsV6 {
-		if !curV6.IsValid() {
+		if !s.hasUsableIPv6() {
+			if !fb {
+				return nil, errors.New("VPS hiện chưa có subnet IPv6 (chế độ IPv4-only) — không thể chuyển sang -6 (IPv6 thuần)")
+			}
+			if fam == model.FamilyIPv6 {
+				p.EgressIP = ""
+			} else {
+				p.EgressIP = info.IPv4LAN
+			}
+			p.SharedBase = false
+		} else if !curV6.IsValid() {
 			chosen, err := netmgr.GenerateRandom(info.IPv6Subnet, excl)
 			if err != nil {
 				return nil, err
@@ -1511,6 +1676,10 @@ func (s *Service) SetEgressModeBatch(ctx context.Context, req model.BulkEgressMo
 	defer s.applyMu.Unlock()
 
 	info := s.driver.Info()
+	canV6 := s.hasUsableIPv6()
+	if needsV6 && !canV6 && !fb {
+		return nil, errors.New("VPS hiện chưa có subnet IPv6 (chế độ IPv4-only) — không thể chuyển sang -6 (IPv6 thuần)")
+	}
 	excl := s.buildExcludeSet(ctx)
 	var (
 		updated     []model.Proxy
@@ -1531,7 +1700,14 @@ func (s *Service) SetEgressModeBatch(ctx context.Context, req model.BulkEgressMo
 			curV6 = a.Unmap()
 		}
 		if needsV6 {
-			if !curV6.IsValid() {
+			if !canV6 {
+				if fam == model.FamilyIPv6 {
+					p.EgressIP = ""
+				} else {
+					p.EgressIP = info.IPv4LAN
+				}
+				p.SharedBase = false
+			} else if !curV6.IsValid() {
 				chosen, err := netmgr.GenerateRandom(info.IPv6Subnet, excl)
 				if err != nil {
 					return nil, err
@@ -1647,6 +1823,10 @@ func (s *Service) DeleteProxies(ctx context.Context, ports []int, force bool) (*
 func (s *Service) RotateProxies(ctx context.Context, req model.RotateRequest) (*model.RotateResponse, error) {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
+
+	if !s.hasUsableIPv6() {
+		return nil, errors.New("VPS đang chạy chế độ IPv4-only (chưa có subnet IPv6 để xoay) — hệ thống đang tự quét IPv6 định kỳ mỗi 30 giây")
+	}
 
 	var targets []model.Proxy
 	if req.All {
@@ -2001,7 +2181,7 @@ func (s *Service) CheckProxy(ctx context.Context, port int, echoURL string) (*mo
 		return res, nil
 	}
 	res.ObservedEgressIP = obsIP
-	if p.EgressFamily == model.FamilyIPv6 {
+	if p.EgressFamily == model.FamilyIPv6 && p.EgressIP != "" {
 		exp, err1 := netip.ParseAddr(p.EgressIP)
 		got, err2 := netip.ParseAddr(obsIP)
 		res.EgressOK = err1 == nil && err2 == nil && exp.Unmap() == got.Unmap()
@@ -2314,6 +2494,15 @@ func (s *Service) RestoreFromHub(ctx context.Context, hubURL, nodeID, restoreTok
 	ipv4Pub := s.ipv4Public
 	s.ipv4Mu.RUnlock()
 
+	canV6Restore := s.hasUsableIPv6()
+	restoreSubnet := ""
+	restoreBase := ""
+	restorePrefixLen := 0
+	if canV6Restore {
+		restoreSubnet = formatNetPrefix(info.IPv6Subnet)
+		restoreBase = formatNetAddr(info.IPv6Base)
+		restorePrefixLen = info.PrefixLen
+	}
 	reqBody := model.RestoreNodeRequest{
 		NodeID:       nodeID,
 		RestoreToken: restoreToken,
@@ -2321,9 +2510,9 @@ func (s *Service) RestoreFromHub(ctx context.Context, hubURL, nodeID, restoreTok
 		MachineID:    s.machineID,
 		BootID:       s.bootID,
 		IPv4Public:   ipv4Pub,
-		IPv6Subnet:   info.IPv6Subnet.String(),
-		IPv6Base:     info.IPv6Base.String(),
-		PrefixLen:    info.PrefixLen,
+		IPv6Subnet:   restoreSubnet,
+		IPv6Base:     restoreBase,
+		PrefixLen:    restorePrefixLen,
 	}
 	b, _ := json.Marshal(reqBody)
 	cli := tunnel.NewTCP4HTTPClient(30*time.Second, s.cfg.InsecureSkipVerify)
@@ -2371,24 +2560,31 @@ func (s *Service) RestoreFromHub(ctx context.Context, hubURL, nodeID, restoreTok
 	sort.Slice(out.Proxies, func(i, j int) bool { return out.Proxies[i].Port < out.Proxies[j].Port })
 	for _, p := range out.Proxies {
 		if p.EgressFamily == model.FamilyIPv6 {
-			needNewIP := out.RegenerateIPv6 || p.EgressIP == ""
-			if !needNewIP {
-				if addr, err := netip.ParseAddr(p.EgressIP); err != nil || !info.IPv6Subnet.Contains(addr.Unmap()) {
-					needNewIP = true
-				}
-			}
-			if needNewIP {
-				chosen, err := netmgr.GenerateRandom(info.IPv6Subnet, excl)
-				if err != nil {
-					return nil, err
-				}
-				excl[chosen] = struct{}{}
-				p.EgressIP = chosen.String()
+			if !canV6Restore {
+				// Restoring onto a VPS currently without IPv6: clear stale IPv6 so -64 runs via IPv4 fallback
+				// and auto-upgrades as soon as an IPv6 prefix becomes available.
+				p.EgressIP = ""
 				p.SharedBase = false
-			}
-			if !p.SharedBase {
-				if ip, err := netip.ParseAddr(p.EgressIP); err == nil {
-					acquireEntries = append(acquireEntries, netmgr.ManagedAddrAcquire{Port: p.Port, IP: ip.Unmap()})
+			} else {
+				needNewIP := out.RegenerateIPv6 || p.EgressIP == ""
+				if !needNewIP {
+					if addr, err := netip.ParseAddr(p.EgressIP); err != nil || !info.IPv6Subnet.Contains(addr.Unmap()) {
+						needNewIP = true
+					}
+				}
+				if needNewIP {
+					chosen, err := netmgr.GenerateRandom(info.IPv6Subnet, excl)
+					if err != nil {
+						return nil, err
+					}
+					excl[chosen] = struct{}{}
+					p.EgressIP = chosen.String()
+					p.SharedBase = false
+				}
+				if !p.SharedBase {
+					if ip, err := netip.ParseAddr(p.EgressIP); err == nil {
+						acquireEntries = append(acquireEntries, netmgr.ManagedAddrAcquire{Port: p.Port, IP: ip.Unmap()})
+					}
 				}
 			}
 		} else {

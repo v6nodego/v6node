@@ -149,10 +149,11 @@ const (
 
 // NetDriver modes.
 const (
-	DriverAuto   = "auto"
-	DriverRouted = "routed"
-	DriverOnlink = "onlink"
-	DriverMock   = "mock"
+	DriverAuto     = "auto"
+	DriverRouted   = "routed"
+	DriverOnlink   = "onlink"
+	DriverMock     = "mock"
+	DriverIPv4Only = "ipv4-only"
 )
 
 // ManagedAddr states (write-ahead intent table).
