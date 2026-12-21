@@ -23,7 +23,7 @@ func TestIPv6ServicePrefixFlapDebounceAndBatchRebind(t *testing.T) {
 		DriverMode:       model.DriverMock,
 		IPv6Subnet:       "2001:db8:a000::/64",
 		ListenHost:       "127.0.0.1",
-		PortStart:        62500,
+		PortStart:        43100,
 		MaxProxies:       100,
 		PrefixSettleWait: 300 * time.Millisecond,
 		Logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),

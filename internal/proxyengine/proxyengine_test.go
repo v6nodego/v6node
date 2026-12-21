@@ -515,7 +515,7 @@ func FuzzSOCKS5AndHTTPParsers(f *testing.F) {
 		eng := newTestEngine(t)
 		defer eng.Close()
 
-		slot := newPortSlot(60000, nil, &portConfig{
+		slot := newPortSlot(context.Background(), 60000, nil, &portConfig{
 			Port:         60000,
 			Protocol:     model.ProtoMixed,
 			EgressFamily: model.FamilyIPv4,

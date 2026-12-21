@@ -19,6 +19,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	"v6node/internal/auth"
 	"v6node/internal/db"
 	"v6node/internal/logbuf"
@@ -571,6 +573,10 @@ func (s *RelayService) pushStatsOnce(ctx context.Context) {
 	now := time.Now().UTC()
 	for _, p := range proxies {
 		ps := statByPort[p.Port]
+		if ps.ProxyID != p.ID {
+			ps = model.ProxyStats{}
+		}
+		ps.ProxyID = p.ID
 		ps.Port = p.Port
 		ps.UpdatedAt = now
 		info := s.router.PortRuntimeStatus(p.Port)
@@ -713,6 +719,7 @@ func (s *RelayService) BindRelayProxiesBulk(ctx context.Context, specs []model.R
 			gen = 1
 		}
 		p := model.Proxy{
+			ID:                uuid.NewString(),
 			Port:              port,
 			Backend:           model.BackendRelay,
 			Protocol:          proto,
@@ -997,24 +1004,25 @@ func (s *RelayService) enforceProxyQuotas(ctx context.Context) {
 		return
 	}
 	now := time.Now().UTC()
-	var candidatePorts []int
+	var candidates []model.Proxy
 	for _, p := range proxies {
 		if !p.Enabled {
 			continue
 		}
 		if reason, _ := evaluateProxyQuotaViolation(p, now, s.engine.PortTotalUsedBytes(p.Port)); reason != "" {
-			candidatePorts = append(candidatePorts, p.Port)
+			candidates = append(candidates, p)
 		}
 	}
-	if len(candidatePorts) == 0 {
+	if len(candidates) == 0 {
 		return
 	}
 
 	s.applyMu.Lock()
 	var disabled []model.Proxy
-	for _, port := range candidatePorts {
+	for _, candidate := range candidates {
+		port := candidate.Port
 		p, err := s.repo.GetProxy(ctx, port)
-		if err != nil || p == nil || !p.Enabled {
+		if err != nil || p == nil || p.ID != candidate.ID || !p.Enabled {
 			continue
 		}
 		reason, usedBytes := evaluateProxyQuotaViolation(*p, now, s.engine.PortTotalUsedBytes(port))
@@ -1046,6 +1054,10 @@ func (s *RelayService) enforceProxyQuotas(ctx context.Context) {
 func (s *RelayService) SwitchPortsExit(ctx context.Context, ports []int, all bool) ([]model.RelaySwitchExitResult, error) {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
+	return s.switchPortsExitLocked(ctx, ports, all, nil)
+}
+
+func (s *RelayService) switchPortsExitLocked(ctx context.Context, ports []int, all bool, expected map[int]string) ([]model.RelaySwitchExitResult, error) {
 
 	allProxies, err := s.repo.ListProxies(ctx)
 	if err != nil {
@@ -1060,7 +1072,7 @@ func (s *RelayService) SwitchPortsExit(ctx context.Context, ports []int, all boo
 		targets = allProxies
 	} else {
 		for _, port := range ports {
-			if p, ok := byPort[port]; ok {
+			if p, ok := byPort[port]; ok && (expected[port] == "" || expected[port] == p.ID) {
 				targets = append(targets, p)
 			}
 		}
@@ -1127,6 +1139,8 @@ func (s *RelayService) autoRotateLoop(ctx context.Context) {
 }
 
 func (s *RelayService) runDueExitAutoRotations(ctx context.Context) {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
 	proxies, err := s.repo.ListProxies(ctx)
 	if err != nil || len(proxies) == 0 {
 		return
@@ -1160,15 +1174,32 @@ func (s *RelayService) runDueExitAutoRotations(ctx context.Context) {
 		}
 	}
 	if len(due) > 0 {
-		_, _ = s.SwitchPortsExit(ctx, due, false)
+		_, _ = s.switchPortsExitLocked(ctx, due, false, nil)
 	}
 }
 
 // DeleteProxies closes listeners and removes ports from the Relay Node DB in a single batch TX.
 func (s *RelayService) DeleteProxies(ctx context.Context, ports []int) (*model.MutationResponse, error) {
+	return s.deleteProxies(ctx, ports, nil)
+}
+
+func (s *RelayService) deleteProxies(ctx context.Context, ports []int, expected map[int]string) (*model.MutationResponse, error) {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 
+	if len(expected) != 0 {
+		matches := make([]int, 0, len(ports))
+		for _, port := range ports {
+			p, err := s.repo.GetProxy(ctx, port)
+			if err != nil {
+				return nil, err
+			}
+			if p != nil && (expected[port] == "" || expected[port] == p.ID) {
+				matches = append(matches, port)
+			}
+		}
+		ports = matches
+	}
 	for _, port := range ports {
 		if port <= 0 {
 			continue
@@ -1190,6 +1221,7 @@ func (s *RelayService) DeleteProxies(ctx context.Context, ports []int) (*model.M
 // HubRPCHandler builds the HTTP handler exposed over the Hub <-> Relay yamux tunnel.
 func (s *RelayService) HubRPCHandler() http.Handler {
 	mux := http.NewServeMux()
+	registerProxyPortMove(mux, s.MoveProxyPort, s.repo, &s.applyMu)
 
 	mux.HandleFunc("GET /agent/v1/status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.Status(r.Context()))
@@ -1230,6 +1262,7 @@ func (s *RelayService) HubRPCHandler() http.Handler {
 	})
 	mux.HandleFunc("POST /agent/v1/relay/proxies/switch-exit", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
+			ProxyIDs map[int]string `json:"proxy_ids,omitempty"`
 			Ports []int `json:"ports"`
 			All   bool  `json:"all"`
 		}
@@ -1237,7 +1270,9 @@ func (s *RelayService) HubRPCHandler() http.Handler {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		results, err := s.SwitchPortsExit(r.Context(), body.Ports, body.All)
+		s.applyMu.Lock()
+		results, err := s.switchPortsExitLocked(r.Context(), body.Ports, body.All, body.ProxyIDs)
+		s.applyMu.Unlock()
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -1316,13 +1351,14 @@ func (s *RelayService) HubRPCHandler() http.Handler {
 	})
 	mux.HandleFunc("POST /agent/v1/proxies/delete-batch", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
+			ProxyIDs map[int]string `json:"proxy_ids,omitempty"`
 			Ports []int `json:"ports"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		res, err := s.DeleteProxies(r.Context(), body.Ports)
+		res, err := s.deleteProxies(r.Context(), body.Ports, body.ProxyIDs)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return

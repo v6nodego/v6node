@@ -348,6 +348,28 @@ func TestHubRelayAndNATExitE2E(t *testing.T) {
 		t.Fatalf("expected deleted port IPv6 %s to be removed from Exit NIC", p2FreshIP)
 	}
 
+	// Move the listener while keeping Exit routing and credentials.
+	newPort := 52010
+	moveResp, moveRaw := doJSON(t, cli, http.MethodPost, fmt.Sprintf("%s/api/v1/nodes/%s/proxies/%d/move-port",
+		ts.URL, relayEnr.NodeID, p0.Port), "", sessCookie, csrf,
+		model.MoveProxyPortRequest{ProxyID: p0.ProxyID, NewPort: newPort})
+	if moveResp.StatusCode != http.StatusOK {
+		t.Fatalf("move relay proxy: %d %s", moveResp.StatusCode, moveRaw)
+	}
+	waitCond("moved port is bound to the same Exit slot", func() bool {
+		var slots []model.ExitSlot
+		if _, err := hubSvc.CallNodeJSON(ctx, exitEnr.NodeID, http.MethodGet, "/agent/v1/exit/slots", nil, &slots); err != nil {
+			return false
+		}
+		for _, slot := range slots {
+			if slot.SlotID == p0.RelayExitSlotID {
+				return slot.RelayPort == newPort
+			}
+		}
+		return false
+	})
+	p0.Port = newPort
+
 	// 9. Hub Offline Data-Plane Independence: shut down Central Hub completely -> Client -> Relay -> QUIC -> Exit STILL WORKS!
 	ts.Close()
 	_ = hubSvc.Close()

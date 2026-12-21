@@ -656,23 +656,7 @@ func (s *Service) createRelayProxiesChunk(ctx context.Context, v *validatedRelay
 		return nil, code, fmt.Errorf("mở port trên Relay Node %q thất bại (đã rollback Exit Node): %w", v.relayNode.Name, err)
 	}
 
-	// Step 3: Record assigned Relay ports back onto Exit Node slots & wait for Hub mirror sync
-	if v.primaryExit != nil && len(allocatedSlots) > 0 {
-		bindings := make(map[string]int, len(mut.Proxies))
-		for _, p := range mut.Proxies {
-			if p != nil && p.RelayExitSlotID != "" {
-				bindings[p.RelayExitSlotID] = p.Port
-			}
-		}
-		if len(bindings) > 0 {
-			go func(eid string) {
-				bCtx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
-				defer cancel()
-				_, _ = s.CallNodeJSONWithTimeout(bCtx, eid, http.MethodPost, "/agent/v1/exit/slots/bind-ports", bindings, nil, 15*time.Second)
-			}(v.primaryExit.ID)
-		}
-	}
-
+	// The mirror transaction queues Exit bindings from the committed proxies.
 	if mut.Rev > 0 {
 		_ = s.WaitForAppliedRev(ctx, v.relayNode.ID, mut.Rev)
 	}
@@ -690,6 +674,7 @@ func (s *Service) CreateRelayProxies(ctx context.Context, relayNodeID, exitNodeI
 }
 
 type relayRotationPlan struct {
+	proxyIDs        map[int]string
 	byExitIPv6      map[string][]model.HubMirrorProxy
 	switchExitPorts []int
 	nodeByID        map[string]model.HubNode
@@ -716,6 +701,7 @@ func (s *Service) planRelayRotation(ctx context.Context, relayNodeID string, req
 	}
 
 	plan := &relayRotationPlan{
+		proxyIDs:   proxyIdentities(list),
 		byExitIPv6: make(map[string][]model.HubMirrorProxy),
 		nodeByID:   nodeByID,
 	}
@@ -724,7 +710,7 @@ func (s *Service) planRelayRotation(ctx context.Context, relayNodeID string, req
 		if m.Backend != model.BackendRelay {
 			continue
 		}
-		if !req.All && !portSet[m.Port] {
+		if (!req.All && !portSet[m.Port]) || (req.ProxyIDs[m.Port] != "" && req.ProxyIDs[m.Port] != m.ProxyID) {
 			continue
 		}
 		strategy := normalizeHubRelayStrategy(m.RelayStrategy)
@@ -845,6 +831,7 @@ func (s *Service) RotateRelayPorts(ctx context.Context, relayNodeID string, req 
 		}
 		_, swErr := s.CallNodeJSONWithTimeout(ctx, relayNodeID, http.MethodPost, "/agent/v1/relay/proxies/switch-exit", map[string]any{
 			"ports": switchExitPorts,
+			"proxy_ids": expectedProxyIDs(switchExitPorts, plan.proxyIDs),
 		}, &swResp, 60*time.Second)
 		if swErr != nil {
 			for _, p := range switchExitPorts {

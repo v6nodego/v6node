@@ -147,12 +147,11 @@ func flushDirtyBandwidth(ctx context.Context, eng *proxyengine.Engine, repo *db.
 	if eng == nil || repo == nil {
 		return
 	}
-	usage := eng.CollectDirtyUsage()
-	if len(usage) == 0 {
-		return
-	}
-	if err := repo.UpdateProxyBandwidthBatch(ctx, usage); err != nil && logger != nil {
-		logger.Warn("flush dirty bandwidth usage failed", "ports", len(usage), "err", err)
+	err := eng.FlushDirtyUsage(func(usage map[int]int64) error {
+		return repo.UpdateProxyBandwidthBatch(ctx, usage)
+	})
+	if err != nil && logger != nil {
+		logger.Warn("flush dirty bandwidth usage failed", "err", err)
 	}
 }
 

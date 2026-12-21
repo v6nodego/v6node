@@ -85,10 +85,11 @@ func TestPlan013LiveLogsAndPerProxyQuotaE2E(t *testing.T) {
 	csrf := lb.CSRFToken
 
 	// 2. Enroll & start a mock IPv6 Node
+	portStart := findFreePortBlock(t, 20, 44200, 44300, 44400)
 	respTok1, rawTok1 := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/enroll-token", "", sessCookie, csrf, map[string]any{
 		"name":        "ipv6-plan013",
 		"node_kind":   model.NodeKindIPv6,
-		"port_start":  62100,
+		"port_start":  portStart,
 		"max_proxies": 20,
 	})
 	if respTok1.StatusCode != http.StatusCreated {
@@ -105,7 +106,7 @@ func TestPlan013LiveLogsAndPerProxyQuotaE2E(t *testing.T) {
 		DriverMode:       model.DriverMock,
 		IPv6Subnet:       "2001:db8:13::/64",
 		ListenHost:       "127.0.0.1",
-		PortStart:        62100,
+		PortStart:        portStart,
 		MaxProxies:       20,
 		HubURL:           ts.URL,
 		AllowInsecureHub: true,

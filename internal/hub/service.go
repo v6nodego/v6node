@@ -94,6 +94,10 @@ type Service struct {
 	statsMu sync.RWMutex
 	stats   map[string]*nodeStatsBucket
 
+	proxyTopologyMu sync.Mutex
+	proxyMoveLocks  sync.Map
+	exitPortWake    chan struct{}
+
 	// Lifecycle context for Hub background workers (Telegram queue, async jobs, coalesced sync)
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -241,6 +245,7 @@ func NewService(cfg Config) (*Service, error) {
 		stats:            make(map[string]*nodeStatsBucket),
 		syncRunning:      make(map[string]bool),
 		syncPending:      make(map[string]bool),
+		exitPortWake:     make(chan struct{}, 1),
 		connectSem:       make(chan struct{}, 16),
 		tgCh:             make(chan string, 128),
 		revWaiters:       make(map[string]map[chan struct{}]struct{}),
@@ -256,10 +261,14 @@ func NewService(cfg Config) (*Service, error) {
 	}
 
 	s.jobs = newHubJobManager(s)
-	s.bgWG.Add(3)
+	s.bgWG.Add(4)
 	go s.telegramWorker()
 	go s.backupLoop()
 	go s.expiryWarningLoop()
+	go func() {
+		defer s.bgWG.Done()
+		s.exitPortBindingLoop()
+	}()
 
 	s.broker = tunnel.NewHubBroker(s, s.tunnelPushHandler(), cfg.Logger)
 	return s, nil
@@ -556,6 +565,9 @@ func (s *Service) OnNodeConnected(ctx context.Context, nodeID string, req model.
 			if err := s.SyncExitLimits(connCtx, nodeID, node.ExitMaxConns); err != nil {
 				s.logger.Warn("initial exit limits sync failed", "node_id", nodeID, "err", err)
 			}
+			if err := s.flushExitPortBindings(connCtx, nodeID); err != nil {
+				s.logger.Warn("initial exit port binding sync failed", "node_id", nodeID, "err", err)
+			}
 			if err := s.FlushPendingExitCleanups(connCtx, nodeID); err != nil {
 				s.logger.Warn("flush pending exit cleanups failed", "node_id", nodeID, "err", err)
 			}
@@ -807,7 +819,9 @@ func (s *Service) updateInMemoryStats(nodeID string, msg model.StatsPushMessage)
 	}
 	b.activeConns = msg.ActiveConns
 	for _, st := range msg.Stats {
-		b.byPort[st.Port] = st
+		if prev, ok := b.byPort[st.Port]; !ok || !st.UpdatedAt.Before(prev.UpdatedAt) {
+			b.byPort[st.Port] = st
+		}
 	}
 }
 
@@ -987,6 +1001,15 @@ func (s *Service) syncNodeNow(ctx context.Context, nodeID string, refreshPrefix 
 	}
 
 	s.broadcastAppliedRev(nodeID, appliedRev)
+	if node.NodeKind == model.NodeKindRelay {
+		select {
+		case s.exitPortWake <- struct{}{}:
+		default:
+		}
+	}
+	if err := s.repo.ClearAppliedFleetForwardReservations(ctx, nodeID, out.DBEpoch, appliedRev); err != nil {
+		s.logger.Warn("clear applied forward reservations", "node_id", nodeID, "err", err)
+	}
 
 	// Send ack(rev) so Node can prune outbox rows <= appliedRev
 	if appliedRev > 0 {
@@ -1690,7 +1713,7 @@ func (s *Service) EnrichProxies(proxies []model.HubMirrorProxy) []model.HubMirro
 	for i := range proxies {
 		proxies[i].NodeOnline = s.broker.IsOnline(proxies[i].NodeID)
 		if b := s.stats[proxies[i].NodeID]; b != nil {
-			if st, ok := b.byPort[proxies[i].Port]; ok {
+			if st, ok := b.byPort[proxies[i].Port]; ok && st.ProxyID == proxies[i].ProxyID {
 				proxies[i].ActiveConns = st.ActiveConns
 				proxies[i].BytesIn = st.BytesIn
 				proxies[i].BytesOut = st.BytesOut

@@ -1318,6 +1318,8 @@ func (s *Service) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, s.QueryHubLiveLogs(sinceSeq, limit, strings.TrimSpace(q.Get("level")), strings.TrimSpace(q.Get("q"))))
 	}))
 
+	s.registerProxyPortMove(mux)
+
 	mux.HandleFunc("PATCH /api/v1/nodes/{id}/proxies/{port}", s.requireAuth(model.ScopeOperator, func(w http.ResponseWriter, r *http.Request, p *callerPrincipal) {
 		node, ok := s.getAccessibleNode(w, r, p, r.PathValue("id"))
 		if !ok {
@@ -1491,6 +1493,28 @@ func (s *Service) Handler() http.Handler {
 			writeErr(w, http.StatusBadRequest, "invalid port")
 			return
 		}
+		unlock := s.lockProxyPortMoves(node.ID)
+		defer unlock()
+		existing, err := s.repo.GetMirroredProxy(r.Context(), node.ID, port, false)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "không thể đọc proxy trên Hub")
+			return
+		}
+		if existing == nil {
+			writeErr(w, http.StatusNotFound, "không tìm thấy proxy")
+			return
+		}
+		if existing.ProxyID != "" && s.broker.IsOnline(node.ID) {
+			livePort, code, err := s.lookupLiveProxyPort(r.Context(), node.ID, existing.ProxyID)
+			if err != nil {
+				writeErr(w, code, err.Error())
+				return
+			}
+			if livePort != port {
+				writeErr(w, http.StatusConflict, "proxy đã đổi cổng, hãy tải lại danh sách")
+				return
+			}
+		}
 		rawTok, err := s.repo.IssueQuickRotateToken(r.Context(), node.ID, port)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
@@ -1515,6 +1539,8 @@ func (s *Service) Handler() http.Handler {
 			return
 		}
 		port, _ := strconv.Atoi(r.PathValue("port"))
+		unlock := s.lockProxyPortMoves(node.ID)
+		defer unlock()
 		_ = s.repo.RevokeQuickRotateToken(r.Context(), node.ID, port)
 		writeJSON(w, http.StatusOK, map[string]bool{"revoked": true})
 	}))
@@ -2108,6 +2134,32 @@ func (s *Service) handleQuickRotate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	unlock := s.lockProxyPortMoves(rec.NodeID)
+	defer unlock()
+	rec, err = s.repo.LookupQuickRotateToken(r.Context(), token)
+	if err != nil || rec == nil {
+		writeErr(w, http.StatusNotFound, "invalid or revoked rotate link")
+		return
+	}
+	if rec.ProxyID != "" {
+		livePort, code, err := s.lookupLiveProxyPort(r.Context(), rec.NodeID, rec.ProxyID)
+		if err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+		if livePort != rec.Port {
+			if err := s.SyncNodeNow(r.Context(), rec.NodeID); err != nil {
+				writeErr(w, http.StatusServiceUnavailable, "Hub đang đồng bộ cổng mới của proxy")
+				return
+			}
+			rec, err = s.repo.LookupQuickRotateToken(r.Context(), token)
+			if err != nil || rec == nil || rec.Port != livePort {
+				writeErr(w, http.StatusServiceUnavailable, "Hub đang đồng bộ cổng mới của proxy")
+				return
+			}
+		}
+	}
+	expected := map[int]string{rec.Port: rec.ProxyID}
 	node, _ := s.repo.GetNode(r.Context(), rec.NodeID)
 	isVPN := node != nil && node.NodeKind == model.NodeKindVPN
 
@@ -2142,6 +2194,7 @@ func (s *Service) handleQuickRotate(w http.ResponseWriter, r *http.Request) {
 		var asyncRes model.AsyncRotateResponse
 		code, err := s.CallNodeJSON(r.Context(), rec.NodeID, http.MethodPost, "/agent/v1/proxies/rotate", model.RotateRequest{
 			Ports:  []int{rec.Port},
+			ProxyIDs: expected,
 			Reason: "quick-rotate-link",
 		}, &asyncRes)
 		if err != nil {
@@ -2163,6 +2216,7 @@ func (s *Service) handleQuickRotate(w http.ResponseWriter, r *http.Request) {
 	if node != nil && node.NodeKind == model.NodeKindRelay {
 		rRes, code, err := s.RotateRelayPorts(r.Context(), rec.NodeID, model.RotateRequest{
 			Ports:  []int{rec.Port},
+			ProxyIDs: expected,
 			Reason: "quick-rotate-link",
 		})
 		if err != nil {
@@ -2173,6 +2227,7 @@ func (s *Service) handleQuickRotate(w http.ResponseWriter, r *http.Request) {
 	} else {
 		code, err := s.CallNodeJSON(r.Context(), rec.NodeID, http.MethodPost, "/agent/v1/proxies/rotate", model.RotateRequest{
 			Ports:  []int{rec.Port},
+			ProxyIDs: expected,
 			Reason: "quick-rotate-link",
 		}, &rotRes)
 		if err != nil {

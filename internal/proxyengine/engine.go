@@ -40,6 +40,7 @@ type EngineConfig struct {
 }
 
 type portConfig struct {
+	ProxyID             string
 	Port                int
 	Backend             string
 	Protocol            string
@@ -117,31 +118,44 @@ func (p *trackedPair) CloseAll() {
 	}
 }
 
+// portTraffic survives a listener replacement, including bytes still being
+// accounted for by the last old connections.
+type portTraffic struct {
+	bytesIn       atomic.Int64
+	bytesOut      atomic.Int64
+	baseUsedBytes atomic.Int64
+	flushedBytes  atomic.Int64
+	dirty         atomic.Bool
+}
+
 type portSlot struct {
+	*portTraffic
 	port     int
 	listener net.Listener
+	ctx      context.Context
+	cancel   context.CancelFunc
 	cfg      atomic.Pointer[portConfig]
 
 	activeConns      atomic.Int64
 	totalConns       atomic.Int64
-	bytesIn          atomic.Int64
-	bytesOut         atomic.Int64
-	baseUsedBytes    atomic.Int64 // persisted historical usage loaded from SQLite on boot
-	flushedBytes     atomic.Int64 // session bytesIn+bytesOut already flushed to SQLite
 	lastActivityUnix atomic.Int64
-	dirty            atomic.Bool
 
 	speedMu   sync.Mutex
 	speedKbps int
 	speedLim  *rate.Limiter
 
 	genMu        sync.Mutex
+	retired      bool
 	genConns     map[int64]map[*trackedPair]struct{}
 	drainWaiters map[int64][]chan struct{}
 }
 
-func newPortSlot(port int, ln net.Listener, cfg *portConfig, initialUsedBytes int64) *portSlot {
+func newPortSlot(parent context.Context, port int, ln net.Listener, cfg *portConfig, initialUsedBytes int64) *portSlot {
+	ctx, cancel := context.WithCancel(parent)
 	s := &portSlot{
+		portTraffic:  &portTraffic{},
+		ctx:          ctx,
+		cancel:       cancel,
 		port:         port,
 		listener:     ln,
 		genConns:     make(map[int64]map[*trackedPair]struct{}),
@@ -188,15 +202,19 @@ func (s *portSlot) getSpeedLimiter(kbps int) *rate.Limiter {
 	return s.speedLim
 }
 
-func (s *portSlot) registerConn(gen int64, p *trackedPair) {
+func (s *portSlot) registerConn(gen int64, p *trackedPair) bool {
 	s.genMu.Lock()
+	defer s.genMu.Unlock()
+	if s.retired {
+		return false
+	}
 	m := s.genConns[gen]
 	if m == nil {
 		m = make(map[*trackedPair]struct{})
 		s.genConns[gen] = m
 	}
 	m[p] = struct{}{}
-	s.genMu.Unlock()
+	return true
 }
 
 func (s *portSlot) unregisterConn(gen int64, p *trackedPair) {
@@ -242,7 +260,12 @@ func (s *portSlot) forceCloseGeneration(gen int64) int {
 }
 
 func (s *portSlot) forceCloseAll() {
+	s.closeConnections(false)
+}
+
+func (s *portSlot) closeConnections(retire bool) {
 	s.genMu.Lock()
+	s.retired = s.retired || retire
 	var pairs []*trackedPair
 	for _, m := range s.genConns {
 		for p := range m {
@@ -426,6 +449,9 @@ func (e *Engine) releaseConnSlot(slot *portSlot) {
 }
 
 func (e *Engine) dialForPort(ctx context.Context, cfg *portConfig, host string, port int) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if cfg.Backend == model.BackendRelay {
 		e.wakerMu.RLock()
 		rd := e.relayDialer
@@ -505,6 +531,7 @@ func toPortConfig(p model.Proxy, upstream *UpstreamTarget) *portConfig {
 		expCopy = &t
 	}
 	return &portConfig{
+		ProxyID:             p.ID,
 		Port:                p.Port,
 		Backend:             p.Backend,
 		Protocol:            p.Protocol,
@@ -547,12 +574,13 @@ func (e *Engine) UpsertProxyWithUpstream(p model.Proxy, upstream *UpstreamTarget
 		return fmt.Errorf("listen %s: %w", addr, err)
 	}
 
-	slot := newPortSlot(p.Port, ln, toPortConfig(p, upstream), p.BandwidthUsedBytes)
+	slot := newPortSlot(e.ctx, p.Port, ln, toPortConfig(p, upstream), p.BandwidthUsedBytes)
 
 	e.slotsMu.Lock()
 	if existing, ok := e.slots[p.Port]; ok {
 		existing.cfg.Store(toPortConfig(p, upstream))
 		e.slotsMu.Unlock()
+		slot.cancel()
 		_ = ln.Close()
 		return nil
 	}
@@ -589,7 +617,7 @@ func (e *Engine) acceptLoop(slot *portSlot) {
 		e.wg.Add(1)
 		go func(c net.Conn) {
 			defer e.wg.Done()
-			e.handleClient(e.ctx, slot, c)
+			e.handleClient(slot.ctx, slot, c)
 		}(conn)
 	}
 }
@@ -688,6 +716,17 @@ func (e *Engine) ResetPortBandwidth(port int, newUsedBytes int64) {
 func (e *Engine) CollectDirtyUsage() map[int]int64 {
 	e.slotsMu.RLock()
 	defer e.slotsMu.RUnlock()
+	return e.collectDirtyUsageLocked()
+}
+
+// FlushDirtyUsage prevents listener replacement while the snapshot is written.
+func (e *Engine) FlushDirtyUsage(save func(map[int]int64) error) error {
+	e.slotsMu.RLock()
+	defer e.slotsMu.RUnlock()
+	return save(e.collectDirtyUsageLocked())
+}
+
+func (e *Engine) collectDirtyUsageLocked() map[int]int64 {
 	var out map[int]int64
 	for port, slot := range e.slots {
 		sessBytes := slot.bytesIn.Load() + slot.bytesOut.Load()
@@ -726,7 +765,8 @@ func (e *Engine) RemoveProxy(port int, force bool) {
 	}
 	_ = slot.listener.Close()
 	if force {
-		slot.forceCloseAll()
+		slot.cancel()
+		slot.closeConnections(true)
 	}
 }
 
@@ -757,6 +797,7 @@ func (e *Engine) CollectStats(all bool) []model.ProxyStats {
 		}
 		out = append(out, model.ProxyStats{
 			Port:               slot.port,
+			ProxyID:            slot.cfg.Load().ProxyID,
 			ActiveConns:        slot.activeConns.Load(),
 			TotalConns:         slot.totalConns.Load(),
 			BytesIn:            slot.bytesIn.Load(),

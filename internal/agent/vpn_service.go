@@ -132,6 +132,7 @@ func (p *directUpstreamProcess) Stop() error {
 }
 
 type vpnPortRuntime struct {
+	proxyID     string
 	port        int
 	cancel      context.CancelFunc
 	rotCancel   context.CancelFunc
@@ -1225,6 +1226,7 @@ func (s *VPNService) CreateVPNProxies(ctx context.Context, req model.CreateVPNPr
 		}
 
 		p := model.Proxy{
+			ID:                  uuid.NewString(),
 			Port:                port,
 			Backend:             model.BackendVPN,
 			Protocol:            proto,
@@ -1441,7 +1443,7 @@ func (s *VPNService) EditProxy(ctx context.Context, port int, req model.EditProx
 				s.wg.Add(1)
 				go func(targetPort int) {
 					defer s.wg.Done()
-					s.rotateOnePort(s.ctx, targetPort, false, "geo-change")
+					s.rotateOnePort(s.ctx, targetPort, p.ID, false, "geo-change")
 				}(p.Port)
 			} else {
 				// Not yet online -> restart supervisor immediately on the newly selected Geo
@@ -1560,24 +1562,25 @@ func (s *VPNService) enforceProxyQuotas(ctx context.Context) {
 		return
 	}
 	now := time.Now().UTC()
-	var candidatePorts []int
+	var candidates []model.Proxy
 	for _, p := range proxies {
 		if !p.Enabled {
 			continue
 		}
 		if reason, _ := evaluateProxyQuotaViolation(p, now, s.engine.PortTotalUsedBytes(p.Port)); reason != "" {
-			candidatePorts = append(candidatePorts, p.Port)
+			candidates = append(candidates, p)
 		}
 	}
-	if len(candidatePorts) == 0 {
+	if len(candidates) == 0 {
 		return
 	}
 
 	s.applyMu.Lock()
 	var disabled []model.Proxy
-	for _, port := range candidatePorts {
+	for _, candidate := range candidates {
+		port := candidate.Port
 		p, err := s.repo.GetProxy(ctx, port)
-		if err != nil || p == nil || !p.Enabled {
+		if err != nil || p == nil || p.ID != candidate.ID || !p.Enabled {
 			continue
 		}
 		reason, usedBytes := evaluateProxyQuotaViolation(*p, now, s.engine.PortTotalUsedBytes(port))
@@ -1608,6 +1611,10 @@ func (s *VPNService) enforceProxyQuotas(ctx context.Context) {
 // DeleteProxies stops sing-box/WARP runtimes concurrently (bounded 8 workers), removes listeners,
 // and deletes DB rows cleanly in a single atomic SQLite batch TX + single outbox event.
 func (s *VPNService) DeleteProxies(ctx context.Context, ports []int, force bool) (*model.MutationResponse, error) {
+	return s.deleteProxies(ctx, ports, force, nil)
+}
+
+func (s *VPNService) deleteProxies(ctx context.Context, ports []int, force bool, expected map[int]string) (*model.MutationResponse, error) {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 
@@ -1618,7 +1625,7 @@ func (s *VPNService) DeleteProxies(ctx context.Context, ports []int, force bool)
 	)
 	for _, port := range ports {
 		p, err := s.repo.GetProxy(ctx, port)
-		if err != nil || p == nil {
+		if err != nil || p == nil || (expected[port] != "" && expected[port] != p.ID) {
 			continue
 		}
 		targets = append(targets, *p)
@@ -1693,7 +1700,7 @@ func (s *VPNService) RotateVPNProxiesAsync(ctx context.Context, req model.Rotate
 			if err != nil {
 				return nil, err
 			}
-			if p != nil && p.Enabled {
+			if p != nil && p.Enabled && (req.ProxyIDs[port] == "" || p.ID == req.ProxyIDs[port]) {
 				if p.ForwardTarget != nil {
 					return nil, fmt.Errorf("port %d đang bật Forward tạm thời sang %s — hãy gỡ Forward trước khi xoay IP VPN", p.Port, fallback(p.ForwardTarget.Label, p.ForwardTarget.Addr))
 				}
@@ -1717,7 +1724,7 @@ func (s *VPNService) RotateVPNProxiesAsync(ctx context.Context, req model.Rotate
 		s.wg.Add(1)
 		go func(proxy model.Proxy) {
 			defer s.wg.Done()
-			s.rotateOnePort(s.ctx, proxy.Port, req.Force, reason)
+			s.rotateOnePort(s.ctx, proxy.Port, proxy.ID, req.Force, reason)
 		}(cp)
 	}
 
@@ -1801,6 +1808,7 @@ func (s *VPNService) launchPortSupervisor(p model.Proxy) {
 	}
 	pCtx, pCancel := context.WithCancel(s.ctx)
 	rt := &vpnPortRuntime{
+		proxyID:   p.ID,
 		port:      p.Port,
 		cancel:    pCancel,
 		state:     model.VPNStateQueued,
@@ -1956,18 +1964,22 @@ func (s *VPNService) portSupervisorLoop(ctx context.Context, port int) {
 			continue
 		}
 
-		// Tunnel verified online! Re-check cancellation, fresh proxy, and lease before attaching (M9).
+		// Publish the verified upstream under the same mutation lock as a port move.
+		s.applyMu.Lock()
 		if ctx.Err() != nil {
+			s.applyMu.Unlock()
 			_ = slot.proc.Stop()
 			return
 		}
 		curP, gerr := s.repo.GetProxy(ctx, port)
-		if gerr != nil || curP == nil || !curP.Enabled || curP.VPNLeaseID != lease.ID {
+		if gerr != nil || curP == nil || curP.ID != p.ID || !curP.Enabled || curP.VPNLeaseID != lease.ID || curP.ForwardTarget != nil {
+			s.applyMu.Unlock()
 			_ = slot.proc.Stop()
 			return
 		}
 		curLease, lerr := s.repo.GetVPNLease(ctx, curP.VPNLeaseID)
 		if lerr != nil || curLease == nil {
+			s.applyMu.Unlock()
 			_ = slot.proc.Stop()
 			return
 		}
@@ -1978,6 +1990,7 @@ func (s *VPNService) portSupervisorLoop(ctx context.Context, port int) {
 		rt := s.runtimes[port]
 		if rt == nil || ctx.Err() != nil {
 			s.rtMu.Unlock()
+			s.applyMu.Unlock()
 			_ = slot.proc.Stop()
 			return
 		}
@@ -2008,6 +2021,7 @@ func (s *VPNService) portSupervisorLoop(ctx context.Context, port int) {
 			s.notifyHubOutbox()
 		}
 		_ = s.engine.UpsertProxyWithUpstream(*curP, slot.upstream)
+		s.applyMu.Unlock()
 		go s.pushVPNStats(context.Background(), true)
 
 		// Watch live slot health until process exits, health probe fails twice, or slot is replaced by rotation
@@ -2015,7 +2029,9 @@ func (s *VPNService) portSupervisorLoop(ctx context.Context, port int) {
 			return
 		}
 		// Unhealthy: clear slot & detach upstream (kill-switch active), then loop to recover
-		s.detachSlotIfCurrent(port, slot, *curP)
+		if !s.detachSlotIfCurrent(port, slot, *curP) {
+			return
+		}
 		failures++
 		if !s.sleepRetryBackoff(ctx, port, failures, "tunnel mất kết nối, đang thử nối lại") {
 			return
@@ -2045,6 +2061,9 @@ func (s *VPNService) monitorSlotUntilUnhealthy(ctx context.Context, port int, sl
 				return false
 			}
 			lat, err := s.prober.ProbeConnectivity(ctx, slot.upstream)
+			if ctx.Err() != nil {
+				return false
+			}
 			if err == nil {
 				consecFail = 0
 				s.rtMu.Lock()
@@ -2075,7 +2094,9 @@ func (s *VPNService) isCurrentSlot(port int, slotID string) bool {
 	return rt != nil && rt.slot != nil && rt.slot.id == slotID
 }
 
-func (s *VPNService) detachSlotIfCurrent(port int, slot *runningVPNSlot, p model.Proxy) {
+func (s *VPNService) detachSlotIfCurrent(port int, slot *runningVPNSlot, p model.Proxy) bool {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
 	s.rtMu.Lock()
 	rt := s.runtimes[port]
 	matched := rt != nil && rt.slot == slot
@@ -2087,6 +2108,7 @@ func (s *VPNService) detachSlotIfCurrent(port int, slot *runningVPNSlot, p model
 		_ = s.engine.UpsertProxyWithUpstream(p, nil) // kill-switch
 		_ = slot.proc.Stop()
 	}
+	return matched
 }
 
 func (s *VPNService) sleepRetryBackoff(ctx context.Context, port, failures int, reason string) bool {
@@ -2294,17 +2316,25 @@ func (s *VPNService) startAndVerifySlot(ctx context.Context, p model.Proxy, leas
 	return nil, lastProbe, isAuth, errors.New(errMsg)
 }
 
-func (s *VPNService) rotateOnePort(ctx context.Context, port int, force bool, reason string) {
+func (s *VPNService) rotateOnePort(ctx context.Context, port int, proxyID string, force bool, reason string) {
+	s.applyMu.Lock()
+	p, err := s.repo.GetProxy(ctx, port)
+	if err != nil || p == nil || p.ID != proxyID || !p.Enabled || p.ForwardTarget != nil {
+		s.applyMu.Unlock()
+		return
+	}
+
 	// Prevent overlapping rotations on the same port; tie to a cancellable context so lease revocation/delete aborts cleanly.
 	rotCtx, rotCancel := context.WithCancel(ctx)
 	s.rtMu.Lock()
 	rt := s.runtimes[port]
 	if rt == nil {
-		rt = &vpnPortRuntime{port: port}
+		rt = &vpnPortRuntime{port: port, proxyID: p.ID}
 		s.runtimes[port] = rt
 	}
 	if rt.rotating {
 		s.rtMu.Unlock()
+		s.applyMu.Unlock()
 		rotCancel()
 		return
 	}
@@ -2312,11 +2342,12 @@ func (s *VPNService) rotateOnePort(ctx context.Context, port int, force bool, re
 	rt.rotCancel = rotCancel
 	oldSlot := rt.slot
 	s.rtMu.Unlock()
+	s.applyMu.Unlock()
 
 	defer func() {
 		rotCancel()
 		s.rtMu.Lock()
-		if cur := s.runtimes[port]; cur != nil {
+		if cur := s.runtimes[port]; cur == rt {
 			cur.rotating = false
 			cur.rotCancel = nil
 		}
@@ -2324,10 +2355,6 @@ func (s *VPNService) rotateOnePort(ctx context.Context, port int, force bool, re
 		go s.pushVPNStats(context.Background(), true)
 	}()
 
-	p, err := s.repo.GetProxy(rotCtx, port)
-	if err != nil || p == nil || !p.Enabled || p.ForwardTarget != nil {
-		return
-	}
 	lease, err := s.repo.GetVPNLease(rotCtx, p.VPNLeaseID)
 	if err != nil || lease == nil {
 		s.setRuntimeState(port, model.VPNStateFailed, "", "", 0, "không tìm thấy lease VPN khi xoay", nil)
@@ -3082,6 +3109,12 @@ func (s *VPNService) UpdateDefaults(ctx context.Context, req model.NodeDefaults)
 // SleepPort disconnects the port's sing-box tunnel (freeing RAM & VPN seat) while keeping
 // the proxy listener open for automatic Wake-on-Demand when traffic arrives.
 func (s *VPNService) SleepPort(ctx context.Context, port int, reason string) error {
+	return s.sleepPort(ctx, port, reason, "")
+}
+
+func (s *VPNService) sleepPort(ctx context.Context, port int, reason, proxyID string) error {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
 	p, err := s.repo.GetProxy(ctx, port)
 	if err != nil {
 		return err
@@ -3089,7 +3122,7 @@ func (s *VPNService) SleepPort(ctx context.Context, port int, reason string) err
 	if p == nil {
 		return fmt.Errorf("port %d not found", port)
 	}
-	if !p.Enabled {
+	if !p.Enabled || (proxyID != "" && p.ID != proxyID) {
 		return nil
 	}
 	if p.ForwardTarget != nil {
@@ -3103,6 +3136,8 @@ func (s *VPNService) SleepPort(ctx context.Context, port int, reason string) err
 
 // WakePort launches the supervisor for a sleeping/stopped/failed VPN port asynchronously.
 func (s *VPNService) WakePort(ctx context.Context, port int) error {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
 	p, err := s.repo.GetProxy(ctx, port)
 	if err != nil {
 		return err
@@ -3420,7 +3455,7 @@ func (s *VPNService) runVPNIdleSleepPass(ctx context.Context) {
 		}
 		if now.Sub(ref) >= time.Duration(idleMin)*s.cfg.IdleMinuteUnit {
 			s.logger.Info("putting idle VPN port to sleep to free RAM & VPN seat", "port", p.Port, "idle_min", idleMin)
-			_ = s.SleepPort(ctx, p.Port, "")
+			_ = s.sleepPort(ctx, p.Port, "", p.ID)
 		}
 	}
 }
@@ -3433,6 +3468,7 @@ func (s *VPNService) runVPNAutoRotatePass(ctx context.Context) {
 	defs := s.GetDefaults(ctx)
 	now := time.Now().UTC()
 	var due []int
+	ids := make(map[int]string)
 	for _, p := range proxies {
 		rotMin := p.AutoRotateMin
 		if rotMin < 0 {
@@ -3455,11 +3491,13 @@ func (s *VPNService) runVPNAutoRotatePass(ctx context.Context) {
 		}
 		if now.Sub(last) >= time.Duration(rotMin)*time.Minute {
 			due = append(due, p.Port)
+			ids[p.Port] = p.ID
 		}
 	}
 	if len(due) > 0 {
 		_, _ = s.RotateVPNProxiesAsync(ctx, model.RotateRequest{
 			Ports:  due,
+			ProxyIDs: ids,
 			Reason: "auto-rotate",
 		})
 	}
@@ -3477,7 +3515,10 @@ func (s *VPNService) CollectVPNStats(all bool) []model.ProxyStats {
 	for port, rt := range s.runtimes {
 		st, ok := byPort[port]
 		if !ok {
-			st = model.ProxyStats{Port: port, UpdatedAt: rt.updatedAt}
+			st = model.ProxyStats{Port: port, ProxyID: rt.proxyID, UpdatedAt: rt.updatedAt}
+		}
+		if rt.proxyID != "" && st.ProxyID != rt.proxyID {
+			continue
 		}
 		st.VPNState = rt.state
 		st.ExitIP = rt.exitIP
@@ -3999,6 +4040,7 @@ func (s *VPNService) ServeLocalSocket(ctx context.Context, socketPath string) (n
 
 func (s *VPNService) buildMux() *http.ServeMux {
 	mux := http.NewServeMux()
+	registerProxyPortMove(mux, s.MoveProxyPort, s.repo, &s.applyMu)
 
 	mux.HandleFunc("GET /agent/v1/status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.Status(r.Context()))
@@ -4230,6 +4272,7 @@ func (s *VPNService) buildMux() *http.ServeMux {
 
 	mux.HandleFunc("POST /agent/v1/proxies/delete", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
+			ProxyIDs map[int]string `json:"proxy_ids,omitempty"`
 			Ports []int `json:"ports"`
 			Force bool  `json:"force"`
 		}
@@ -4237,7 +4280,7 @@ func (s *VPNService) buildMux() *http.ServeMux {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		res, err := s.DeleteProxies(r.Context(), req.Ports, req.Force)
+		res, err := s.deleteProxies(r.Context(), req.Ports, req.Force, req.ProxyIDs)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return

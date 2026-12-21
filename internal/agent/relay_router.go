@@ -204,6 +204,21 @@ func (r *RelayRouter) UpsertPort(p model.Proxy) {
 	rt.mu.Unlock()
 }
 
+// MovePort retains the routing selection and counters during a listener move.
+func (r *RelayRouter) MovePort(oldPort int, p model.Proxy) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	route := r.ports[oldPort]
+	if route == nil {
+		route = &relayPortRoute{activeExitID: p.RelayExitNodeID}
+	}
+	route.mu.Lock()
+	route.proxy = cloneRelayProxy(p)
+	route.mu.Unlock()
+	delete(r.ports, oldPort)
+	r.ports[p.Port] = route
+}
+
 // RemovePort removes routing state for a deleted Relay port.
 func (r *RelayRouter) RemovePort(port int) {
 	r.mu.Lock()
@@ -877,6 +892,14 @@ func buildSlotIDForExit(p model.Proxy, relayNodeID, exitID string) string {
 	rid := relayNodeID
 	if rid == "" {
 		rid = "relay"
+	}
+	if p.LegacyRelayPort != 0 {
+		return fmt.Sprintf("auto:%s:%d:%s", rid, p.LegacyRelayPort, mode)
+	}
+	if p.ID != "" {
+		// Existing Exit agents accept a suffix after mode; keep the same
+		// dynamic slot even when the Relay's public listener changes ports.
+		return fmt.Sprintf("auto:%s:0:%s:%s", rid, mode, p.ID)
 	}
 	return fmt.Sprintf("auto:%s:%d:%s", rid, p.Port, mode)
 }

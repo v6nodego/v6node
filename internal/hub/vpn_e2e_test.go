@@ -2262,20 +2262,56 @@ func TestHubLocalMicroWARPNoLeaseE2E(t *testing.T) {
 		t.Fatalf("expected tunneled local microwarp response, got: %s", string(respBytes))
 	}
 
-	// 5. Delete port 61930 -> verify local-microwarp:61930 lease is deleted from node.db!
+	// Move the live public listener while retaining the verified upstream.
+	moveResp, moveRaw := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+enr.NodeID+"/proxies/61930/move-port",
+		"", sessCookie, csrf, model.MoveProxyPortRequest{ProxyID: mwProxy.ProxyID, NewPort: 61931})
+	if moveResp.StatusCode != http.StatusOK {
+		t.Fatalf("move VPN proxy: %d %s", moveResp.StatusCode, moveRaw)
+	}
+	moved, err := vpnAgent.Repo().GetProxy(ctx, 61931)
+	if err != nil || moved == nil || moved.ID != mwProxy.ProxyID || moved.VPNLeaseID != "local-microwarp:61931" {
+		t.Fatalf("VPN move lost identity or lease: %v", err)
+	}
+	c, err = net.DialTimeout("tcp4", "127.0.0.1:61931", time.Second)
+	if err != nil {
+		t.Fatalf("dial moved VPN port: %v", err)
+	}
+	_, _ = fmt.Fprintf(c, "GET http://local-mw.example.com/moved HTTP/1.1\r\nHost: local-mw.example.com\r\nProxy-Authorization: Basic %s\r\nConnection: close\r\n\r\n", authHdr)
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	respBytes, _ = io.ReadAll(c)
+	_ = c.Close()
+	if !strings.Contains(string(respBytes), "104.28.200.88") {
+		t.Fatalf("moved VPN lost live upstream: %s", respBytes)
+	}
+
+	if err := vpnAgent.SleepPort(ctx, 61931, "test"); err != nil {
+		t.Fatal(err)
+	}
+	moveResp, moveRaw = doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+enr.NodeID+"/proxies/61931/move-port",
+		"", sessCookie, csrf, model.MoveProxyPortRequest{ProxyID: mwProxy.ProxyID, NewPort: 61932})
+	if moveResp.StatusCode != http.StatusOK {
+		t.Fatalf("move sleeping VPN proxy: %d %s", moveResp.StatusCode, moveRaw)
+	}
+	for _, st := range vpnAgent.CollectVPNStats(true) {
+		if st.Port == 61932 && (st.ProxyID != mwProxy.ProxyID || st.VPNState != model.VPNStateSleeping) {
+			t.Fatalf("move woke a sleeping VPN proxy: %#v", st)
+		}
+	}
+
+	// 5. Delete the moved proxy and verify the rekeyed local lease is removed.
 	respDel, rawDel := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+enr.NodeID+"/proxies/delete", "", sessCookie, csrf, map[string]any{
-		"ports": []int{61930},
+		"ports": []int{61932},
 		"force": true,
 	})
 	if respDel.StatusCode != http.StatusOK {
-		t.Fatalf("delete local microwarp port 61930 failed: %d %s", respDel.StatusCode, string(rawDel))
+		t.Fatalf("delete local microwarp port 61932 failed: %d %s", respDel.StatusCode, string(rawDel))
 	}
 	var leasesAfter []model.VPNAccountLease
 	if _, err := hubSvc.CallNodeJSON(ctx, enr.NodeID, http.MethodGet, "/agent/v1/vpn/leases", nil, &leasesAfter); err != nil {
 		t.Fatalf("GET /agent/v1/vpn/leases: %v", err)
 	}
 	for _, l := range leasesAfter {
-		if l.ID == "local-microwarp:61930" {
+		if l.ID == "local-microwarp:61930" || l.ID == "local-microwarp:61931" || l.ID == "local-microwarp:61932" {
 			t.Fatalf("expected local-microwarp:61930 lease to be cleaned up after delete")
 		}
 	}
@@ -2685,6 +2721,12 @@ AllowedIPs = 0.0.0.0/0
 	})
 	if fwdProxy.ForwardTarget.Scheme != "http" || fwdProxy.ForwardTarget.Kind != "fleet" {
 		t.Fatalf("expected fleet HTTP forward target, got %+v", fwdProxy.ForwardTarget)
+	}
+	forwardTarget := waitProxy(nodeID, 61951, func(p model.HubMirrorProxy) bool { return p.ProxyID != "" })
+	rejectedMove, moveRaw := doJSON(t, cli, http.MethodPost, ts.URL+"/api/v1/nodes/"+nodeID+"/proxies/61951/move-port",
+		"", sessCookie, csrf, model.MoveProxyPortRequest{ProxyID: forwardTarget.ProxyID, NewPort: 61955})
+	if rejectedMove.StatusCode != http.StatusConflict || !strings.Contains(string(moveRaw), ":61950") {
+		t.Fatalf("Fleet Forward did not block the target move: %d %s", rejectedMove.StatusCode, moveRaw)
 	}
 	// Verify 61950's own sing-box process stopped (only 61951's sing-box remains active on primary node!)
 	for dl := time.Now().Add(3 * time.Second); time.Now().Before(dl); {

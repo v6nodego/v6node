@@ -345,7 +345,7 @@ func (s *VPNService) SwitchProxySource(ctx context.Context, port int, req model.
 		s.wg.Add(1)
 		go func(targetPort int) {
 			defer s.wg.Done()
-			s.rotateOnePort(s.ctx, targetPort, false, "source-switch")
+			s.rotateOnePort(s.ctx, targetPort, p.ID, false, "source-switch")
 		}(port)
 	} else {
 		s.stopPortRuntime(port, true, model.VPNStateQueued, "")
@@ -521,6 +521,10 @@ func (s *VPNService) SetProxyForward(ctx context.Context, port int, req model.Ag
 func (s *VPNService) ClearProxyForward(ctx context.Context, port int) (*model.MutationResponse, error) {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
+	return s.clearProxyForwardLocked(ctx, port)
+}
+
+func (s *VPNService) clearProxyForwardLocked(ctx context.Context, port int) (*model.MutationResponse, error) {
 
 	p, err := s.repo.GetProxy(ctx, port)
 	if err != nil {
@@ -626,6 +630,7 @@ func (s *VPNService) launchForwardSupervisor(p model.Proxy, ov model.PortForward
 		prev.cancel()
 	}
 	s.runtimes[p.Port] = &vpnPortRuntime{
+		proxyID:     p.ID,
 		port:        p.Port,
 		cancel:      fwdCancel,
 		slot:        fwdSlot,
@@ -744,6 +749,8 @@ func (s *VPNService) probeForwardSlot(ctx context.Context, port int, slot *runni
 // runForwardExpiryPass checks locally persisted forward overrides and auto-reverts expired ports
 // back to their original VPN tunnel — works 100% independently even when Central Hub is offline.
 func (s *VPNService) runForwardExpiryPass(ctx context.Context) {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
 	overrides, err := s.repo.ListPortForwardOverrides(ctx)
 	if err != nil || len(overrides) == 0 {
 		return
@@ -753,7 +760,7 @@ func (s *VPNService) runForwardExpiryPass(ctx context.Context) {
 		if ov.ExpiresAt != nil && !now.Before(*ov.ExpiresAt) {
 			s.logger.Info("temporary forward TTL expired; auto-reverting port to original VPN",
 				"port", ov.Port, "target", ov.Label)
-			if _, cerr := s.ClearProxyForward(ctx, ov.Port); cerr != nil {
+			if _, cerr := s.clearProxyForwardLocked(ctx, ov.Port); cerr != nil {
 				s.logger.Warn("auto-revert expired forward failed", "port", ov.Port, "err", cerr)
 			}
 		}

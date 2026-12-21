@@ -15,12 +15,14 @@ import {
 } from '../proxyFormat';
 import { AsyncJobResponse, HubMirrorProxy } from '../types';
 import { Toast } from './Toast';
+import { MoveProxyPortButton, MoveProxyPortModal } from './MoveProxyPortModal';
 import { JobProgressBanner } from './JobProgressBanner';
 import { VPNSourceForwardModal, formatForwardRemaining } from './VPNSourceForwardModal';
 import { ProxyPolicyBadges, ProxyQuotaModal } from './ProxyQuotaModal';
 
 export const FleetProxiesView: React.FC = () => {
   const [proxies, setProxies] = useState<HubMirrorProxy[]>([]);
+  const [movePortProxy, setMovePortProxy] = useState<HubMirrorProxy | null>(null);
   const [search, setSearch] = useState('');
   const [proto, setProto] = useState('');
   const [showPass, setShowPass] = useState(false);
@@ -377,6 +379,7 @@ export const FleetProxiesView: React.FC = () => {
                         <ProxyPolicyBadges proxy={p} />
                       </td>
                       <td className="px-4 py-2.5 text-right whitespace-nowrap space-x-1.5">
+                        <MoveProxyPortButton proxy={p} online={p.node_online} onClick={() => setMovePortProxy(p)} />
                         <button
                           onClick={() => setQuotaEditPort(p)}
                           disabled={!p.node_online}
@@ -564,6 +567,24 @@ export const FleetProxiesView: React.FC = () => {
             </form>
           </div>
         </div>
+      )}
+
+      {movePortProxy && (
+        <MoveProxyPortModal
+          proxy={movePortProxy}
+          onClose={() => setMovePortProxy(null)}
+          onMoved={(port, syncPending) => {
+            setProxies((list) => list.map((proxy) =>
+              proxy.node_id === movePortProxy.node_id && proxy.proxy_id === movePortProxy.proxy_id
+                ? { ...proxy, port, active_conns: 0 }
+                : proxy
+            ));
+            setSelectedKeys([]);
+            setMovePortProxy(null);
+            notify('ok', 'Đã chuyển sang cổng ' + port + (syncPending ? ', Hub đang đồng bộ' : ''));
+            if (!syncPending) void load();
+          }}
+        />
       )}
 
       {/* VPN Live Source Switch & Temporary Upstream Forward Modal */}

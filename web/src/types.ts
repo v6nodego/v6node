@@ -56,6 +56,9 @@ export interface ProxyForwardInfo {
 }
 
 export interface HubMirrorProxy {
+  proxy_id?: string;
+  node_port_start: number;
+  node_max_proxies: number;
   node_id: string;
   node_kind?: 'ipv6' | 'vpn' | 'relay' | 'exit';
   node_name?: string;

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -401,6 +402,65 @@ func TestHubNodeE2EFullLifecycle(t *testing.T) {
 		t.Fatalf("expected 429 cooldown, got %d", cdResp.StatusCode)
 	}
 
+	// A bind error must preserve both the old public listener and its mirror.
+	const newPort = 55125
+	blocker, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", newPort))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Close()
+	movePath := fmt.Sprintf("%s/api/v1/nodes/%s/proxies/%d/move-port", ts.URL, nodeID, targetPort)
+	moveReq := model.MoveProxyPortRequest{ProxyID: mirrored[0].ProxyID, NewPort: newPort}
+	blocked, _ := doJSON(t, cli, http.MethodPost, movePath, "", sessCookie, loginOut.CSRFToken, moveReq)
+	if blocked.StatusCode != http.StatusConflict {
+		t.Fatalf("occupied destination: got %d", blocked.StatusCode)
+	}
+	_ = blocker.Close()
+	if _, err := node1.Repo().DB().Exec(`CREATE TRIGGER reject_port_move BEFORE UPDATE OF port ON proxies
+        BEGIN SELECT RAISE(ABORT, 'injected port move error'); END`); err != nil {
+		t.Fatal(err)
+	}
+	failed, _ := doJSON(t, cli, http.MethodPost, movePath, "", sessCookie, loginOut.CSRFToken, moveReq)
+	if failed.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("database failure: got %d", failed.StatusCode)
+	}
+	if _, err := node1.Repo().DB().Exec(`DROP TRIGGER reject_port_move`); err != nil {
+		t.Fatal(err)
+	}
+	held, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", targetPort), time.Second)
+	if err != nil {
+		t.Fatalf("old listener lost after rejected move: %v", err)
+	}
+	defer held.Close()
+	movedResp, movedRaw := doJSON(t, cli, http.MethodPost, movePath, "", sessCookie, loginOut.CSRFToken, moveReq)
+	if movedResp.StatusCode != http.StatusOK {
+		t.Fatalf("move IPv6 proxy: %d %s", movedResp.StatusCode, movedRaw)
+	}
+	_ = held.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := held.Read(make([]byte, 1)); err == nil {
+		t.Fatal("old proxy connection survived a committed move")
+	} else if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+		t.Fatal("old connection was left open until the read deadline")
+	}
+	movedProxy, err := hubSvc.Repo().GetMirroredProxy(ctx, nodeID, newPort, true)
+	if err != nil || movedProxy == nil || movedProxy.ProxyID != moveReq.ProxyID || movedProxy.EgressIP != rotOut.NewIP ||
+		movedProxy.Password != "TopSecretPass1!" || !movedProxy.HasRotateLink {
+		t.Fatalf("mirror lost proxy config or existing rotate link: %v", err)
+	}
+	addrs, err := node1.Repo().ListManagedAddrs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundOwner := false
+	for _, addr := range addrs {
+		if addr.IP == movedProxy.EgressIP && addr.Port == newPort {
+			foundOwner = true
+		}
+	}
+	if !foundOwner {
+		t.Fatal("managed IPv6 address did not follow the proxy")
+	}
+
 	// 8. Snapshot Sync (force db_epoch mismatch on Hub -> Hub pulls gzipped WAL snapshot & atomic staging swap)
 	_, _ = hubSvc.Repo().DB().Exec(`UPDATE nodes SET db_epoch = 'stale-epoch', last_applied_rev = 999 WHERE id = ?`, nodeID)
 	if err := hubSvc.SyncNodeNow(ctx, nodeID); err != nil {
@@ -409,6 +469,18 @@ func TestHubNodeE2EFullLifecycle(t *testing.T) {
 	nFresh, _ := hubSvc.Repo().GetNode(ctx, nodeID)
 	if nFresh.DBEpoch != node1.Repo().DBEpoch() {
 		t.Fatalf("expected Hub db_epoch %s after snapshot swap, got %s", node1.Repo().DBEpoch(), nFresh.DBEpoch)
+	}
+
+	// Use the original link after a snapshot, with the old port already free.
+	if _, err := hubSvc.Repo().DB().Exec(`UPDATE quick_rotate_tokens SET last_rotated_at = NULL WHERE node_id = ?`, nodeID); err != nil {
+		t.Fatal(err)
+	}
+	movedQR, movedQRRaw := doJSON(t, cli, http.MethodPost, ts.URL+qr.Path, "", nil, "", nil)
+	var movedRotation struct {
+		Port int `json:"port"`
+	}
+	if movedQR.StatusCode != http.StatusOK || json.Unmarshal(movedQRRaw, &movedRotation) != nil || movedRotation.Port != newPort {
+		t.Fatalf("original link did not rotate the moved proxy: %d %s", movedQR.StatusCode, movedQRRaw)
 	}
 
 	// 9. Anti-Clone Detection: AuthenticateNode rejects different machine_id with 409 & records alert

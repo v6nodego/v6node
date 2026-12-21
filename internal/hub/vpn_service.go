@@ -557,6 +557,8 @@ func (s *Service) SwitchVPNProxySource(ctx context.Context, node *model.HubNode,
 //     when source and target nodes share the same VPS host.
 //   - mode="custom": validates scheme/host:port and strictly blocks private/loopback/metadata SSRF targets.
 func (s *Service) SetVPNProxyForward(ctx context.Context, sourceNode *model.HubNode, port int, req model.SetProxyForwardRequest, checkTargetAccess func(*model.HubNode) bool) (*model.MutationResponse, int, error) {
+	s.proxyTopologyMu.Lock()
+	defer s.proxyTopologyMu.Unlock()
 	if sourceNode == nil {
 		return nil, http.StatusNotFound, errors.New("không tìm thấy node")
 	}
@@ -606,6 +608,15 @@ func (s *Service) SetVPNProxyForward(ctx context.Context, sourceNode *model.HubN
 		}
 		if targetProxy == nil {
 			return nil, http.StatusNotFound, fmt.Errorf("không tìm thấy proxy port %d trên node %q", req.TargetPort, targetNode.Name)
+		}
+		if targetProxy.ProxyID != "" && s.broker.IsOnline(targetNode.ID) {
+			livePort, code, err := s.lookupLiveProxyPort(ctx, targetNode.ID, targetProxy.ProxyID)
+			if err != nil {
+				return nil, code, err
+			}
+			if livePort != targetProxy.Port {
+				return nil, http.StatusConflict, errors.New("proxy đích đã đổi cổng, hãy tải lại danh sách")
+			}
 		}
 		if !targetProxy.Enabled {
 			return nil, http.StatusBadRequest, fmt.Errorf("proxy đích %s:%d hiện đang bị tắt", targetNode.Name, req.TargetPort)
@@ -728,17 +739,24 @@ func (s *Service) SetVPNProxyForward(ctx context.Context, sourceNode *model.HubN
 		return nil, http.StatusBadRequest, errors.New("mode chỉ hỗ trợ 'fleet' hoặc 'custom'")
 	}
 
+	if agentReq.Kind == "fleet" {
+		if err := s.repo.ReserveFleetForward(ctx, sourceNode.ID, port, agentReq.TargetNodeID, agentReq.TargetPort); err != nil {
+			return nil, http.StatusInternalServerError, err
+		}
+	}
 	var mut model.MutationResponse
 	code, err := s.CallNodeJSON(ctx, sourceNode.ID, http.MethodPut, fmt.Sprintf("/agent/v1/vpn/proxies/%d/forward", port), agentReq, &mut)
 	if err != nil {
 		return nil, code, err
 	}
-	_ = s.WaitForAppliedRev(ctx, sourceNode.ID, mut.Rev)
+	s.recordFleetForwardResult(ctx, sourceNode.ID, port, mut)
 	return &mut, http.StatusOK, nil
 }
 
 // ClearVPNProxyForward disables temporary upstream forwarding on a VPN proxy port and restores its original VPN tunnel.
 func (s *Service) ClearVPNProxyForward(ctx context.Context, node *model.HubNode, port int) (*model.MutationResponse, int, error) {
+	s.proxyTopologyMu.Lock()
+	defer s.proxyTopologyMu.Unlock()
 	if node == nil {
 		return nil, http.StatusNotFound, errors.New("không tìm thấy node")
 	}
@@ -750,6 +768,6 @@ func (s *Service) ClearVPNProxyForward(ctx context.Context, node *model.HubNode,
 	if err != nil {
 		return nil, code, err
 	}
-	_ = s.WaitForAppliedRev(ctx, node.ID, mut.Rev)
+	s.recordFleetForwardResult(ctx, node.ID, port, mut)
 	return &mut, http.StatusOK, nil
 }

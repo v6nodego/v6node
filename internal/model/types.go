@@ -166,6 +166,7 @@ const (
 // Outbox event types.
 const (
 	EventProxyUpsert      = "proxy.upsert"
+	EventProxyPortMoved   = "proxy.port_moved"
 	EventProxyDelete      = "proxy.delete"
 	EventProxyDeleteBatch = "proxy.delete_batch"
 	EventNodeMeta         = "node.meta"
@@ -202,6 +203,8 @@ const (
 
 // Proxy represents a single proxy listener & egress configuration.
 type Proxy struct {
+	ID                  string            `json:"proxy_id,omitempty"`
+	LegacyRelayPort     int               `json:"legacy_relay_port,omitempty"`
 	Port          int        `json:"port"`
 	Backend       string     `json:"backend,omitempty"` // native (default) | vpn
 	Protocol      string     `json:"protocol"`
@@ -282,6 +285,7 @@ type OutboxEvent struct {
 
 // ProxyStats holds runtime traffic counters and VPN health state (kept in-memory on Hub).
 type ProxyStats struct {
+	ProxyID            string     `json:"proxy_id,omitempty"`
 	Port        int        `json:"port"`
 	ActiveConns int64      `json:"active_conns"`
 	TotalConns  int64      `json:"total_conns"`
@@ -414,6 +418,17 @@ type BulkCreateRequest struct {
 	Async               bool       `json:"async,omitempty"`
 }
 
+// MoveProxyPortRequest identifies the source proxy even if its port is reused.
+type MoveProxyPortRequest struct {
+	NewPort int    `json:"new_port"`
+	ProxyID string `json:"proxy_id"`
+}
+
+type ProxyPortMoved struct {
+	OldPort int   `json:"old_port"`
+	Proxy   Proxy `json:"proxy"`
+}
+
 // EditProxyRequest updates mutable proxy settings.
 type EditProxyRequest struct {
 	Protocol            *string    `json:"protocol,omitempty"`
@@ -458,6 +473,7 @@ type BulkProxyQuotaRequest struct {
 
 // BulkEgressModeRequest switches egress mode (-64, -6, -4, -46) for one or more ports.
 type BulkEgressModeRequest struct {
+	ProxyIDs   map[int]string `json:"proxy_ids,omitempty"`
 	Ports      []int  `json:"ports"`
 	EgressMode string `json:"egress_mode"` // "64" | "6" | "4" | "46"
 	Async      bool   `json:"async,omitempty"`
@@ -465,6 +481,7 @@ type BulkEgressModeRequest struct {
 
 // RotateRequest rotates egress IPv6 for specified ports (or all if All=true).
 type RotateRequest struct {
+	ProxyIDs map[int]string `json:"proxy_ids,omitempty"`
 	Ports  []int  `json:"ports,omitempty"`
 	All    bool   `json:"all,omitempty"`
 	Force  bool   `json:"force,omitempty"` // deadline=0 immediate drop
@@ -733,6 +750,10 @@ type HubNode struct {
 
 // HubMirrorProxy represents a proxy row mirrored in the Hub DB (joined with node info).
 type HubMirrorProxy struct {
+	ProxyID             string            `json:"proxy_id,omitempty"`
+	LegacyRelayPort     int               `json:"legacy_relay_port,omitempty"`
+	NodePortStart       int               `json:"node_port_start"`
+	NodeMaxProxies      int               `json:"node_max_proxies"`
 	NodeID        string     `json:"node_id"`
 	NodeKind      string     `json:"node_kind,omitempty"`
 	NodeName      string     `json:"node_name,omitempty"`

@@ -129,6 +129,7 @@ func (l *peerCredListener) Accept() (net.Conn, error) {
 
 func (s *Service) buildMux() *http.ServeMux {
 	mux := http.NewServeMux()
+	registerProxyPortMove(mux, s.MoveProxyPort, s.repo, &s.applyMu)
 
 	mux.HandleFunc("GET /agent/v1/status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.Status(r.Context()))
@@ -238,6 +239,7 @@ func (s *Service) buildMux() *http.ServeMux {
 
 	mux.HandleFunc("POST /agent/v1/proxies/delete", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
+			ProxyIDs map[int]string `json:"proxy_ids,omitempty"`
 			Ports []int `json:"ports"`
 			Force bool  `json:"force"`
 		}
@@ -245,7 +247,7 @@ func (s *Service) buildMux() *http.ServeMux {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		res, err := s.DeleteProxies(r.Context(), req.Ports, req.Force)
+		res, err := s.deleteProxies(r.Context(), req.Ports, req.Force, req.ProxyIDs)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return

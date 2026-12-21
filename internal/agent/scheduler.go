@@ -73,6 +73,7 @@ func (s *Service) runAutoRotatePass(ctx context.Context) {
 	defs := s.GetDefaults(ctx)
 	now := time.Now().UTC()
 	var due []int
+	ids := make(map[int]string)
 	for _, p := range proxies {
 		rotMin := p.AutoRotateMin
 		if rotMin < 0 {
@@ -87,6 +88,7 @@ func (s *Service) runAutoRotatePass(ctx context.Context) {
 		}
 		if now.Sub(last) >= time.Duration(rotMin)*time.Minute {
 			due = append(due, p.Port)
+			ids[p.Port] = p.ID
 		}
 	}
 	if len(due) == 0 {
@@ -94,6 +96,7 @@ func (s *Service) runAutoRotatePass(ctx context.Context) {
 	}
 	if _, err := s.RotateProxies(ctx, model.RotateRequest{
 		Ports:  due,
+		ProxyIDs: ids,
 		Reason: "auto-rotate",
 	}); err != nil {
 		s.logger.Warn("auto-rotate pass failed", "err", err)

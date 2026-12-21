@@ -1267,11 +1267,18 @@ func (s *ExitService) BindRelayPorts(ctx context.Context, bindings map[string]in
 		if !ok {
 			continue
 		}
-		sl.RelayPort = port
-		s.slots[slotID] = sl
-		updated = append(updated, sl)
+		if sl.RelayPort != port {
+			sl.RelayPort = port
+			updated = append(updated, sl)
+		}
 	}
-	return s.repo.UpsertExitSlotsBatch(ctx, updated)
+	if err := s.repo.UpdateExitSlotPorts(ctx, updated); err != nil {
+		return err
+	}
+	for _, sl := range updated {
+		s.slots[sl.SlotID] = sl
+	}
+	return nil
 }
 
 // RotateSlots rotates egress IPv6 addresses for specified slot_ids (or all IPv6 slots if All=true),

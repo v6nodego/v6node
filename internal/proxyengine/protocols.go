@@ -119,7 +119,10 @@ func (e *Engine) handleClient(ctx context.Context, slot *portSlot, rawConn net.C
 
 	// Track connection under (port, egress_generation) for Generation Drain
 	connHolder := &trackedPair{client: rawConn}
-	slot.registerConn(cfg.Generation, connHolder)
+	if !slot.registerConn(cfg.Generation, connHolder) {
+		connHolder.CloseAll()
+		return
+	}
 	defer func() {
 		connHolder.CloseAll()
 		slot.unregisterConn(cfg.Generation, connHolder)

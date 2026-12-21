@@ -25,6 +25,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
+
 	"v6node/internal/auth"
 	"v6node/internal/db"
 	"v6node/internal/logbuf"
@@ -1127,6 +1129,7 @@ func (s *Service) CreateProxy(ctx context.Context, req model.CreateProxyRequest)
 	}
 
 	p := model.Proxy{
+		ID:                  uuid.NewString(),
 		Port:                port,
 		Protocol:            proto,
 		Username:            user,
@@ -1345,6 +1348,7 @@ func (s *Service) BulkCreate(ctx context.Context, req model.BulkCreateRequest) (
 		}
 
 		created = append(created, model.Proxy{
+			ID:                  uuid.NewString(),
 			Port:                port,
 			Protocol:            proto,
 			Username:            user,
@@ -1621,24 +1625,25 @@ func (s *Service) enforceProxyQuotas(ctx context.Context) {
 		return
 	}
 	now := time.Now().UTC()
-	var candidatePorts []int
+	var candidates []model.Proxy
 	for _, p := range proxies {
 		if !p.Enabled {
 			continue
 		}
 		if reason, _ := evaluateProxyQuotaViolation(p, now, s.engine.PortTotalUsedBytes(p.Port)); reason != "" {
-			candidatePorts = append(candidatePorts, p.Port)
+			candidates = append(candidates, p)
 		}
 	}
-	if len(candidatePorts) == 0 {
+	if len(candidates) == 0 {
 		return
 	}
 
 	s.applyMu.Lock()
 	var disabled []model.Proxy
-	for _, port := range candidatePorts {
+	for _, candidate := range candidates {
+		port := candidate.Port
 		p, err := s.repo.GetProxy(ctx, port)
-		if err != nil || p == nil || !p.Enabled {
+		if err != nil || p == nil || p.ID != candidate.ID || !p.Enabled {
 			continue
 		}
 		reason, usedBytes := evaluateProxyQuotaViolation(*p, now, s.engine.PortTotalUsedBytes(port))
@@ -1693,7 +1698,7 @@ func (s *Service) SetEgressModeBatch(ctx context.Context, req model.BulkEgressMo
 		if err != nil {
 			return nil, err
 		}
-		if p == nil {
+		if p == nil || (req.ProxyIDs[port] != "" && req.ProxyIDs[port] != p.ID) {
 			continue
 		}
 		var curV6 netip.Addr
@@ -1781,6 +1786,10 @@ func (s *Service) SetEgressModeBatch(ctx context.Context, req model.BulkEgressMo
 // DeleteProxies removes specified ports, closes listeners, releases IPv6 addresses in batch,
 // and deletes DB rows in a single atomic SQLite TX + single outbox batch event.
 func (s *Service) DeleteProxies(ctx context.Context, ports []int, force bool) (*model.MutationResponse, error) {
+	return s.deleteProxies(ctx, ports, force, nil)
+}
+
+func (s *Service) deleteProxies(ctx context.Context, ports []int, force bool, expected map[int]string) (*model.MutationResponse, error) {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 
@@ -1790,7 +1799,7 @@ func (s *Service) DeleteProxies(ctx context.Context, ports []int, force bool) (*
 	)
 	for _, port := range ports {
 		p, err := s.repo.GetProxy(ctx, port)
-		if err != nil || p == nil {
+		if err != nil || p == nil || (expected[port] != "" && expected[port] != p.ID) {
 			continue
 		}
 		s.engine.RemoveProxy(port, force)
@@ -1846,7 +1855,7 @@ func (s *Service) RotateProxies(ctx context.Context, req model.RotateRequest) (*
 			if err != nil {
 				return nil, err
 			}
-			if p == nil {
+			if p == nil || (req.ProxyIDs[port] != "" && p.ID != req.ProxyIDs[port]) {
 				continue
 			}
 			targets = append(targets, *p)
@@ -2089,6 +2098,7 @@ func (s *Service) Import3Proxy(ctx context.Context, req model.Import3ProxyReques
 		}
 
 		p := model.Proxy{
+			ID:           uuid.NewString(),
 			Port:         e.Port,
 			Protocol:     proto,
 			Username:     e.Username,

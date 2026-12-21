@@ -60,6 +60,7 @@ import {
 } from '../types';
 import { isOutdatedVer, normalizeVer } from '../semver';
 import { Toast } from './Toast';
+import { MoveProxyPortButton, MoveProxyPortModal } from './MoveProxyPortModal';
 import { LiveLogModal } from './LiveLogModal';
 import {
   CreatePolicyFields,
@@ -87,6 +88,7 @@ interface Props {
 export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
   const [node, setNode] = useState<HubNode | null>(null);
   const [proxies, setProxies] = useState<HubMirrorProxy[]>([]);
+  const [movePortProxy, setMovePortProxy] = useState<HubMirrorProxy | null>(null);
   const [domains, setDomains] = useState<HubDomain[]>([]);
   const [allNodes, setAllNodes] = useState<HubNode[]>([]);
   const [relayAttachments, setRelayAttachments] = useState<RelayAttachment[]>([]);
@@ -2758,6 +2760,7 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
                           <CheckCircle2 className="h-3.5 w-3.5" />
                         </button>
                       )}
+                        <MoveProxyPortButton proxy={p} online={rowOwnerOnline && !busy} onClick={() => setMovePortProxy(p)} />
                       <button
                         onClick={() => void handleDeleteProxies([p])}
                         disabled={!rowOwnerOnline || busy}
@@ -4309,6 +4312,24 @@ export const NodeDetailView: React.FC<Props> = ({ nodeId, onBack }) => {
             </div>
           </div>
         </div>
+      )}
+
+      {movePortProxy && (
+        <MoveProxyPortModal
+          proxy={movePortProxy}
+          onClose={() => setMovePortProxy(null)}
+          onMoved={(port, syncPending) => {
+            setProxies((list) => list.map((proxy) =>
+              proxy.node_id === movePortProxy.node_id && proxy.proxy_id === movePortProxy.proxy_id
+                ? { ...proxy, port, active_conns: 0 }
+                : proxy
+            ));
+            setSelectedKeys([]);
+            setMovePortProxy(null);
+            notify('ok', 'Đã chuyển sang cổng ' + port + (syncPending ? ', Hub đang đồng bộ' : ''));
+            if (!syncPending) void loadAll();
+          }}
+        />
       )}
 
       {/* VPN Live Source Switch & Temporary Upstream Forward Modal */}

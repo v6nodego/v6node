@@ -495,6 +495,7 @@ func (s *Service) EnqueueRelayRotate(ctx context.Context, relayNodeID string, re
 			}
 			_, swErr := s.CallNodeJSONWithTimeout(jobCtx, relayNodeID, http.MethodPost, "/agent/v1/relay/proxies/switch-exit", map[string]any{
 				"ports": chunk,
+				"proxy_ids": expectedProxyIDs(chunk, plan.proxyIDs),
 			}, &swResp, 60*time.Second)
 			if swErr != nil {
 				if jobCtx.Err() != nil {
@@ -536,7 +537,11 @@ func (s *Service) EnqueueRelayDelete(ctx context.Context, relayNodeID string, ra
 	}
 
 	// Snapshot mirror port -> exit slot mapping upfront so Exit slots are never missed
-	list, _ := s.repo.QueryFleetProxies(ctx, db.ProxyQueryFilter{NodeIDs: []string{relayNodeID}})
+	list, err := s.repo.QueryFleetProxies(ctx, db.ProxyQueryFilter{NodeIDs: []string{relayNodeID}})
+	if err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
+	ids := proxyIdentities(list)
 	portToSlot := make(map[int]struct{ exitID, slotID string }, len(list))
 	for _, m := range list {
 		if m.RelayExitNodeID != "" && m.RelayExitSlotID != "" {
@@ -562,7 +567,7 @@ func (s *Service) EnqueueRelayDelete(ctx context.Context, relayNodeID string, ra
 			save()
 
 			var mut model.MutationResponse
-			_, err := s.CallNodeJSONWithTimeout(jobCtx, relayNodeID, http.MethodPost, "/agent/v1/proxies/delete-batch", map[string]any{"ports": chunk}, &mut, 60*time.Second)
+			_, err := s.CallNodeJSONWithTimeout(jobCtx, relayNodeID, http.MethodPost, "/agent/v1/proxies/delete-batch", map[string]any{"ports": chunk, "proxy_ids": expectedProxyIDs(chunk, ids)}, &mut, 60*time.Second)
 			if err != nil {
 				if jobCtx.Err() != nil {
 					j.Message = fmt.Sprintf("Đã hủy sau khi xóa %d/%d Relay Proxy", j.Succeeded, len(ports))
@@ -682,6 +687,12 @@ func (s *Service) EnqueueIPv6Rotate(ctx context.Context, node *model.HubNode, re
 		return nil, http.StatusServiceUnavailable, fmt.Errorf("Node %q đang offline", node.Name)
 	}
 
+	list, err := s.repo.QueryFleetProxies(ctx, db.ProxyQueryFilter{NodeIDs: []string{node.ID}})
+	if err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
+	ids := proxyIdentities(list)
+
 	job := model.HubJob{
 		Kind:    model.JobKindIPv6Rotate,
 		NodeID:  node.ID,
@@ -702,6 +713,7 @@ func (s *Service) EnqueueIPv6Rotate(ctx context.Context, node *model.HubNode, re
 			var res model.RotateResponse
 			_, err := s.CallNodeJSONWithTimeout(jobCtx, node.ID, http.MethodPost, "/agent/v1/proxies/rotate", model.RotateRequest{
 				Ports:  chunk,
+				ProxyIDs: expectedProxyIDs(chunk, ids),
 				Force:  req.Force,
 				Reason: req.Reason,
 			}, &res, 60*time.Second)
@@ -757,6 +769,12 @@ func (s *Service) EnqueueNodeDelete(ctx context.Context, node *model.HubNode, ra
 	if node.NodeKind == model.NodeKindVPN {
 		kind = model.JobKindVPNDelete
 	}
+	list, err := s.repo.QueryFleetProxies(ctx, db.ProxyQueryFilter{NodeIDs: []string{node.ID}})
+	if err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
+	ids := proxyIdentities(list)
+
 	job := model.HubJob{
 		Kind:    kind,
 		NodeID:  node.ID,
@@ -777,6 +795,7 @@ func (s *Service) EnqueueNodeDelete(ctx context.Context, node *model.HubNode, ra
 			var mut model.MutationResponse
 			_, err := s.CallNodeJSONWithTimeout(jobCtx, node.ID, http.MethodPost, "/agent/v1/proxies/delete", map[string]any{
 				"ports": chunk,
+				"proxy_ids": expectedProxyIDs(chunk, ids),
 				"force": force,
 			}, &mut, 60*time.Second)
 			if err != nil {
@@ -811,6 +830,12 @@ func (s *Service) EnqueueEgressModeBatch(ctx context.Context, node *model.HubNod
 	if !s.broker.IsOnline(node.ID) {
 		return nil, http.StatusServiceUnavailable, fmt.Errorf("Node %q đang offline", node.Name)
 	}
+	list, err := s.repo.QueryFleetProxies(ctx, db.ProxyQueryFilter{NodeIDs: []string{node.ID}})
+	if err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
+	ids := proxyIdentities(list)
+
 	job := model.HubJob{
 		Kind:    model.JobKindEgressModeBatch,
 		NodeID:  node.ID,
@@ -831,6 +856,7 @@ func (s *Service) EnqueueEgressModeBatch(ctx context.Context, node *model.HubNod
 			var mut model.MutationResponse
 			_, err := s.CallNodeJSONWithTimeout(jobCtx, node.ID, http.MethodPost, "/agent/v1/proxies/egress-mode", model.BulkEgressModeRequest{
 				Ports:      chunk,
+				ProxyIDs:   expectedProxyIDs(chunk, ids),
 				EgressMode: req.EgressMode,
 			}, &mut, 60*time.Second)
 			if err != nil {
