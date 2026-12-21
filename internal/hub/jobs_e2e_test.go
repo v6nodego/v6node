@@ -352,13 +352,14 @@ func TestHubAsyncQueueBulkRelayAndIPv6E2E(t *testing.T) {
 	if jobC.Status != model.JobStatusCompleted || jobC.Succeeded != 120 || jobC.Failed != 0 {
 		t.Fatalf("relay_delete job failed: %+v", jobC)
 	}
-	// Wait for background exit_pending_cleanups worker to finish cleaning all 120 slots on Exit
-	waitCond("Exit slots cleaned to 0 via async pending cleanup", 8*time.Second, func() bool {
-		return exitAgent.TrayStatus(ctx).SlotCount == 0
+	// Exit updates its slot count before Hub receives the reply and clears the queue.
+	waitCond("Exit slots cleaned and Hub cleanup queue acknowledged", 8*time.Second, func() bool {
+		if exitAgent.TrayStatus(ctx).SlotCount != 0 {
+			return false
+		}
+		pending, err := hubSvc.Repo().ListPendingExitCleanups(ctx, exitEnr.NodeID)
+		return err == nil && len(pending) == 0
 	})
-	if pend, _ := hubSvc.Repo().ListPendingExitCleanups(ctx, exitEnr.NodeID); len(pend) != 0 {
-		t.Fatalf("expected 0 pending exit cleanups remaining, got %d", len(pend))
-	}
 
 	// 7. Case D: IPv6 Node 80 Bulk Create + 80 Egress-Mode + 80 Delete via Async Queue
 	v6PortStart := findFreePortBlock(t, 120, 41000, 41500, 40000, 40500, 39000, 39500, 59000, 59500)

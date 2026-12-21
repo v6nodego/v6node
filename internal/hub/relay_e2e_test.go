@@ -368,6 +368,32 @@ func TestHubRelayAndNATExitE2E(t *testing.T) {
 		}
 		return false
 	})
+
+	// Simulate a queued delete built from a mirror that still shows the old port.
+	const setMirrorPort = `UPDATE hub_node_proxies SET port = ? WHERE node_id = ? AND proxy_id = ?`
+	if _, err := hubSvc.Repo().DB().ExecContext(ctx, setMirrorPort, p0.Port, relayEnr.NodeID, p0.ProxyID); err != nil {
+		t.Fatal(err)
+	}
+	deleteJob, code, err := hubSvc.EnqueueRelayDelete(ctx, relayEnr.NodeID, []int{p0.Port})
+	if err != nil || code != http.StatusAccepted || deleteJob == nil {
+		t.Fatalf("enqueue old-port delete: status=%d err=%v", code, err)
+	}
+	waitCond("old-port delete completed", func() bool {
+		job, err := hubSvc.Repo().GetHubJob(ctx, deleteJob.ID)
+		if err != nil || job == nil || job.FinishedAt == nil {
+			return false
+		}
+		if job.Succeeded != 0 || job.Failed != 1 {
+			t.Fatalf("old-port delete was counted as successful: %+v", job)
+		}
+		return true
+	})
+	if pending, err := hubSvc.Repo().ListPendingExitCleanups(ctx, exitEnr.NodeID); err != nil || len(pending) != 0 {
+		t.Fatalf("old-port delete queued cleanup for a live Exit slot: %v %v", pending, err)
+	}
+	if _, err := hubSvc.Repo().DB().ExecContext(ctx, setMirrorPort, newPort, relayEnr.NodeID, p0.ProxyID); err != nil {
+		t.Fatal(err)
+	}
 	p0.Port = newPort
 
 	// 9. Hub Offline Data-Plane Independence: shut down Central Hub completely -> Client -> Relay -> QUIC -> Exit STILL WORKS!

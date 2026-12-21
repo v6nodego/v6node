@@ -881,20 +881,26 @@ func (s *Service) RotateRelayPorts(ctx context.Context, relayNodeID string, req 
 // IPv6 slots on Exit Node(s). Small cleanups (<=20 slots) flush inline immediately; larger batches flush
 // asynchronously in chunks of 100 so HTTP handlers never stall on slow or offline Exit Nodes.
 func (s *Service) DeleteRelayPorts(ctx context.Context, relayNodeID string, ports []int) (*model.MutationResponse, int, error) {
-	list, _ := s.repo.QueryFleetProxies(ctx, db.ProxyQueryFilter{NodeIDs: []string{relayNodeID}})
+	list, err := s.repo.QueryFleetProxies(ctx, db.ProxyQueryFilter{NodeIDs: []string{relayNodeID}})
+	if err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
 	portSet := make(map[int]bool, len(ports))
 	for _, p := range ports {
 		portSet[p] = true
 	}
-	slotsByExit := make(map[string][]string)
+	byPort := make(map[int]model.HubMirrorProxy, len(ports))
+	ids := make(map[int]string, len(ports))
 	for _, m := range list {
-		if portSet[m.Port] && m.RelayExitNodeID != "" && m.RelayExitSlotID != "" {
-			slotsByExit[m.RelayExitNodeID] = append(slotsByExit[m.RelayExitNodeID], m.RelayExitSlotID)
+		if portSet[m.Port] {
+			byPort[m.Port] = m
+			ids[m.Port] = m.ProxyID
 		}
 	}
 
 	var mut model.MutationResponse
-	code, err := s.CallNodeJSONWithTimeout(ctx, relayNodeID, http.MethodPost, "/agent/v1/proxies/delete-batch", map[string]any{"ports": ports}, &mut, 60*time.Second)
+	code, err := s.CallNodeJSONWithTimeout(ctx, relayNodeID, http.MethodPost, "/agent/v1/proxies/delete-batch",
+		map[string]any{"ports": ports, "proxy_ids": ids}, &mut, 60*time.Second)
 	if err != nil {
 		return nil, code, err
 	}
@@ -902,6 +908,13 @@ func (s *Service) DeleteRelayPorts(ctx context.Context, relayNodeID string, port
 		_ = s.WaitForAppliedRev(ctx, relayNodeID, mut.Rev)
 	}
 
+	slotsByExit := make(map[string][]string)
+	for _, port := range mut.Deleted {
+		m := byPort[port]
+		if m.RelayExitNodeID != "" && m.RelayExitSlotID != "" {
+			slotsByExit[m.RelayExitNodeID] = append(slotsByExit[m.RelayExitNodeID], m.RelayExitSlotID)
+		}
+	}
 	for exitID, slotIDs := range slotsByExit {
 		// Always persist to exit_pending_cleanups first so slots are never leaked on crash/disconnect.
 		_ = s.repo.AddPendingExitCleanups(context.Background(), exitID, slotIDs)

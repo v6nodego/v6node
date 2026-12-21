@@ -587,7 +587,7 @@ func (s *Service) EnqueueRelayDelete(ctx context.Context, relayNodeID string, ra
 
 			// Queue Exit slot cleanup durably and kick async worker per Exit Node
 			slotsByExit := make(map[string][]string)
-			for _, port := range chunk {
+			for _, port := range mut.Deleted {
 				if info, ok := portToSlot[port]; ok {
 					slotsByExit[info.exitID] = append(slotsByExit[info.exitID], info.slotID)
 				}
@@ -597,7 +597,11 @@ func (s *Service) EnqueueRelayDelete(ctx context.Context, relayNodeID string, ra
 				s.triggerExitPendingCleanup(exitID)
 			}
 
-			j.Succeeded += len(chunk)
+			j.Succeeded += len(mut.Deleted)
+			if missed := len(chunk) - len(mut.Deleted); missed > 0 {
+				j.Failed += missed
+				j.LastError = "Một số proxy đã đổi cổng hoặc đã bị xóa"
+			}
 			j.Done = j.Succeeded + j.Failed
 			save()
 		}
@@ -813,7 +817,11 @@ func (s *Service) EnqueueNodeDelete(ctx context.Context, node *model.HubNode, ra
 			if mut.Rev > 0 {
 				_ = s.WaitForAppliedRev(jobCtx, node.ID, mut.Rev)
 			}
-			j.Succeeded += len(chunk)
+			j.Succeeded += len(mut.Deleted)
+			if missed := len(chunk) - len(mut.Deleted); missed > 0 {
+				j.Failed += missed
+				j.LastError = "Một số proxy đã đổi cổng hoặc đã bị xóa"
+			}
 			j.Done = j.Succeeded + j.Failed
 			save()
 		}
