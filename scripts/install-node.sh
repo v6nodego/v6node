@@ -118,6 +118,7 @@ INSTALL_IPV6=true
 INSTALL_VPN=false
 INSTALL_RELAY=false
 INSTALL_EXIT=false
+SOCKET_TIMEOUT_SEC=20
 if [[ "$VPN_ONLY" == "1" || "$VPN_ONLY" == "true" ]]; then
   INSTALL_IPV6=false
   INSTALL_VPN=true
@@ -135,6 +136,9 @@ if [[ "$EXIT_ONLY" == "1" || "$EXIT_ONLY" == "true" ]]; then
   INSTALL_VPN=false
   INSTALL_RELAY=false
   INSTALL_EXIT=true
+  # v2.2.0 may run two 15s IPv6 discovery loops before opening the Exit
+  # socket, plus egress probes if a prefix appears during startup.
+  SOCKET_TIMEOUT_SEC=60
 fi
 
 # Tự động bật non-interactive nếu chạy từ 1-liner có sẵn token
@@ -391,7 +395,7 @@ wait_for_log_socket() {
   local sock="$2"
   local log_file="$3"
   local pid="${4:-}"
-  local timeout_sec="${5:-20}"
+  local timeout_sec="$SOCKET_TIMEOUT_SEC"
   local max_ticks=$(( timeout_sec * 5 ))
   local i=0
 
@@ -404,6 +408,9 @@ wait_for_log_socket() {
       echo "❌ Tiến trình ${svc_base} (PID ${pid}) đã thoát sớm!" >&2
       break
     fi
+    if (( i == 20 * 5 )); then
+      echo "⏳ Đang chờ ${svc_base} mở socket (tối đa ${timeout_sec}s). Bản v2.2.0 có thể mất hơn 30s để dò IPv6."
+    fi
     sleep 0.2
     i=$(( i + 1 ))
   done
@@ -413,7 +420,7 @@ wait_for_log_socket() {
   fi
 
   echo "" >&2
-  echo "❌ Không thấy socket điều khiển ${sock} sau ${timeout_sec}s — kiểm tra log ${log_file}:" >&2
+  echo "❌ Không thấy socket điều khiển ${sock} sau $(( i / 5 ))s — log ${log_file} có thể gồm các lần chạy trước:" >&2
   echo "----------------------------------------------------------------------" >&2
   if [[ -f "$log_file" ]]; then
     tail -n 25 "$log_file" >&2 || true
@@ -469,7 +476,7 @@ EOF
   rc-update add "$svc_base" default >/dev/null 2>&1 || true
   rc-service "$svc_base" restart >/dev/null 2>&1 || rc-service "$svc_base" start
 
-  wait_for_log_socket "$svc_base" "$sock" "$log_file" "" 20
+  wait_for_log_socket "$svc_base" "$sock" "$log_file"
 }
 
 start_direct_daemon() {
@@ -500,7 +507,7 @@ start_direct_daemon() {
   local pid=$!
   echo "$pid" > "$pid_file"
 
-  wait_for_log_socket "$svc_base" "$sock" "$log_file" "$pid" 20
+  wait_for_log_socket "$svc_base" "$sock" "$log_file" "$pid"
   echo "🚀 Đã khởi chạy ${svc_base} trực tiếp (PID=${pid}, log=${log_file}, pidfile=${pid_file})"
 }
 
@@ -555,7 +562,7 @@ fi
 wait_for_service_socket() {
   local svc="$1"
   local sock="$2"
-  local timeout_sec="${3:-20}"
+  local timeout_sec="$SOCKET_TIMEOUT_SEC"
   local max_ticks=$(( timeout_sec * 5 ))
   local i=0
 
@@ -583,7 +590,7 @@ wait_for_service_socket() {
   fi
 
   echo "" >&2
-  echo "❌ Không thấy socket điều khiển ${sock} sau ${timeout_sec}s — kiểm tra nhật ký ${svc}:" >&2
+  echo "❌ Không thấy socket điều khiển ${sock} sau $(( i / 5 ))s — kiểm tra nhật ký ${svc}:" >&2
   echo "----------------------------------------------------------------------" >&2
   journalctl -u "$svc" -n 25 --no-pager >&2 || systemctl status "$svc" --no-pager -l >&2 || true
   echo "----------------------------------------------------------------------" >&2
@@ -903,7 +910,7 @@ EOF
     systemctl enable --now v6node.service
     systemctl restart v6node.service
 
-    wait_for_service_socket v6node.service /run/v6node/agent.sock 20
+    wait_for_service_socket v6node.service /run/v6node/agent.sock
   elif [[ "$INIT_MODE" == "openrc" ]]; then
     start_openrc_service v6node "v6node Headless IPv6 Proxy Daemon" /run/v6node/agent.sock /run/v6node /var/lib/v6node "${IPV6_ARGS[@]}"
   else
@@ -1087,7 +1094,7 @@ EOF
     systemctl enable --now v6node-vpn.service
     systemctl restart v6node-vpn.service
 
-    wait_for_service_socket v6node-vpn.service /run/v6node-vpn/agent.sock 20
+    wait_for_service_socket v6node-vpn.service /run/v6node-vpn/agent.sock
   elif [[ "$INIT_MODE" == "openrc" ]]; then
     start_openrc_service v6node-vpn "v6node Independent Geo-IPv4 VPN Proxy Daemon" /run/v6node-vpn/agent.sock /run/v6node-vpn /var/lib/v6node-vpn "${VPN_ARGS[@]}"
   else
@@ -1222,7 +1229,7 @@ EOF
     systemctl enable --now v6node-relay.service
     systemctl restart v6node-relay.service
 
-    wait_for_service_socket v6node-relay.service /run/v6node-relay/agent.sock 20
+    wait_for_service_socket v6node-relay.service /run/v6node-relay/agent.sock
   elif [[ "$INIT_MODE" == "openrc" ]]; then
     start_openrc_service v6node-relay "v6node Public Relay Node" /run/v6node-relay/agent.sock /run/v6node-relay /var/lib/v6node-relay "${RELAY_ARGS[@]}"
   else
@@ -1298,7 +1305,7 @@ EOF
     systemctl enable --now v6node-exit.service
     systemctl restart v6node-exit.service
 
-    wait_for_service_socket v6node-exit.service /run/v6node-exit/agent.sock 20
+    wait_for_service_socket v6node-exit.service /run/v6node-exit/agent.sock
   elif [[ "$INIT_MODE" == "openrc" ]]; then
     start_openrc_service v6node-exit "v6node NAT Exit Node" /run/v6node-exit/agent.sock /run/v6node-exit /var/lib/v6node-exit "${EXIT_ARGS[@]}"
   else
@@ -1331,10 +1338,20 @@ if [[ "$INSTALL_EXIT" == true ]]; then
   V6NODE_SOCKET=/run/v6node-exit/agent.sock v6node status || true
 fi
 echo ""
-if [[ "$INIT_MODE" == "direct" ]]; then
+if [[ "$INSTALL_EXIT" == true ]]; then
+  echo "Kiểm tra NAT Exit: v6node status --socket /run/v6node-exit/agent.sock"
+  if [[ "$INIT_MODE" == "direct" ]]; then
+    echo "Xem log: tail -f /var/log/v6node-exit.log"
+    echo "Xem PID: cat /run/v6node-exit/v6node-exit.pid"
+  elif [[ "$INIT_MODE" == "openrc" ]]; then
+    echo "Quản lý OpenRC: rc-service v6node-exit status | rc-service v6node-exit restart"
+  fi
+elif [[ "$INIT_MODE" == "direct" ]]; then
   echo "Quản lý log/PID: tail -f /var/log/v6node*.log | kill \$(cat /run/v6node/v6node.pid)"
 elif [[ "$INIT_MODE" == "openrc" ]]; then
   echo "Quản lý OpenRC : rc-service v6node status | rc-service v6node restart | tail -f /var/log/v6node*.log"
 fi
-echo "Lệnh hữu ích: v6node --help | v6node status | V6NODE_SOCKET=/run/v6node-relay/agent.sock v6node status"
+if [[ "$INSTALL_EXIT" != true ]]; then
+  echo "Lệnh hữu ích: v6node --help | v6node status | V6NODE_SOCKET=/run/v6node-relay/agent.sock v6node status"
+fi
 echo "======================================================================"

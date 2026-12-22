@@ -531,7 +531,9 @@ func (s *ExitService) ProbeCapabilities(ctx context.Context) netmgr.ExitCapabili
 }
 
 func (s *ExitService) probeCapabilitiesInternal(ctx context.Context, rebindAndNotify bool) netmgr.ExitCapabilities {
-	upgraded := s.tryUpgradeIPv6Driver(ctx)
+	// NewExitService just selected the boot driver. Only retry discovery on a
+	// later probe, otherwise IPv4-only hosts wait twice before opening the socket.
+	upgraded := rebindAndNotify && s.tryUpgradeIPv6Driver(ctx)
 	drv, canManage, initReason, _ := s.getDriverState()
 	prevCaps := s.getCaps()
 	oldSubnetStr := prevCaps.IPv6Subnet

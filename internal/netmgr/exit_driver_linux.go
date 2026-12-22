@@ -5,6 +5,7 @@ package netmgr
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"v6node/internal/model"
 )
@@ -21,7 +22,9 @@ func NewExitNetDriver(ctx context.Context, mode, ifaceOverride, subnetOverride s
 	if mode == "" || mode == model.DriverAuto {
 		mode = model.DriverOnlink
 	}
-	drv, err := NewLinuxDriver(ctx, mode, ifaceOverride, subnetOverride)
+	// The Exit scheduler retries when a prefix appears. Keep IPv4-only startup
+	// within the same discovery budget as the primary Linux node.
+	drv, err := NewLinuxDriverWithTimeout(ctx, mode, ifaceOverride, subnetOverride, 3*time.Second)
 	if err != nil {
 		reason := fmt.Sprintf("Chưa sẵn sàng đa IPv6 (%v) — đang chạy ở chế độ IPv4", err)
 		return NewIPv4OnlyDriver(ifaceOverride, reason), false, reason, nil
