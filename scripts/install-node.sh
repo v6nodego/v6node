@@ -34,6 +34,10 @@ NON_INTERACTIVE="${NON_INTERACTIVE:-false}"
 FORCE_REENROLL="${FORCE_REENROLL:-0}"
 UPGRADE_MODE=false
 
+# Runtime/init mode: auto (systemd -> WSL auto-enable -> OpenRC -> direct), systemd, or direct
+RUN_MODE="${RUN_MODE:-auto}"
+FORCE_DIRECT="${FORCE_DIRECT:-0}"
+
 # VPN Geo-IPv4 service options (v6node-vpn.service, isolated user & 0 capabilities)
 WITH_VPN="${WITH_VPN:-0}"
 VPN_ONLY="${VPN_ONLY:-0}"
@@ -94,11 +98,14 @@ while [[ $# -gt 0 ]]; do
     --subnet) SUBNET="${2:-}"; shift 2 ;;
     --zero-copy) ZERO_COPY=true; shift ;;
     --force-reenroll) FORCE_REENROLL=1; shift ;;
+    --run-mode) RUN_MODE="${2:-auto}"; shift 2 ;;
+    --direct) RUN_MODE="direct"; shift ;;
     -h|--help)
       echo "IPv6 Node  : curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo HUB_URL=https://api.domain.com ENROLL_TOKEN=<tok> bash"
       echo "VPN Node   : curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo VPN_ONLY=1 HUB_URL=https://api.domain.com VPN_ENROLL_TOKEN=<tok> bash"
       echo "Relay Node : curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo RELAY_ONLY=1 HUB_URL=https://api.domain.com RELAY_ENROLL_TOKEN=<tok> bash"
       echo "NAT Exit   : curl -fsSL https://raw.githubusercontent.com/v6nodego/v6node/main/scripts/install-node.sh | sudo EXIT_ONLY=1 HUB_URL=https://api.domain.com EXIT_ENROLL_TOKEN=<tok> bash"
+      echo "Options    : --run-mode auto|systemd|direct | --direct (bỏ qua systemd, chạy daemon trực tiếp trên Docker/Alpine/WSL)"
       exit 0
       ;;
     *) echo "❌ Tham số không hợp lệ: $1" >&2; exit 1 ;;
@@ -178,6 +185,14 @@ if [[ -n "$EXIT_TRANSPORT" && ! "$EXIT_TRANSPORT" =~ ^(auto|quic|tcp)$ ]]; then
   echo "❌ EXIT_TRANSPORT không hợp lệ (chỉ hỗ trợ auto|quic|tcp): ${EXIT_TRANSPORT}" >&2
   exit 1
 fi
+if [[ "$FORCE_DIRECT" == "1" || "$FORCE_DIRECT" == "true" ]]; then
+  RUN_MODE="direct"
+fi
+if [[ ! "$RUN_MODE" =~ ^(auto|systemd|direct)$ ]]; then
+  echo "❌ RUN_MODE không hợp lệ (chỉ hỗ trợ auto|systemd|direct): ${RUN_MODE}" >&2
+  exit 1
+fi
+
 for _num_var in PORT_START MAX_PROXIES VPN_PORT_START VPN_MAX_PROXIES RELAY_PORT_START RELAY_MAX_PROXIES RELAY_TUNNEL_PORT; do
   _num_val="${!_num_var}"
   if [[ -n "$_num_val" && ! "$_num_val" =~ ^[0-9]+$ ]]; then
@@ -186,10 +201,353 @@ for _num_var in PORT_START MAX_PROXIES VPN_PORT_START VPN_MAX_PROXIES RELAY_PORT
   fi
 done
 
+# --- Init System & WSL Detection Helpers ---
+has_systemd() {
+  [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1
+}
+
+is_container() {
+  [[ -f /.dockerenv || -f /run/.containerenv ]] && return 0
+  if [[ -r /proc/1/cgroup ]] && grep -qE '(docker|kubepods|containerd|lxc|podman|buildkit)' /proc/1/cgroup 2>/dev/null; then
+    return 0
+  fi
+  if [[ -r /proc/1/environ ]] && tr '\0' '\n' < /proc/1/environ 2>/dev/null | grep -q '^container='; then
+    return 0
+  fi
+  return 1
+}
+
+is_wsl() {
+  # Avoid misidentifying Docker/Podman/LXC containers running on a WSL2 host kernel.
+  is_container && return 1
+  grep -qiE '(microsoft|wsl)' /proc/sys/kernel/osrelease /proc/version 2>/dev/null || return 1
+  [[ -d /run/WSL || -e /proc/sys/fs/binfmt_misc/WSLInterop ]] && return 0
+  if [[ -r /proc/1/cmdline ]] && tr '\0' ' ' < /proc/1/cmdline 2>/dev/null | grep -qE '^(/init|init)( |$)'; then
+    return 0
+  fi
+  return 1
+}
+
+has_openrc() {
+  [[ -d /run/openrc ]] && command -v rc-service >/dev/null 2>&1 && command -v rc-update >/dev/null 2>&1
+}
+
+# Safely enable [boot] systemd=true in /etc/wsl.conf without clobbering existing settings.
+# Returns 0 if updated, 2 if already enabled.
+enable_wsl_systemd() {
+  local conf="${WSL_CONF_PATH:-/etc/wsl.conf}"
+  if [[ -f "$conf" ]]; then
+    if awk '
+      /^[[:space:]]*\[boot\][[:space:]]*$/ { in_boot=1; next }
+      /^[[:space:]]*\[/ { in_boot=0; next }
+      in_boot && /^[[:space:]]*systemd[[:space:]]*=[[:space:]]*true([[:space:]]*(#.*)?)?$/ { found=1 }
+      END { exit(found ? 0 : 1) }
+    ' "$conf"; then
+      return 2
+    fi
+  fi
+
+  local tmp
+  tmp=$(mktemp)
+  if [[ -f "$conf" && -s "$conf" ]]; then
+    awk '
+      BEGIN { in_boot=0; seen_boot=0; wrote_systemd=0 }
+      /^[[:space:]]*\[boot\][[:space:]]*$/ {
+        in_boot=1; seen_boot=1
+        print
+        next
+      }
+      /^[[:space:]]*\[/ {
+        if (in_boot && !wrote_systemd) {
+          print "systemd=true"
+          wrote_systemd=1
+        }
+        in_boot=0
+        print
+        next
+      }
+      in_boot && /^[[:space:]]*systemd[[:space:]]*=/ {
+        if (!wrote_systemd) {
+          print "systemd=true"
+          wrote_systemd=1
+        }
+        next
+      }
+      { print }
+      END {
+        if (seen_boot) {
+          if (!wrote_systemd) {
+            print "systemd=true"
+          }
+        } else {
+          print ""
+          print "[boot]"
+          print "systemd=true"
+        }
+      }
+    ' "$conf" > "$tmp"
+  else
+    printf '[boot]\nsystemd=true\n' > "$tmp"
+  fi
+  mkdir -p "$(dirname "$conf")"
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$conf"
+  return 0
+}
+
+ensure_service_user() {
+  local user="$1"
+  id -u "$user" >/dev/null 2>&1 && return 0
+  if command -v useradd >/dev/null 2>&1; then
+    useradd --system --no-create-home --shell /usr/sbin/nologin "$user"
+  elif command -v adduser >/dev/null 2>&1; then
+    local nologin_shell="/sbin/nologin"
+    [[ -x /usr/sbin/nologin ]] && nologin_shell="/usr/sbin/nologin"
+    adduser -S -D -H -s "$nologin_shell" "$user" 2>/dev/null || adduser -S -H -s "$nologin_shell" "$user"
+  else
+    echo "⚠️  Không tìm thấy useradd/adduser để tạo user ${user} — sẽ bỏ qua tạo user." >&2
+    return 1
+  fi
+}
+
+service_is_active() {
+  local svc_base="$1"
+  case "$INIT_MODE" in
+    systemd)
+      systemctl is-active --quiet "${svc_base}.service" 2>/dev/null
+      ;;
+    openrc)
+      rc-service "$svc_base" status >/dev/null 2>&1
+      ;;
+    direct)
+      local pid_file="/run/${svc_base}/${svc_base}.pid"
+      if [[ -f "$pid_file" ]]; then
+        local pid
+        pid=$(cat "$pid_file" 2>/dev/null || true)
+        [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
+        return $?
+      fi
+      return 1
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+json_get_status_fields() {
+  local json="$1"
+  shift
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$json" "$@" <<'PY'
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    d = {}
+vals = []
+for k in sys.argv[2:]:
+    v = d.get(k, "")
+    vals.append("" if v is None else str(v))
+print(" ".join(vals))
+PY
+  else
+    local out="" k v
+    for k in "$@"; do
+      v=$(printf '%s' "$json" | sed -nE "s/.*\"${k}\"[[:space:]]*:[[:space:]]*\"?([^\",}]*)\"?.*/\\1/p" | head -n 1 || true)
+      if [[ "$v" == "null" ]]; then
+        v=""
+      fi
+      out="${out}${out:+ }${v}"
+    done
+    printf '%s\n' "$out"
+  fi
+}
+
+stop_direct_daemon() {
+  local svc_base="$1"
+  local sock="$2"
+  local pid_file="/run/${svc_base}/${svc_base}.pid"
+  if [[ -f "$pid_file" ]]; then
+    local old_pid
+    old_pid=$(cat "$pid_file" 2>/dev/null || true)
+    if [[ "$old_pid" =~ ^[0-9]+$ ]] && kill -0 "$old_pid" 2>/dev/null; then
+      kill -TERM "$old_pid" 2>/dev/null || true
+      local i=0
+      while (( i < 20 )); do
+        kill -0 "$old_pid" 2>/dev/null || break
+        sleep 0.15
+        i=$(( i + 1 ))
+      done
+      kill -KILL "$old_pid" 2>/dev/null || true
+    fi
+    rm -f "$pid_file"
+  fi
+  rm -f "$sock"
+}
+
+wait_for_log_socket() {
+  local svc_base="$1"
+  local sock="$2"
+  local log_file="$3"
+  local pid="${4:-}"
+  local timeout_sec="${5:-20}"
+  local max_ticks=$(( timeout_sec * 5 ))
+  local i=0
+
+  while (( i < max_ticks )); do
+    if [[ -S "$sock" ]]; then
+      return 0
+    fi
+    if [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] && ! kill -0 "$pid" 2>/dev/null; then
+      echo "" >&2
+      echo "❌ Tiến trình ${svc_base} (PID ${pid}) đã thoát sớm!" >&2
+      break
+    fi
+    sleep 0.2
+    i=$(( i + 1 ))
+  done
+
+  if [[ -S "$sock" ]]; then
+    return 0
+  fi
+
+  echo "" >&2
+  echo "❌ Không thấy socket điều khiển ${sock} sau ${timeout_sec}s — kiểm tra log ${log_file}:" >&2
+  echo "----------------------------------------------------------------------" >&2
+  if [[ -f "$log_file" ]]; then
+    tail -n 25 "$log_file" >&2 || true
+  else
+    echo "(chưa có nội dung log)" >&2
+  fi
+  echo "----------------------------------------------------------------------" >&2
+  return 1
+}
+
+start_openrc_service() {
+  local svc_base="$1"
+  local desc="$2"
+  local sock="$3"
+  local run_dir="$4"
+  local data_dir="$5"
+  shift 5
+
+  local init_script="/etc/init.d/${svc_base}"
+  local log_file="/var/log/${svc_base}.log"
+  local cmd_args=""
+  local a
+  for a in "$@"; do
+    cmd_args="${cmd_args} $(printf '%q' "$a")"
+  done
+
+  cat > "$init_script" <<EOF
+#!/sbin/openrc-run
+name="${svc_base}"
+description="${desc}"
+command="/usr/local/bin/v6node"
+command_args="${cmd_args# }"
+command_background=true
+pidfile="/run/${svc_base}/${svc_base}.pid"
+output_log="${log_file}"
+error_log="${log_file}"
+directory="${data_dir}"
+rc_ulimit="-n 1048576"
+
+depend() {
+  need net
+}
+
+start_pre() {
+  checkpath --directory --mode 0750 "${run_dir}"
+  checkpath --directory --mode 0700 "${data_dir}"
+  checkpath --file --mode 0640 "${log_file}"
+}
+EOF
+  chmod 0755 "$init_script"
+  touch "$log_file"
+  chmod 0640 "$log_file"
+  rc-update add "$svc_base" default >/dev/null 2>&1 || true
+  rc-service "$svc_base" restart >/dev/null 2>&1 || rc-service "$svc_base" start
+
+  wait_for_log_socket "$svc_base" "$sock" "$log_file" "" 20
+}
+
+start_direct_daemon() {
+  local svc_base="$1"
+  local sock="$2"
+  local run_dir="$3"
+  local data_dir="$4"
+  shift 4
+
+  local log_file="/var/log/${svc_base}.log"
+  local pid_file="${run_dir}/${svc_base}.pid"
+  mkdir -p "$run_dir" "$data_dir" /var/log
+  chmod 0750 "$run_dir"
+  chmod 0700 "$data_dir"
+  touch "$log_file"
+  chmod 0640 "$log_file"
+
+  stop_direct_daemon "$svc_base" "$sock"
+
+  local runner=()
+  if command -v setsid >/dev/null 2>&1; then
+    runner=(setsid nohup)
+  else
+    runner=(nohup)
+  fi
+
+  "${runner[@]}" /usr/local/bin/v6node "$@" </dev/null >>"$log_file" 2>&1 &
+  local pid=$!
+  echo "$pid" > "$pid_file"
+
+  wait_for_log_socket "$svc_base" "$sock" "$log_file" "$pid" 20
+  echo "🚀 Đã khởi chạy ${svc_base} trực tiếp (PID=${pid}, log=${log_file}, pidfile=${pid_file})"
+}
+
+# Resolve effective init mode BEFORE downloading binaries (avoids wasted downloads on WSL restart prompt)
+INIT_MODE=""
+if [[ "$RUN_MODE" == "direct" ]]; then
+  INIT_MODE="direct"
+elif [[ "$RUN_MODE" == "systemd" ]]; then
+  if ! has_systemd; then
+    echo "❌ RUN_MODE=systemd được yêu cầu nhưng hệ thống này không chạy systemd làm PID 1." >&2
+    exit 1
+  fi
+  INIT_MODE="systemd"
+else
+  if has_systemd; then
+    INIT_MODE="systemd"
+  elif is_wsl; then
+    wsl_rc=0
+    enable_wsl_systemd || wsl_rc=$?
+    echo ""
+    if [[ "$wsl_rc" -eq 0 ]]; then
+      echo "✅ Phát hiện môi trường WSL chưa bật systemd — đã tự động thêm [boot] systemd=true vào /etc/wsl.conf!"
+    else
+      echo "ℹ️  Phát hiện môi trường WSL đã có [boot] systemd=true trong /etc/wsl.conf nhưng chưa khởi động lại."
+    fi
+    echo "👉 Trên PowerShell / CMD của Windows, hãy chạy:"
+    echo "     wsl --shutdown"
+    echo "   Sau đó mở lại WSL và chạy lại lệnh cài đặt này để dùng systemd chuẩn."
+    echo "💡 Nếu muốn chạy daemon trực tiếp ngay lập tức (không chờ restart WSL), thêm FORCE_DIRECT=1 hoặc --direct."
+    exit 0
+  elif has_openrc; then
+    INIT_MODE="openrc"
+  else
+    INIT_MODE="direct"
+  fi
+fi
+
 echo "======================================================================"
 echo "  v6node — Headless VPS Node Installer (${GITHUB_REPO} @ ${VERSION})"
-echo "  Modes: IPv6=${INSTALL_IPV6} | VPN=${INSTALL_VPN} | Relay=${INSTALL_RELAY} | Exit=${INSTALL_EXIT} | Arch=${GOARCH}"
+echo "  Modes: IPv6=${INSTALL_IPV6} | VPN=${INSTALL_VPN} | Relay=${INSTALL_RELAY} | Exit=${INSTALL_EXIT} | Arch=${GOARCH} | Init=${INIT_MODE}"
 echo "======================================================================"
+
+if [[ "$INIT_MODE" == "direct" ]]; then
+  echo "ℹ️  Không phát hiện systemd (Docker/Container/init khác) — sẽ chạy daemon trực tiếp (nohup + PID file + log tại /var/log/v6node*.log)."
+elif [[ "$INIT_MODE" == "openrc" ]]; then
+  echo "ℹ️  Phát hiện OpenRC (Alpine Linux) — sẽ đăng ký service tại /etc/init.d/v6node*."
+fi
 
 # Helper: check if an agent socket is already enrolled AND actively connected to Hub.
 # Helper: wait for a systemd service to create its Unix control socket,
@@ -281,7 +639,8 @@ merge_reserved_ports() {
   local current_reserved
   current_reserved=$(cat /proc/sys/net/ipv4/ip_local_reserved_ports 2>/dev/null || true)
   local merged
-  merged=$(python3 - "$current_reserved" "$ps" "$pe" <<'PY'
+  if command -v python3 >/dev/null 2>&1; then
+    merged=$(python3 - "$current_reserved" "$ps" "$pe" <<'PY'
 import sys
 raw, s_new, e_new = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 ivs = []
@@ -307,13 +666,61 @@ for a, b in ivs[1:]:
         merged.append((a, b))
 print(",".join(f"{a}" if a == b else f"{a}-{b}" for a, b in merged))
 PY
-  )
+    )
+  else
+    merged=$(awk -v raw="$current_reserved" -v s_new="$ps" -v e_new="$pe" '
+      BEGIN {
+        n = 0
+        cnt = split(raw, toks, ",")
+        for (i = 1; i <= cnt; i++) {
+          t = toks[i]
+          gsub(/[[:space:]]+/, "", t)
+          if (t == "") continue
+          if (index(t, "-") > 0) {
+            split(t, p, "-")
+            if (p[1] ~ /^[0-9]+$/ && p[2] ~ /^[0-9]+$/) {
+              n++; lo[n] = p[1] + 0; hi[n] = p[2] + 0
+            }
+          } else if (t ~ /^[0-9]+$/) {
+            n++; lo[n] = t + 0; hi[n] = t + 0
+          }
+        }
+        n++; lo[n] = s_new + 0; hi[n] = e_new + 0
+        for (i = 1; i <= n; i++) {
+          for (j = i + 1; j <= n; j++) {
+            if (lo[j] < lo[i] || (lo[j] == lo[i] && hi[j] < hi[i])) {
+              tl = lo[i]; th = hi[i]
+              lo[i] = lo[j]; hi[i] = hi[j]
+              lo[j] = tl; hi[j] = th
+            }
+          }
+        }
+        m = 1; ml[1] = lo[1]; mh[1] = hi[1]
+        for (i = 2; i <= n; i++) {
+          if (lo[i] <= mh[m] + 1) {
+            if (hi[i] > mh[m]) mh[m] = hi[i]
+          } else {
+            m++; ml[m] = lo[i]; mh[m] = hi[i]
+          }
+        }
+        out = ""
+        for (i = 1; i <= m; i++) {
+          seg = (ml[i] == mh[i]) ? sprintf("%d", ml[i]) : sprintf("%d-%d", ml[i], mh[i])
+          out = (out == "") ? seg : out "," seg
+        }
+        print out
+      }
+    ')
+  fi
+  mkdir -p "$(dirname "$conf_file")"
   cat > "$conf_file" <<EOF
 # Managed by v6node — reserve proxy listening ports from Linux ephemeral range
 net.ipv4.ip_local_reserved_ports = ${merged}
 net.core.somaxconn = 4096
 EOF
-  sysctl -p "$conf_file" >/dev/null 2>&1 || true
+  if command -v sysctl >/dev/null 2>&1; then
+    sysctl -p "$conf_file" >/dev/null 2>&1 || true
+  fi
 }
 
 # 1. Download or install v6node binary atomically via mv -f (zero ETXTBSY even when v6node.service is running!)
@@ -386,8 +793,8 @@ chown root:root "${TARGET_BIN}.tmp"
 mv -f "${TARGET_BIN}.tmp" "$TARGET_BIN"
 echo "✅ Đã cài & verify SHA-256 binary (atomic swap): $TARGET_BIN"
 
-if [[ "$INSTALL_IPV6" == false && "$INSTALL_VPN" == true ]] && systemctl is-active --quiet v6node.service 2>/dev/null; then
-  echo "ℹ️  Phát hiện v6node.service (IPv6) đang chạy trên VPS này — giữ nguyên toàn bộ proxy IPv6, chỉ cài thêm v6node-vpn.service độc lập!"
+if [[ "$INSTALL_IPV6" == false && "$INSTALL_VPN" == true ]] && service_is_active v6node; then
+  echo "ℹ️  Phát hiện v6node (IPv6) đang chạy trên máy này — giữ nguyên toàn bộ proxy IPv6, chỉ cài thêm v6node-vpn độc lập!"
 fi
 
 # -----------------------------------------------------------------------------
@@ -398,15 +805,7 @@ if [[ "$INSTALL_IPV6" == true ]]; then
   if command -v v6node >/dev/null 2>&1 && [[ -S /run/v6node/agent.sock ]]; then
     EXISTING_JSON=$(v6node status --json 2>/dev/null || true)
     if [[ -n "$EXISTING_JSON" ]]; then
-      read -r EX_PS EX_MP EX_DRV < <(python3 - "$EXISTING_JSON" <<'PY'
-import json, sys
-try:
-    d = json.loads(sys.argv[1])
-    print(d.get("port_start", ""), d.get("max_proxies", ""), d.get("driver", ""))
-except Exception:
-    print("", "", "")
-PY
-      )
+      read -r EX_PS EX_MP EX_DRV < <(json_get_status_fields "$EXISTING_JSON" port_start max_proxies driver)
       [[ -z "$PORT_START" && -n "$EX_PS" ]] && PORT_START="$EX_PS"
       [[ -z "$MAX_PROXIES" && -n "$EX_MP" ]] && MAX_PROXIES="$EX_MP"
       [[ -z "$DRIVER" && -n "$EX_DRV" && "$EX_DRV" != "mock" ]] && DRIVER="$EX_DRV"
@@ -426,7 +825,7 @@ PY
   fi
   PORT_END=$((PORT_START + MAX_PROXIES - 1))
 
-  if command -v ss >/dev/null 2>&1 && ! systemctl is-active --quiet v6node.service 2>/dev/null; then
+  if command -v ss >/dev/null 2>&1 && ! service_is_active v6node; then
     OCCUPIED=$(ss -tlnH | awk '{print $4}' | awk -F: '{print $NF}' | awk -v s="$PORT_START" -v e="$PORT_END" '$1>=s && $1<=e {print $1}' | sort -nu | head -n 5 || true)
     if [[ -n "$OCCUPIED" ]]; then
       echo "⚠️  Port đang có tiến trình lắng nghe trong dải ${PORT_START}-${PORT_END}: $(tr '\n' ' ' <<< "$OCCUPIED")"
@@ -434,9 +833,11 @@ PY
     fi
   fi
 
-  id -u v6node >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin v6node
   mkdir -p /var/lib/v6node /etc/v6node /run/v6node
-  chown -R v6node:v6node /var/lib/v6node /run/v6node
+  if [[ "$INIT_MODE" == "systemd" ]]; then
+    ensure_service_user v6node
+    chown -R v6node:v6node /var/lib/v6node /run/v6node
+  fi
   chmod 700 /var/lib/v6node
 
   merge_reserved_ports /etc/sysctl.d/90-v6node.conf "$PORT_START" "$PORT_END"
@@ -446,12 +847,14 @@ PY
   fi
 
   EXTRA_FLAGS=""
-  [[ -n "$IFACE" ]] && EXTRA_FLAGS="${EXTRA_FLAGS} -iface ${IFACE}"
-  [[ -n "$SUBNET" ]] && EXTRA_FLAGS="${EXTRA_FLAGS} -subnet ${SUBNET}"
-  [[ -n "$HUB_URL" ]] && EXTRA_FLAGS="${EXTRA_FLAGS} -hub-url ${HUB_URL}"
-  [[ "$ZERO_COPY" == true ]] && EXTRA_FLAGS="${EXTRA_FLAGS} -zero-copy"
+  IPV6_ARGS=(agent -data-dir /var/lib/v6node -socket /run/v6node/agent.sock -driver "$DRIVER" -port-start "$PORT_START" -max-proxies "$MAX_PROXIES")
+  [[ -n "$IFACE" ]] && { EXTRA_FLAGS="${EXTRA_FLAGS} -iface ${IFACE}"; IPV6_ARGS+=(-iface "$IFACE"); }
+  [[ -n "$SUBNET" ]] && { EXTRA_FLAGS="${EXTRA_FLAGS} -subnet ${SUBNET}"; IPV6_ARGS+=(-subnet "$SUBNET"); }
+  [[ -n "$HUB_URL" ]] && { EXTRA_FLAGS="${EXTRA_FLAGS} -hub-url ${HUB_URL}"; IPV6_ARGS+=(-hub-url "$HUB_URL"); }
+  [[ "$ZERO_COPY" == true ]] && { EXTRA_FLAGS="${EXTRA_FLAGS} -zero-copy"; IPV6_ARGS+=(-zero-copy); }
 
-  cat > /etc/systemd/system/v6node.service <<EOF
+  if [[ "$INIT_MODE" == "systemd" ]]; then
+    cat > /etc/systemd/system/v6node.service <<EOF
 [Unit]
 Description=v6node Headless IPv6 Proxy Daemon
 After=network-online.target
@@ -496,11 +899,16 @@ ReadWritePaths=/var/lib/v6node /run/v6node
 WantedBy=multi-user.target
 EOF
 
-  systemctl daemon-reload
-  systemctl enable --now v6node.service
-  systemctl restart v6node.service
+    systemctl daemon-reload
+    systemctl enable --now v6node.service
+    systemctl restart v6node.service
 
-  wait_for_service_socket v6node.service /run/v6node/agent.sock 20
+    wait_for_service_socket v6node.service /run/v6node/agent.sock 20
+  elif [[ "$INIT_MODE" == "openrc" ]]; then
+    start_openrc_service v6node "v6node Headless IPv6 Proxy Daemon" /run/v6node/agent.sock /run/v6node /var/lib/v6node "${IPV6_ARGS[@]}"
+  else
+    start_direct_daemon v6node /run/v6node/agent.sock /run/v6node /var/lib/v6node "${IPV6_ARGS[@]}"
+  fi
 
   V6_BOOT_JSON=$(v6node status --json 2>/dev/null || true)
   if echo "$V6_BOOT_JSON" | grep -q '"driver":"ipv4-only"'; then
@@ -530,15 +938,7 @@ if [[ "$INSTALL_VPN" == true ]]; then
   if command -v v6node >/dev/null 2>&1 && [[ -S /run/v6node-vpn/agent.sock ]]; then
     EX_VPN_JSON=$(V6NODE_SOCKET=/run/v6node-vpn/agent.sock v6node status --json 2>/dev/null || true)
     if [[ -n "$EX_VPN_JSON" ]]; then
-      read -r EX_VPS EX_VMP < <(python3 - "$EX_VPN_JSON" <<'PY'
-import json, sys
-try:
-    d = json.loads(sys.argv[1])
-    print(d.get("port_start", ""), d.get("max_proxies", ""))
-except Exception:
-    print("", "")
-PY
-      )
+      read -r EX_VPS EX_VMP < <(json_get_status_fields "$EX_VPN_JSON" port_start max_proxies)
       [[ -z "$VPN_PORT_START" && -n "$EX_VPS" ]] && VPN_PORT_START="$EX_VPS"
       [[ -z "$VPN_MAX_PROXIES" && -n "$EX_VMP" ]] && VPN_MAX_PROXIES="$EX_VMP"
     fi
@@ -556,15 +956,7 @@ PY
   if command -v v6node >/dev/null 2>&1 && [[ -S /run/v6node/agent.sock ]]; then
     EX_V6_JSON=$(v6node status --json 2>/dev/null || true)
     if [[ -n "$EX_V6_JSON" ]]; then
-      read -r V6_PS V6_MP < <(python3 - "$EX_V6_JSON" <<'PY'
-import json, sys
-try:
-    d = json.loads(sys.argv[1])
-    print(d.get("port_start", ""), d.get("max_proxies", ""))
-except Exception:
-    print("", "")
-PY
-      )
+      read -r V6_PS V6_MP < <(json_get_status_fields "$EX_V6_JSON" port_start max_proxies)
       if [[ -n "$V6_PS" && -n "$V6_MP" ]]; then
         V6_PE=$((V6_PS + V6_MP - 1))
         if (( VPN_PORT_START <= V6_PE && VPN_PORT_END >= V6_PS )); then
@@ -621,9 +1013,11 @@ PY
     VPN_MEMORY_MAX="${CAP_MB}M"
   fi
 
-  id -u v6node-vpn >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin v6node-vpn
   mkdir -p /var/lib/v6node-vpn /run/v6node-vpn
-  chown -R v6node-vpn:v6node-vpn /var/lib/v6node-vpn /run/v6node-vpn
+  if [[ "$INIT_MODE" == "systemd" ]]; then
+    ensure_service_user v6node-vpn
+    chown -R v6node-vpn:v6node-vpn /var/lib/v6node-vpn /run/v6node-vpn
+  fi
   chmod 700 /var/lib/v6node-vpn
 
   # Merge VPN ports into shared /etc/sysctl.d/90-v6node.conf so IPv6 & VPN never overwrite each other's reserved ports
@@ -634,11 +1028,13 @@ PY
   fi
 
   VPN_EXTRA_FLAGS=""
-  [[ -n "$HUB_URL" ]] && VPN_EXTRA_FLAGS="${VPN_EXTRA_FLAGS} -hub-url ${HUB_URL}"
-  [[ "$ZERO_COPY" == true ]] && VPN_EXTRA_FLAGS="${VPN_EXTRA_FLAGS} -zero-copy"
+  VPN_ARGS=(vpn-agent -data-dir /var/lib/v6node-vpn -socket /run/v6node-vpn/agent.sock -singbox-bin /usr/local/bin/sing-box -port-start "$VPN_PORT_START" -max-proxies "$VPN_MAX_PROXIES")
+  [[ -n "$HUB_URL" ]] && { VPN_EXTRA_FLAGS="${VPN_EXTRA_FLAGS} -hub-url ${HUB_URL}"; VPN_ARGS+=(-hub-url "$HUB_URL"); }
+  [[ "$ZERO_COPY" == true ]] && { VPN_EXTRA_FLAGS="${VPN_EXTRA_FLAGS} -zero-copy"; VPN_ARGS+=(-zero-copy); }
 
-  # H2: 0 capabilities, isolated cgroup MemoryMax, OOMPolicy=continue, KillMode=control-group
-  cat > /etc/systemd/system/v6node-vpn.service <<EOF
+  if [[ "$INIT_MODE" == "systemd" ]]; then
+    # H2: 0 capabilities, isolated cgroup MemoryMax, OOMPolicy=continue, KillMode=control-group
+    cat > /etc/systemd/system/v6node-vpn.service <<EOF
 [Unit]
 Description=v6node Independent Geo-IPv4 VPN Proxy Daemon (sing-box userspace)
 After=network-online.target
@@ -687,11 +1083,16 @@ ReadWritePaths=/var/lib/v6node-vpn /run/v6node-vpn
 WantedBy=multi-user.target
 EOF
 
-  systemctl daemon-reload
-  systemctl enable --now v6node-vpn.service
-  systemctl restart v6node-vpn.service
+    systemctl daemon-reload
+    systemctl enable --now v6node-vpn.service
+    systemctl restart v6node-vpn.service
 
-  wait_for_service_socket v6node-vpn.service /run/v6node-vpn/agent.sock 20
+    wait_for_service_socket v6node-vpn.service /run/v6node-vpn/agent.sock 20
+  elif [[ "$INIT_MODE" == "openrc" ]]; then
+    start_openrc_service v6node-vpn "v6node Independent Geo-IPv4 VPN Proxy Daemon" /run/v6node-vpn/agent.sock /run/v6node-vpn /var/lib/v6node-vpn "${VPN_ARGS[@]}"
+  else
+    start_direct_daemon v6node-vpn /run/v6node-vpn/agent.sock /run/v6node-vpn /var/lib/v6node-vpn "${VPN_ARGS[@]}"
+  fi
 
   if [[ "$INSTALL_IPV6" != true && -n "$RESTORE_FROM_HUB" && -n "$RESTORE_TOKEN" && -n "$HUB_URL" ]]; then
     echo "♻️  Đang khôi phục VPN Node ${RESTORE_FROM_HUB} từ Hub..."
@@ -708,15 +1109,7 @@ if [[ "$INSTALL_RELAY" == true ]]; then
   if command -v v6node >/dev/null 2>&1 && [[ -S /run/v6node-relay/agent.sock ]]; then
     EX_RL_JSON=$(V6NODE_SOCKET=/run/v6node-relay/agent.sock v6node status --json 2>/dev/null || true)
     if [[ -n "$EX_RL_JSON" ]]; then
-      read -r EX_RPS EX_RMP < <(python3 - "$EX_RL_JSON" <<'PY'
-import json, sys
-try:
-    d = json.loads(sys.argv[1])
-    print(d.get("port_start", ""), d.get("max_proxies", ""))
-except Exception:
-    print("", "")
-PY
-      )
+      read -r EX_RPS EX_RMP < <(json_get_status_fields "$EX_RL_JSON" port_start max_proxies)
       [[ -z "$RELAY_PORT_START" && -n "$EX_RPS" ]] && RELAY_PORT_START="$EX_RPS"
       [[ -z "$RELAY_MAX_PROXIES" && -n "$EX_RMP" ]] && RELAY_MAX_PROXIES="$EX_RMP"
     fi
@@ -745,15 +1138,7 @@ PY
     if command -v v6node >/dev/null 2>&1 && [[ -S "$_other_sock" ]]; then
       _OTHER_JSON=$(V6NODE_SOCKET="$_other_sock" v6node status --json 2>/dev/null || true)
       if [[ -n "$_OTHER_JSON" ]]; then
-        read -r O_PS O_MP < <(python3 - "$_OTHER_JSON" <<'PY'
-import json, sys
-try:
-    d = json.loads(sys.argv[1])
-    print(d.get("port_start", ""), d.get("max_proxies", ""))
-except Exception:
-    print("", "")
-PY
-        )
+        read -r O_PS O_MP < <(json_get_status_fields "$_OTHER_JSON" port_start max_proxies)
         if [[ -n "$O_PS" && -n "$O_MP" && "$O_PS" -gt 0 ]]; then
           O_PE=$((O_PS + O_MP - 1))
           if (( RELAY_PORT_START <= O_PE && RELAY_PORT_END >= O_PS )); then
@@ -766,9 +1151,11 @@ PY
     fi
   done
 
-  id -u v6node-relay >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin v6node-relay
   mkdir -p /var/lib/v6node-relay /run/v6node-relay
-  chown -R v6node-relay:v6node-relay /var/lib/v6node-relay /run/v6node-relay
+  if [[ "$INIT_MODE" == "systemd" ]]; then
+    ensure_service_user v6node-relay
+    chown -R v6node-relay:v6node-relay /var/lib/v6node-relay /run/v6node-relay
+  fi
   chmod 700 /var/lib/v6node-relay
 
   merge_reserved_ports /etc/sysctl.d/90-v6node.conf "$RELAY_PORT_START" "$RELAY_PORT_END"
@@ -780,11 +1167,13 @@ PY
   fi
 
   RELAY_EXTRA_FLAGS=""
-  [[ -n "$HUB_URL" ]] && RELAY_EXTRA_FLAGS="${RELAY_EXTRA_FLAGS} -hub-url ${HUB_URL}"
-  [[ -n "$RELAY_PUBLIC_ADDR" ]] && RELAY_EXTRA_FLAGS="${RELAY_EXTRA_FLAGS} -relay-public-addr ${RELAY_PUBLIC_ADDR}"
-  [[ "$ZERO_COPY" == true ]] && RELAY_EXTRA_FLAGS="${RELAY_EXTRA_FLAGS} -zero-copy"
+  RELAY_ARGS=(relay-agent -data-dir /var/lib/v6node-relay -socket /run/v6node-relay/agent.sock -port-start "$RELAY_PORT_START" -max-proxies "$RELAY_MAX_PROXIES" -relay-listen "0.0.0.0:${RELAY_TUNNEL_PORT}")
+  [[ -n "$HUB_URL" ]] && { RELAY_EXTRA_FLAGS="${RELAY_EXTRA_FLAGS} -hub-url ${HUB_URL}"; RELAY_ARGS+=(-hub-url "$HUB_URL"); }
+  [[ -n "$RELAY_PUBLIC_ADDR" ]] && { RELAY_EXTRA_FLAGS="${RELAY_EXTRA_FLAGS} -relay-public-addr ${RELAY_PUBLIC_ADDR}"; RELAY_ARGS+=(-relay-public-addr "$RELAY_PUBLIC_ADDR"); }
+  [[ "$ZERO_COPY" == true ]] && { RELAY_EXTRA_FLAGS="${RELAY_EXTRA_FLAGS} -zero-copy"; RELAY_ARGS+=(-zero-copy); }
 
-  cat > /etc/systemd/system/v6node-relay.service <<EOF
+  if [[ "$INIT_MODE" == "systemd" ]]; then
+    cat > /etc/systemd/system/v6node-relay.service <<EOF
 [Unit]
 Description=v6node Public Relay Node (Dual-Stack QUIC/TCP Tunnel for NAT Exit Nodes)
 After=network-online.target
@@ -829,11 +1218,16 @@ ReadWritePaths=/var/lib/v6node-relay /run/v6node-relay
 WantedBy=multi-user.target
 EOF
 
-  systemctl daemon-reload
-  systemctl enable --now v6node-relay.service
-  systemctl restart v6node-relay.service
+    systemctl daemon-reload
+    systemctl enable --now v6node-relay.service
+    systemctl restart v6node-relay.service
 
-  wait_for_service_socket v6node-relay.service /run/v6node-relay/agent.sock 20
+    wait_for_service_socket v6node-relay.service /run/v6node-relay/agent.sock 20
+  elif [[ "$INIT_MODE" == "openrc" ]]; then
+    start_openrc_service v6node-relay "v6node Public Relay Node" /run/v6node-relay/agent.sock /run/v6node-relay /var/lib/v6node-relay "${RELAY_ARGS[@]}"
+  else
+    start_direct_daemon v6node-relay /run/v6node-relay/agent.sock /run/v6node-relay /var/lib/v6node-relay "${RELAY_ARGS[@]}"
+  fi
 
   if [[ -n "$RELAY_ENROLL_TOKEN" && -n "$HUB_URL" ]]; then
     maybe_enroll_node /run/v6node-relay/agent.sock "Relay Node" "$HUB_URL" "$RELAY_ENROLL_TOKEN"
@@ -844,17 +1238,21 @@ fi
 # PART D: Linux NAT Exit Node Service (v6node-exit.service, 0 inbound ports)
 # -----------------------------------------------------------------------------
 if [[ "$INSTALL_EXIT" == true ]]; then
-  id -u v6node-exit >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin v6node-exit
   mkdir -p /var/lib/v6node-exit /run/v6node-exit
-  chown -R v6node-exit:v6node-exit /var/lib/v6node-exit /run/v6node-exit
+  if [[ "$INIT_MODE" == "systemd" ]]; then
+    ensure_service_user v6node-exit
+    chown -R v6node-exit:v6node-exit /var/lib/v6node-exit /run/v6node-exit
+  fi
   chmod 700 /var/lib/v6node-exit
 
   EXIT_EXTRA_FLAGS=""
-  [[ -n "$HUB_URL" ]] && EXIT_EXTRA_FLAGS="${EXIT_EXTRA_FLAGS} -hub-url ${HUB_URL}"
-  [[ -n "$IFACE" ]] && EXIT_EXTRA_FLAGS="${EXIT_EXTRA_FLAGS} -iface ${IFACE}"
-  [[ -n "$SUBNET" ]] && EXIT_EXTRA_FLAGS="${EXIT_EXTRA_FLAGS} -ipv6-subnet ${SUBNET}"
+  EXIT_ARGS=(exit-agent -data-dir /var/lib/v6node-exit -socket /run/v6node-exit/agent.sock -relay-transport "$EXIT_TRANSPORT")
+  [[ -n "$HUB_URL" ]] && { EXIT_EXTRA_FLAGS="${EXIT_EXTRA_FLAGS} -hub-url ${HUB_URL}"; EXIT_ARGS+=(-hub-url "$HUB_URL"); }
+  [[ -n "$IFACE" ]] && { EXIT_EXTRA_FLAGS="${EXIT_EXTRA_FLAGS} -iface ${IFACE}"; EXIT_ARGS+=(-iface "$IFACE"); }
+  [[ -n "$SUBNET" ]] && { EXIT_EXTRA_FLAGS="${EXIT_EXTRA_FLAGS} -ipv6-subnet ${SUBNET}"; EXIT_ARGS+=(-ipv6-subnet "$SUBNET"); }
 
-  cat > /etc/systemd/system/v6node-exit.service <<EOF
+  if [[ "$INIT_MODE" == "systemd" ]]; then
+    cat > /etc/systemd/system/v6node-exit.service <<EOF
 [Unit]
 Description=v6node NAT Exit Node (Outbound QUIC/TCP Tunnel + Auto Multi-IPv6)
 After=network-online.target
@@ -896,11 +1294,16 @@ ReadWritePaths=/var/lib/v6node-exit /run/v6node-exit
 WantedBy=multi-user.target
 EOF
 
-  systemctl daemon-reload
-  systemctl enable --now v6node-exit.service
-  systemctl restart v6node-exit.service
+    systemctl daemon-reload
+    systemctl enable --now v6node-exit.service
+    systemctl restart v6node-exit.service
 
-  wait_for_service_socket v6node-exit.service /run/v6node-exit/agent.sock 20
+    wait_for_service_socket v6node-exit.service /run/v6node-exit/agent.sock 20
+  elif [[ "$INIT_MODE" == "openrc" ]]; then
+    start_openrc_service v6node-exit "v6node NAT Exit Node" /run/v6node-exit/agent.sock /run/v6node-exit /var/lib/v6node-exit "${EXIT_ARGS[@]}"
+  else
+    start_direct_daemon v6node-exit /run/v6node-exit/agent.sock /run/v6node-exit /var/lib/v6node-exit "${EXIT_ARGS[@]}"
+  fi
 
   if [[ -n "$EXIT_ENROLL_TOKEN" && -n "$HUB_URL" ]]; then
     maybe_enroll_node /run/v6node-exit/agent.sock "NAT Exit Node" "$HUB_URL" "$EXIT_ENROLL_TOKEN"
@@ -909,24 +1312,29 @@ fi
 
 echo ""
 echo "======================================================================"
-echo "  ✅ CÀI ĐẶT v6node HOÀN TẤT!"
+echo "  ✅ CÀI ĐẶT v6node HOÀN TẤT! (Init=${INIT_MODE})"
 echo "======================================================================"
 if [[ "$INSTALL_IPV6" == true ]]; then
-  echo "--- [IPv6 Node: v6node.service] ---"
+  echo "--- [IPv6 Node: v6node (${INIT_MODE})] ---"
   v6node status || true
 fi
 if [[ "$INSTALL_VPN" == true ]]; then
-  echo "--- [VPN Node: v6node-vpn.service] ---"
+  echo "--- [VPN Node: v6node-vpn (${INIT_MODE})] ---"
   V6NODE_SOCKET=/run/v6node-vpn/agent.sock v6node status || true
 fi
 if [[ "$INSTALL_RELAY" == true ]]; then
-  echo "--- [Relay Node: v6node-relay.service (QUIC/TCP :${RELAY_TUNNEL_PORT}, Ports ${RELAY_PORT_START}-${RELAY_PORT_END})] ---"
+  echo "--- [Relay Node: v6node-relay (${INIT_MODE}, QUIC/TCP :${RELAY_TUNNEL_PORT}, Ports ${RELAY_PORT_START}-${RELAY_PORT_END})] ---"
   V6NODE_SOCKET=/run/v6node-relay/agent.sock v6node status || true
 fi
 if [[ "$INSTALL_EXIT" == true ]]; then
-  echo "--- [NAT Exit Node: v6node-exit.service (0 port inbound, transport=${EXIT_TRANSPORT})] ---"
+  echo "--- [NAT Exit Node: v6node-exit (${INIT_MODE}, 0 port inbound, transport=${EXIT_TRANSPORT})] ---"
   V6NODE_SOCKET=/run/v6node-exit/agent.sock v6node status || true
 fi
 echo ""
+if [[ "$INIT_MODE" == "direct" ]]; then
+  echo "Quản lý log/PID: tail -f /var/log/v6node*.log | kill \$(cat /run/v6node/v6node.pid)"
+elif [[ "$INIT_MODE" == "openrc" ]]; then
+  echo "Quản lý OpenRC : rc-service v6node status | rc-service v6node restart | tail -f /var/log/v6node*.log"
+fi
 echo "Lệnh hữu ích: v6node --help | v6node status | V6NODE_SOCKET=/run/v6node-relay/agent.sock v6node status"
 echo "======================================================================"

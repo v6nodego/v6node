@@ -41,39 +41,83 @@ remove_ufw_comment() {
   done
 }
 
+has_systemd() {
+  [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1
+}
+
+stop_and_remove_service() {
+  local svc_base="$1"
+  local pid_file="/run/${svc_base}/${svc_base}.pid"
+
+  if has_systemd; then
+    systemctl disable --now "${svc_base}.service" 2>/dev/null || true
+    rm -f "/etc/systemd/system/${svc_base}.service"
+  fi
+  if command -v rc-service >/dev/null 2>&1 && [[ -f "/etc/init.d/${svc_base}" ]]; then
+    rc-service "$svc_base" stop 2>/dev/null || true
+    if command -v rc-update >/dev/null 2>&1; then
+      rc-update del "$svc_base" default 2>/dev/null || true
+    fi
+    rm -f "/etc/init.d/${svc_base}"
+  fi
+  if [[ -f "$pid_file" ]]; then
+    local pid
+    pid=$(cat "$pid_file" 2>/dev/null || true)
+    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+      kill -TERM "$pid" 2>/dev/null || true
+      sleep 1
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+    rm -f "$pid_file"
+  fi
+}
+
+reload_init() {
+  if has_systemd; then
+    systemctl daemon-reload
+  fi
+}
+
 cleanup_shared_node_files() {
-  if [[ ! -f /etc/systemd/system/v6node.service && ! -f /etc/systemd/system/v6node-vpn.service && ! -f /etc/systemd/system/v6node-relay.service && ! -f /etc/systemd/system/v6node-exit.service ]]; then
+  local any=false
+  for s in v6node v6node-vpn v6node-relay v6node-exit; do
+    if [[ -f "/etc/systemd/system/${s}.service" || -f "/etc/init.d/${s}" || -f "/run/${s}/${s}.pid" ]]; then
+      any=true
+      break
+    fi
+  done
+  if [[ "$any" == false ]]; then
     rm -f /etc/sysctl.d/90-v6node.conf /usr/local/bin/v6node
   fi
 }
 
 uninstall_node() {
   echo "🛑 Đang gỡ v6node (IPv6 VPS Node)..."
-  systemctl disable --now v6node.service 2>/dev/null || true
+  stop_and_remove_service v6node
   rm -f /etc/systemd/system/v6node.service
   remove_ufw_comment "v6node ipv6 proxies"
   cleanup_shared_node_files
   backup_path /var/lib/v6node
   rm -rf /var/lib/v6node /run/v6node
-  systemctl daemon-reload
+  reload_init
   echo "✅ Đã gỡ v6node IPv6 Node."
 }
 
 uninstall_vpn() {
   echo "🛑 Đang gỡ v6node-vpn (VPN Geo-IPv4 Node)..."
-  systemctl disable --now v6node-vpn.service 2>/dev/null || true
+  stop_and_remove_service v6node-vpn
   rm -f /etc/systemd/system/v6node-vpn.service /etc/sysctl.d/90-v6node-vpn.conf /usr/local/bin/sing-box
   remove_ufw_comment "v6node vpn proxies"
   cleanup_shared_node_files
   backup_path /var/lib/v6node-vpn
   rm -rf /var/lib/v6node-vpn /run/v6node-vpn
-  systemctl daemon-reload
+  reload_init
   echo "✅ Đã gỡ v6node-vpn Node."
 }
 
 uninstall_relay() {
   echo "🛑 Đang gỡ v6node-relay (Public Relay Node)..."
-  systemctl disable --now v6node-relay.service 2>/dev/null || true
+  stop_and_remove_service v6node-relay
   rm -f /etc/systemd/system/v6node-relay.service
   remove_ufw_comment "v6node relay tunnel quic"
   remove_ufw_comment "v6node relay tunnel tcp"
@@ -81,29 +125,29 @@ uninstall_relay() {
   cleanup_shared_node_files
   backup_path /var/lib/v6node-relay
   rm -rf /var/lib/v6node-relay /run/v6node-relay
-  systemctl daemon-reload
+  reload_init
   echo "✅ Đã gỡ v6node-relay Node."
 }
 
 uninstall_exit() {
   echo "🛑 Đang gỡ v6node-exit (Linux NAT Exit Node)..."
-  systemctl disable --now v6node-exit.service 2>/dev/null || true
+  stop_and_remove_service v6node-exit
   rm -f /etc/systemd/system/v6node-exit.service
   cleanup_shared_node_files
   backup_path /var/lib/v6node-exit
   rm -rf /var/lib/v6node-exit /run/v6node-exit
-  systemctl daemon-reload
+  reload_init
   echo "✅ Đã gỡ v6node-exit Node."
 }
 
 uninstall_hub() {
   echo "🛑 Đang gỡ v6node-hub (Central Hub)..."
-  systemctl disable --now v6node-hub.service 2>/dev/null || true
+  stop_and_remove_service v6node-hub
   rm -f /etc/systemd/system/v6node-hub.service /usr/local/bin/v6node-hub
   backup_path /var/lib/v6node-hub
   backup_path /etc/v6node-hub
   rm -rf /var/lib/v6node-hub /etc/v6node-hub
-  systemctl daemon-reload
+  reload_init
   echo "✅ Đã gỡ v6node-hub."
 }
 
